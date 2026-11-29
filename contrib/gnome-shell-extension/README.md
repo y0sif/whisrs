@@ -38,10 +38,11 @@ and log out and back in: GNOME Shell on Wayland cannot reload an extension withi
 ## Several keyboard layouts
 
 On GNOME 50 the extension also lets whisrs type with several keyboard layouts, even with the
-overlay disabled: whisrs switches to the layout each character needs, then back to yours. It
-needs `gdbus` (from GLib), and a new version takes effect after the steps in
-[Updating the extension](#updating-the-extension). To check that it is loaded (an error means
-it is not):
+overlay disabled: whisrs switches to the layout each character needs, then back to yours. This
+covers keyboard layouts only: with an input method (IBus) among your input sources, whisrs types
+as before. It needs `gdbus` (from GLib), and a new version takes effect after the steps in
+[Updating the extension](#updating-the-extension). To check that it is available (an error says
+why not):
 
 ```bash
 gdbus call --session --dest org.gnome.Shell \

@@ -18,8 +18,8 @@
 //!    typing and no text is replayed.
 //! 5. Each run is one send, gated per key and per paste with offsets into the whole
 //!    text. `Select` runs only between runs, after a drain delay (uinput has no
-//!    acknowledgement that a key was consumed); the gate is asked before the switch,
-//!    so a stop at a run boundary switches nothing.
+//!    acknowledgement that a key was consumed). The gate is asked for a run's first
+//!    key after its switch, so it sees a modifier pressed during the switch.
 //! 6. When the last selected source is not the original one, the original is
 //!    selected again: after completion, a stop or an error. A failed restore is an
 //!    error, never a fallback.
@@ -261,13 +261,7 @@ impl<C: LayoutControl> LayoutSession<C> {
         let result = (|| {
             for (source, range) in runs {
                 let (start, end) = (range.start, range.end);
-                let mut asked = false;
                 if source != current {
-                    // Asked before the switch, so a stop here switches nothing.
-                    if gate(start).is_break() {
-                        return Ok(Typed::StoppedAt(start));
-                    }
-                    asked = true;
                     std::thread::sleep(DRAIN);
                     // A switch can take effect even when its acknowledgement fails.
                     current = source;
@@ -275,15 +269,8 @@ impl<C: LayoutControl> LayoutSession<C> {
                         format!("layout switch failed before byte {start}; prefix already sent, no replay")
                     })?;
                 }
-                // The run's first step was asked about before the switch.
-                let mut run_gate = |at: usize| {
-                    if std::mem::take(&mut asked) {
-                        ControlFlow::Continue(())
-                    } else {
-                        gate(at)
-                    }
-                };
-                let typed = send(&self.maps[source], range, &mut run_gate).with_context(|| {
+                // The gate sees a modifier pressed during the switch.
+                let typed = send(&self.maps[source], range, gate).with_context(|| {
                     format!("injection failed in bytes {start}..{end}; part of them may have been sent, no replay")
                 })?;
                 if typed != Typed::All {
@@ -587,6 +574,8 @@ mod tests {
             ),
             // Ending on the original source needs no restore.
             ("us,ru", 0, "мир hello", "ru us ru us", "ru[мир ]us[hello]"),
+            // One run on another source still switches to it and back.
+            ("us,ru", 0, "мир", "ru us ru us", "ru[мир]"),
         ] {
             let out = run(layouts, original, text, Fault::None);
             assert_eq!(out.result.unwrap(), Some(Typed::All), "{text:?}");
@@ -618,24 +607,24 @@ mod tests {
 
     #[test]
     fn stops_and_errors_restore_without_replaying_the_prefix() {
-        // "aя." from us: "a" on us, then "я." on ru.
-        for (fault, typed, sent, calls) in [
-            (
-                Fault::Stop(3),
-                Some(Typed::StoppedAt(3)),
-                "aя",
-                "ru us ru us",
-            ),
-            // A stop before a switch switches nothing, so nothing is restored.
-            (Fault::Stop(1), Some(Typed::StoppedAt(1)), "a", "ru us"),
-            (Fault::Key('я'), None, "a", "ru us ru us"),
+        // From us, "aя." is "a" on us, then "я." on ru; "ab" needs no switch.
+        // `stopped`: where a stop leaves off; `None` for an error.
+        for (text, fault, stopped, sent, calls) in [
+            ("aя.", Fault::Stop(3), Some(3), "aя", "ru us ru us"),
+            // A stop right after a switch is restored like any other.
+            ("aя.", Fault::Stop(1), Some(1), "a", "ru us ru us"),
+            ("aя.", Fault::Key('я'), None, "a", "ru us ru us"),
+            // A failed send with no switch is an error too, never a fallback.
+            ("ab", Fault::Key('b'), None, "a", ""),
             // The switch to ru, then the restore.
-            (Fault::Select(3), None, "a", "ru us ru us"),
-            (Fault::Select(4), None, "aя.", "ru us ru us"),
+            ("aя.", Fault::Select(3), None, "a", "ru us ru us"),
+            ("aя.", Fault::Select(4), None, "aя.", "ru us ru us"),
         ] {
-            let out = run("us,ru", 0, "aя.", fault);
-            match typed {
-                Some(typed) => assert_eq!(out.result.unwrap(), Some(typed), "{fault:?}"),
+            let out = run("us,ru", 0, text, fault);
+            match stopped {
+                Some(at) => {
+                    assert_eq!(out.result.unwrap(), Some(Typed::StoppedAt(at)), "{fault:?}")
+                }
                 None => assert!(out.result.is_err(), "{fault:?}"),
             }
             assert_eq!(out.sent, sent, "{fault:?}: no replay");
