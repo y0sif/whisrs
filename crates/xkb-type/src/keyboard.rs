@@ -3,9 +3,11 @@
 //! Creates a virtual keyboard device via `/dev/uinput` (or, with the `xtest`
 //! feature, an X server connection) and injects key events using the reverse
 //! XKB keymap to produce the correct characters regardless of the user's
-//! keyboard layout. Auto-detected uinput keyboards first try transactional
-//! GNOME source control (see `layout_control`); explicit keymaps and XTEST
-//! retain the legacy path.
+//! keyboard layout. On GNOME, a keyboard from [`Keyboard::new`] or
+//! [`Keyboard::new_prewarm`] types through `layout_control`, which picks the
+//! GNOME input source each run of the text needs and falls back to the
+//! detected keymap when it is unavailable. Explicit keymaps and XTEST always
+//! type with their own keymap.
 
 use std::ops::{ControlFlow, Range};
 use std::thread;
@@ -99,7 +101,7 @@ impl Sink {
 
 /// One gated step of [`Keyboard::type_text_gated`], from [`plan_steps`].
 #[derive(Debug, Clone)]
-enum Step {
+pub(crate) enum Step {
     /// One character the keymap has: tap `main`, then `follow` (a dead
     /// key's base letter) when there is one. The pair is one step, so a
     /// pause can never split it.
@@ -109,17 +111,20 @@ enum Step {
     Paste(Range<usize>),
 }
 
-/// Split `text` into the steps [`Keyboard::type_text_gated`] sends, in
-/// order, each with the byte offset of its first character (what the gate
-/// is asked with). `lookup` is the keymap lookup. A run of characters it
-/// does not map becomes one [`Step::Paste`] that starts where the run does.
-fn plan_steps(
+/// Split `text[range]` into the steps [`Keyboard::type_text_gated`] sends,
+/// in order, each with the byte offset in `text` of its first character
+/// (what the gate is asked with). `lookup` is the keymap lookup. A run of
+/// characters it does not map becomes one [`Step::Paste`] that starts where
+/// the run does.
+pub(crate) fn plan_steps(
     text: &str,
+    range: Range<usize>,
     mut lookup: impl FnMut(char) -> Option<KeyMapping>,
 ) -> Vec<(usize, Step)> {
     let mut steps = Vec::new();
     let mut paste_start = None;
-    for (at, ch) in text.char_indices() {
+    for (at, ch) in text[range.clone()].char_indices() {
+        let at = range.start + at;
         match lookup(ch) {
             Some(mapping) => {
                 if let Some(start) = paste_start.take() {
@@ -133,7 +138,7 @@ fn plan_steps(
         }
     }
     if let Some(start) = paste_start {
-        steps.push((start, Step::Paste(start..text.len())));
+        steps.push((start, Step::Paste(start..range.end)));
     }
     steps
 }
@@ -334,33 +339,37 @@ impl Keyboard {
         gate: &mut dyn FnMut(usize) -> ControlFlow<()>,
     ) -> anyhow::Result<Typed> {
         if self.managed_layouts {
-            if let Some(mut session) = crate::layout_control::prepare()? {
-                return session.type_text(text, gate, |map, fragment| {
-                    self.release_all_modifiers()?;
-                    for (_, step) in plan_steps(fragment, |ch| map.lookup(ch).copied()) {
-                        match step {
-                            Step::Key(mapping) => {
-                                self.tap_key_using(&mapping.main, map.level3_keycode())?;
-                                if let Some(follow) = mapping.follow {
-                                    self.tap_key_using(&follow, map.level3_keycode())?;
-                                }
-                            }
-                            Step::Paste(range) => self.paste_text(&fragment[range])?,
-                        }
-                    }
-                    self.sink.sync()
-                });
+            if let Some(mut session) = crate::layout_control::prepare() {
+                let typed = session.type_text(text, gate, |map, range, gate| {
+                    let steps = plan_steps(text, range, |ch| map.lookup(ch).copied());
+                    self.send_steps(text, steps, map.level3_keycode(), gate)
+                })?;
+                if let Some(typed) = typed {
+                    return Ok(typed);
+                }
             }
         }
-        self.release_all_modifiers()?;
-
         let keymap = &self.keymap;
-        let steps = plan_steps(text, |ch| keymap.lookup(ch).copied());
+        let steps = plan_steps(text, 0..text.len(), |ch| keymap.lookup(ch).copied());
+        let level3 = self.keymap.level3_keycode();
+        self.send_steps(text, steps, level3, gate)
+    }
+
+    /// Release the modifiers, send `steps` (planned over `text`) through
+    /// [`run_gated`] with AltGr on `level3`, then flush, after a stop too.
+    fn send_steps(
+        &mut self,
+        text: &str,
+        steps: Vec<(usize, Step)>,
+        level3: u16,
+        gate: &mut dyn FnMut(usize) -> ControlFlow<()>,
+    ) -> anyhow::Result<Typed> {
+        self.release_all_modifiers()?;
         let typed = run_gated(steps, gate, |step| match step {
             Step::Key(mapping) => {
-                self.tap_key(&mapping.main)?;
+                self.tap_key_using(&mapping.main, level3)?;
                 if let Some(follow) = mapping.follow.as_ref() {
-                    self.tap_key(follow)?;
+                    self.tap_key_using(follow, level3)?;
                 }
                 Ok(())
             }
@@ -568,7 +577,7 @@ mod tests {
     /// Each step as (offset, what it sends): `key:<main>[+<follow>]` or
     /// the pasted text.
     fn plan(text: &str) -> Vec<(usize, String)> {
-        plan_steps(text, lookup)
+        plan_steps(text, 0..text.len(), lookup)
             .into_iter()
             .map(|(at, step)| {
                 let what = match step {
@@ -632,7 +641,7 @@ mod tests {
         let text = "grüße ã 😀 x€y";
         let mut covered = String::new();
         let mut last = None;
-        for (at, step) in plan_steps(text, lookup) {
+        for (at, step) in plan_steps(text, 0..text.len(), lookup) {
             assert!(text.is_char_boundary(at), "offset {at} splits a character");
             if let Some(last) = last {
                 assert!(last < at, "offsets go up");
@@ -655,7 +664,7 @@ mod tests {
     #[test]
     fn a_break_leaves_the_rest_from_a_step_boundary() {
         let text = "aã😀😀b";
-        let steps = plan_steps(text, lookup);
+        let steps = plan_steps(text, 0..text.len(), lookup);
         let offsets: Vec<usize> = steps.iter().map(|(at, _)| *at).collect();
         assert_eq!(offsets, vec![0, 1, 3, 11]);
 
@@ -668,7 +677,7 @@ mod tests {
                 }
             };
             let mut sent = 0;
-            let typed = run_gated(plan_steps(text, lookup), &mut gate, |_| {
+            let typed = run_gated(plan_steps(text, 0..text.len(), lookup), &mut gate, |_| {
                 sent += 1;
                 Ok(())
             })
