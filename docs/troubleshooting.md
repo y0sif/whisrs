@@ -202,7 +202,7 @@ whisrs reads the layout when the daemon starts and does not log it, so run those
    XKB_DEFAULT_VARIANT="bepo"
    ```
 
-Typing also garbles when the focused window's active layout is not the one whisrs found, even when detection is right: per-window layouts on KDE (`SwitchMode=WinClass`, and KWin has no Wayland virtual keyboard), or a layout switched since the daemon started. `[input] paste = true` avoids it for batch dictation and command mode.
+Typing also garbles when the focused window's active layout is not the one whisrs found, even when detection is right: per-window layouts on KDE (`SwitchMode=WinClass`, and KWin has no Wayland virtual keyboard), or a layout switched since the daemon started. `[input] paste = true` avoids it for batch dictation and command mode. On GNOME 50 the [whisrs Shell extension](../contrib/gnome-shell-extension/README.md#several-keyboard-layouts) can let whisrs type with whichever of your keyboard layouts each character needs.
 
 ## Hotkey keys are physical positions, not layout characters
 
