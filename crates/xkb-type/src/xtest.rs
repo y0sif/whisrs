@@ -38,7 +38,9 @@
 //!   distinct keysyms than spare keycodes the text is typed in stretches,
 //!   rebinding the least recently used keycodes in between.
 //! - Spare keycodes are taken from the low end: mutter and muffin take
-//!   theirs from the top.
+//!   theirs from the top. Empty keycodes that Chromium gives a key code of
+//!   its own are not used: Electron terminals would type U+0000 on them
+//!   (see `chromium_names_keycode`).
 //! - The keymap is read again before each change. If the group or a key
 //!   the text uses changed, the rest of the text is planned again.
 //! - Every binding is undone after the text. The bindings are recorded in
@@ -208,11 +210,35 @@ impl DeviceMap {
 }
 
 /// The empty keycodes of both maps, lowest first. Keycode 8 is left out:
-/// it is evdev's `KEY_RESERVED`, which some clients drop.
+/// it is evdev's `KEY_RESERVED`, which some clients drop. So are the
+/// keycodes [`chromium_names_keycode`].
 fn empty_keycodes(xtest: &DeviceMap, master: &DeviceMap) -> Vec<u8> {
     (9..=xtest.max_keycode)
         .filter(|&keycode| xtest.is_empty(keycode) && master.is_empty(keycode))
+        .filter(|&keycode| !chromium_names_keycode(keycode))
         .collect()
+}
+
+/// Whether Chromium, and so every Electron app, gives `keycode` a key code
+/// of its own when it does not know the key's keysym.
+///
+/// Chromium does not see a spare binding in its own keymap: on a spare
+/// key, its keydown event has `key` U+0000 and the key code of its
+/// fallback table for evdev keycodes (`DefaultKeyboardCodeFromHardwareKeycode`:
+/// the keys up to Menu, plus a few ChromeOS keys). The keypress event that
+/// follows has the right character. xterm.js, the terminal of VS Code and
+/// other Electron apps, types `key` on keydown when the key code is 48 or
+/// more, so on such a keycode it types U+0000 instead. On evdev `us` and
+/// `il` maps the empty keycodes it names are 93 (Zenkaku/Hankaku), 97 (Ro),
+/// 103 (keypad JP comma) and 132 (Yen). Its key code 0 for the others
+/// leaves the character to the keypress.
+fn chromium_names_keycode(keycode: u8) -> bool {
+    match keycode {
+        // Unknown or unsupported in the fallback table.
+        92 | 98 | 99 | 101 | 120 | 126 => false,
+        9..=135 | 166 | 167 | 181 | 212 | 232 | 233 => true,
+        _ => false,
+    }
 }
 
 /// One stretch of [`plan_segments`]: keycodes to bind, then keys to send.
@@ -1103,6 +1129,14 @@ mod tests {
         let master = xtest.clone();
         let spares = empty_keycodes(&xtest, &master);
         assert!(!spares.contains(&8), "keycode 8 is never used");
+        for keycode in [93, 97, 103, 132] {
+            assert!(xtest.is_empty(keycode), "keycode {keycode} is empty in us");
+            assert!(
+                !spares.contains(&keycode),
+                "Chromium names keycode {keycode}, so xterm.js would type U+0000"
+            );
+        }
+        assert!(spares.contains(&120), "Chromium leaves keycode 120 unknown");
         assert!(spares.windows(2).all(|w| w[0] < w[1]));
         assert!(spares.iter().all(|&k| xtest.is_empty(k)));
         let first = spares[0];
