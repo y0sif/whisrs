@@ -95,6 +95,10 @@ virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
   backend = "xtest"
   key_delay_ms = 0
   ```
+
+  With IBus running, keep `key_delay_ms` at 1 or more: IBus handles key events
+  asynchronously, and a burst with no pause comes out in the wrong order once it holds
+  characters outside ASCII (another script, accents, spare keycodes).
 - `key_delay_ms` (default 2) is the pause between keys. Raise it to 4 to 10 when a terminal UI
   drops characters (some Ink-based ones, such as Claude Code, do); uinput treats 0 as 1.
 - `paste = true` pastes with Ctrl+V (Ctrl+Shift+V in a terminal) instead of typing, which

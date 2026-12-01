@@ -124,7 +124,8 @@ If a long dictation appears one character at a time instead of all at once: on X
 types through uinput, which waits at least 1 ms after every key event, so the text takes
 seconds to type out. XTEST types the whole block almost at once. Set `[input] backend =
 "xtest"` and `key_delay_ms = 0` as [Typing](configuration.md#typing) shows, then run
-`whisrs restart`. `paste = true` is also instant, but it borrows the clipboard.
+`whisrs restart`. `paste = true` is also instant, but it borrows the clipboard. With IBus
+running, use `key_delay_ms = 1` instead: at 0, IBus can swap the order of the characters.
 
 ## Daemon not running
 
