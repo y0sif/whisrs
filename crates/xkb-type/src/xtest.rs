@@ -1126,11 +1126,15 @@ mod tests {
     #[test]
     fn spare_keycodes_are_the_empty_ones_from_the_bottom() {
         let mut xtest = server("us", "");
+        // Empty on evdev `us` in older xkeyboard-config; newer releases
+        // bind some of them, so empty them here.
+        for keycode in [93, 97, 103, 120, 132] {
+            xtest.keys[usize::from(keycode - xtest.first)] = spare_map(0);
+        }
         let master = xtest.clone();
         let spares = empty_keycodes(&xtest, &master);
         assert!(!spares.contains(&8), "keycode 8 is never used");
         for keycode in [93, 97, 103, 132] {
-            assert!(xtest.is_empty(keycode), "keycode {keycode} is empty in us");
             assert!(
                 !spares.contains(&keycode),
                 "Chromium names keycode {keycode}, so xterm.js would type U+0000"
