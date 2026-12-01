@@ -22,12 +22,12 @@ jobs:
         include:
           - name: Linux x86_64
             arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             artifact: whisrs-linux-x86_64
             features: ""
           - name: Linux x86_64 (no local-whisper)
             arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             artifact: whisrs-linux-x86_64-minimal
             features: "--no-default-features --features tray,overlay,hooks,recording,mcp"
           - name: Linux aarch64
