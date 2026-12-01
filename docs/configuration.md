@@ -77,9 +77,16 @@ whisrs types through a virtual keyboard. `[input] backend = "auto"` uses the Way
 virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
 
 - `xtest` (X11 only, never picked by `auto`) types through the X server: no `/dev/uinput`
-  access needed, and `key_delay_ms = 0` drops no keys. It refuses to start on Xwayland, when
-  an XKB option moves Ctrl or Shift, and when the X server's keyboard layout differs from
-  the one whisrs detected (run `setxkbmap` with your layout).
+  access needed, and `key_delay_ms = 0` drops no keys. It reads the X server's keymap and
+  the layout active at that moment, so with two layouts (`us,il`) the text comes out right
+  whichever one is active; a character the active layout lacks is pasted. It refuses to
+  start on Xwayland and when an XKB option moves Ctrl or Shift.
+- `xtest_spare_keycodes = true` (with `xtest`) types those characters instead of pasting
+  them: each is bound, for the length of the text, to a keycode your keymap leaves empty,
+  so the clipboard is never touched and the active layout never switched. Every binding is
+  a keymap change all X clients see; whisrs makes one per stretch of text and undoes them
+  after. A text that needs more distinct characters than there are empty keycodes (about
+  19 on a usual keymap) pauses about 150 ms per extra stretch.
 - On X11, `xtest` is the fast choice. uinput waits at least 1 ms after every key event, so
   a long dictation takes seconds to type; XTEST at `key_delay_ms = 0` types it almost at once:
 
