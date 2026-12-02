@@ -7,9 +7,12 @@
 //! Ogg (OpenAI, Groq, Deepgram REST) and for an ASR sidecar when the user
 //! picks it.
 //!
-//! The encoder is libopus itself, as `unsafe-libopus` (libopus 1.3.1
-//! translated to Rust, wrapped in [`libopus`]): no C toolchain or cmake to
-//! build it, and nothing needed at run time.
+//! The encoder is libopus itself, from one of two places ([`libopus`]): the
+//! `opus` feature compiles in `unsafe-libopus` (libopus 1.3.1 translated to
+//! Rust), with no C toolchain or cmake and nothing needed at run time; the
+//! `opus-system` feature links the system's shared libopus through
+//! pkg-config, so the distribution keeps it updated. Only the encoder calls
+//! differ; the Ogg stream below is the same.
 //!
 //! The stream follows RFC 7845: an `OpusHead` page whose pre-skip is the
 //! encoder's lookahead at 48 kHz, an `OpusTags` page, then 20 ms packets, a

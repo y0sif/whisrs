@@ -50,6 +50,16 @@ That is the minimal release build. Dropping `recording,mcp` too leaves out the r
 feature and `whisrs mcp` (which needs it); dropping `opus` leaves out Ogg Opus uploads
 (`[audio] upload_format`).
 
+Two features give the Opus encoder for those uploads; either one is enough:
+
+- `opus` (default) compiles in `unsafe-libopus`, libopus translated to Rust. It needs nothing
+  at build time beyond Rust, and nothing at run time.
+- `opus-system` links the system's shared libopus instead, so the distribution keeps the
+  encoder updated. Building needs pkg-config and the libopus development files (`libopus-dev`,
+  `opus-devel`, `opus`); running needs the libopus library (`libopus0`, `opus`), which most
+  desktops already have. With both features on, `opus-system` encodes:
+  `--no-default-features --features tray,overlay,hooks,recording,mcp,opus-system`.
+
 ### Running locally
 
 ```bash
@@ -81,6 +91,10 @@ cargo test
 cargo clippy --all-targets --no-default-features --features tray,overlay,hooks -- -D warnings
 cargo clippy --all-targets --no-default-features --features tray,overlay,hooks,recording -- -D warnings
 cargo test --no-default-features --features tray,overlay,hooks
+
+# The system libopus encoder (needs libopus-dev)
+cargo clippy --all-targets --no-default-features --features tray,overlay,hooks,opus-system -- -D warnings
+cargo test --no-default-features --features tray,overlay,hooks,opus-system --lib transcription::
 
 # The workspace crates (root `cargo test` skips their tests)
 cargo clippy -p xkb-type --all-features --all-targets -- -D warnings

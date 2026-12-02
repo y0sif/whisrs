@@ -22,6 +22,7 @@ categories = ["multimedia::audio", "accessibility", "command-line-utilities"]
 readme = "README.md"
 # The crates.io package: what a build and its tests read, plus the files a packager installs.
 include = [
+    "/build.rs",
     "/src/**/*.rs",
     "/src/overlay/font/*.ttf",
     "/src/overlay/font/OFL.txt",
@@ -75,6 +76,11 @@ mcp = ["recording", "dep:rmcp", "dep:schemars"]
 # Opus, about a tenth of the WAV. libopus (translated to Rust, so no C
 # toolchain) is built in; without the feature, "opus" warns and sends WAV.
 opus = ["dep:unsafe-libopus", "dep:ogg"]
+# The same Ogg Opus uploads, encoded by the system's shared libopus instead,
+# found through pkg-config at build time (libopus-dev, opus-devel or opus)
+# and loaded at run time (libopus0, opus), so the distribution updates it.
+# With `opus` on too, this one encodes.
+opus-system = ["dep:pkg-config", "dep:ogg"]
 # GPU backends for the bundled whisper.cpp. Opt-in at build time: the backend
 # has to be linked in, so there is no runtime switch, and CPU stays the default.
 # The `whisper-rs?/…` weak syntax applies the feature to whisper-rs without
@@ -109,7 +115,7 @@ futures-util = "0.3"
 hound = "3"
 libc = "0.2"
 notify-rust = "4"
-# Ogg pages for Opus uploads (feature `opus`).
+# Ogg pages for Opus uploads (features `opus` and `opus-system`).
 ogg = { version = "0.9", optional = true }
 # The `whisrs config` TUI, in the CLI binary only (whisrsd never uses it).
 # Default features off: no calendar widget, macros or layout cache.
@@ -199,3 +205,7 @@ claxon = "0.4"
 tempfile = "3"
 # start_paused tests need tokio's paused clock ("test-util" is not in "full").
 tokio = { version = "1", features = ["test-util"] }
+
+[build-dependencies]
+# Finds the system libopus for feature `opus-system` (build.rs).
+pkg-config = { version = "0.3", optional = true }
