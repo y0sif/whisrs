@@ -85,8 +85,8 @@ virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
   them: each is bound, for the length of the text, to a keycode your keymap leaves empty,
   so the clipboard is never touched and the active layout never switched. Every binding is
   a keymap change all X clients see; whisrs makes one per stretch of text and undoes them
-  after. A text that needs more distinct characters than there are empty keycodes (about
-  19 on a usual keymap) pauses about 150 ms per extra stretch.
+  after. A text that needs more distinct characters than there are empty keycodes pauses
+  about 150 ms per extra stretch.
 - On X11, `xtest` is the fast choice. uinput waits at least 1 ms after every key event, so
   a long dictation takes seconds to type; XTEST at `key_delay_ms = 0` types it almost at once:
 

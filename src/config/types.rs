@@ -738,8 +738,8 @@ fn default_vad() -> String {
 /// server, and a fast burst overflows it: the server drops the rest of the
 /// text. The opt-in XTEST backend sends keys straight to the X server
 /// instead, so nothing is dropped even at `key_delay_ms = 0`. `auto` never
-/// picks it. It refuses to start on Xwayland and when the X server's XTEST
-/// keyboard has a different layout than the detected one.
+/// picks it. It refuses to start on Xwayland and when an XKB option moved
+/// Shift or Ctrl.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum InjectorBackend {
@@ -752,8 +752,7 @@ pub enum InjectorBackend {
     /// Force `zwp_virtual_keyboard_v1` (errors at startup if unsupported).
     WaylandVk,
     /// Force the X11 XTEST extension (errors at startup without an X server,
-    /// on Xwayland, or when the XTEST keyboard types differently than the
-    /// detected layout, e.g. an XKB option moved Ctrl or Shift).
+    /// on Xwayland, or when an XKB option moved Shift or Ctrl).
     Xtest,
 }
 

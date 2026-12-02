@@ -1127,10 +1127,10 @@ fn new_uinput_keyboard(
 /// `Auto` prefers the layout-independent Wayland virtual keyboard when a
 /// Wayland session is detected, falling back to uinput when the compositor
 /// lacks `zwp_virtual_keyboard_v1`. XTEST is never picked by `Auto`: it is
-/// opt-in (`backend = "xtest"`) and refuses to start when the X server's
-/// XTEST keyboard has a different layout than the detected one. `prewarm`
-/// only affects the uinput path (the Wayland backend ships its own keymap
-/// and XTEST creates no device, so no settle delay is needed).
+/// opt-in (`backend = "xtest"`) and refuses to start on Xwayland and when
+/// an XKB option moved Shift or Ctrl. `prewarm` only affects the uinput
+/// path (the Wayland backend ships its own keymap and XTEST creates no
+/// device, so no settle delay is needed).
 /// `spare_keycodes` only affects XTEST.
 fn new_keyboard(
     key_delay: std::time::Duration,

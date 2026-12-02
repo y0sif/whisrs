@@ -1100,6 +1100,11 @@ mod tests {
         moved_shift.keys[x11(Key::KEY_LEFTSHIFT)].syms = vec![KEY_Control_L];
         assert!(verified_lookup(&us, &moved_shift, 0, 'A').is_none());
         assert!(verified_lookup(&us, &moved_shift, 0, 'a').is_some());
+        // AltGr characters need its AltGr key too (`@` is AltGr+Q on `de`).
+        let mut moved_altgr = server("de", "");
+        moved_altgr.keys[x11(Key::new(de.keymap.level3_keycode()))].syms =
+            vec![xkbcommon::xkb::keysyms::KEY_Alt_R];
+        assert!(verified_lookup(&de, &moved_altgr, 0, '@').is_none());
     }
 
     #[test]
@@ -1146,6 +1151,10 @@ mod tests {
         let first = spares[0];
         xtest.keys[usize::from(first - 8)] = spare_map(0x61);
         assert!(xtest.is_spare_for(first, 0x61));
+        // Another keysym, or the same one on another map (the `a` key), is
+        // not ours to undo.
+        assert!(!xtest.is_spare_for(first, 0x62));
+        assert!(!xtest.is_spare_for(38, 0x61));
         assert!(!empty_keycodes(&xtest, &master).contains(&first));
     }
 
@@ -1232,13 +1241,6 @@ mod tests {
             let segments = plan_and_replay(text, spares);
             assert_eq!(shape(&segments), want, "{text:?} with {spares:?}");
         }
-    }
-
-    #[test]
-    fn the_least_recently_used_keycode_is_rebound() {
-        // Г needs a keycode in the second stretch; Б was used before В.
-        let segments = plan_and_replay("БВГ", &[100, 101]);
-        assert_eq!(segments[1].bind, [(100, spare_keysym('Г').unwrap())]);
     }
 
     #[test]

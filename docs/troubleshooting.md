@@ -125,7 +125,7 @@ types through uinput, which waits at least 1 ms after every key event, so the te
 seconds to type out. XTEST types the whole block almost at once. Set `[input] backend =
 "xtest"` and `key_delay_ms = 0` as [Typing](configuration.md#typing) shows, then run
 `whisrs restart`. `paste = true` is also instant, but it borrows the clipboard. With IBus
-running, use `key_delay_ms = 1` instead: at 0, IBus can swap the order of the characters.
+running, see the IBus note in [Typing](configuration.md#typing).
 
 ## Daemon not running
 
