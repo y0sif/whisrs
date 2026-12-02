@@ -318,6 +318,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         });
 
         assert_eq!(request.model, "Whisper-Tiny");
@@ -339,6 +340,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         }
     }
 

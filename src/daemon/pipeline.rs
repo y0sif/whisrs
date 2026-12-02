@@ -1548,6 +1548,7 @@ pub(crate) fn build_transcription_config(config: &Config, language: &str) -> Tra
         diarize: false,
         vad: config.audio.vad(),
         soft_voices: true,
+        upload: Some(config.audio.upload_codec()),
     }
 }
 
@@ -1574,6 +1575,7 @@ fn batch_transcription_config(
             diarize: false,
             vad: config.audio.vad(),
             soft_voices: true,
+            upload: Some(config.audio.upload_codec()),
         }
     }
 }

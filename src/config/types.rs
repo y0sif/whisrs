@@ -694,6 +694,13 @@ pub struct AudioConfig {
     /// A string, not an enum, so a typo never stops the config from loading.
     #[serde(default = "default_vad")]
     pub vad: String,
+    /// What a dictation goes to a cloud batch backend as: `"wav"` (default,
+    /// uncompressed) or `"opus"` (Ogg Opus, about a tenth of the bytes; needs
+    /// the `opus` build feature). Recordings keep their own format. Unknown
+    /// values fall back to `"wav"`; [`Config::validate`] warns. A string, not
+    /// an enum, so a typo never stops the config from loading.
+    #[serde(default = "default_upload_format")]
+    pub upload_format: String,
 }
 
 impl AudioConfig {
@@ -701,6 +708,48 @@ impl AudioConfig {
     pub fn vad(&self) -> Vad {
         parse_vad(&self.vad).unwrap_or_default()
     }
+
+    /// Parsed [`Self::upload_format`] as this build can send it: unknown
+    /// values, and `"opus"` in a build without the `opus` feature, are WAV.
+    pub fn upload_codec(&self) -> UploadCodec {
+        match parse_upload_format(&self.upload_format) {
+            Some(UploadCodec::Opus) if cfg!(feature = "opus") => UploadCodec::Opus,
+            _ => UploadCodec::Wav,
+        }
+    }
+}
+
+/// `[audio] upload_format`: how a dictation is encoded for a cloud batch
+/// backend (OpenAI, Groq, Deepgram REST, an ASR sidecar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UploadCodec {
+    /// 16 kHz mono 16-bit PCM WAV, as recorded.
+    #[default]
+    Wav,
+    /// Ogg Opus at 24 kb/s, voice tuned.
+    Opus,
+}
+
+/// Parse a `[audio] upload_format` value (trimmed, case-insensitive). `None`
+/// if unknown.
+pub fn parse_upload_format(s: &str) -> Option<UploadCodec> {
+    Some(match s.trim().to_ascii_lowercase().as_str() {
+        "wav" => UploadCodec::Wav,
+        "opus" => UploadCodec::Opus,
+        _ => return None,
+    })
+}
+
+/// Canonical `[audio] upload_format` spelling of `codec`.
+pub fn upload_format_name(codec: UploadCodec) -> &'static str {
+    match codec {
+        UploadCodec::Wav => "wav",
+        UploadCodec::Opus => "opus",
+    }
+}
+
+fn default_upload_format() -> String {
+    upload_format_name(UploadCodec::default()).to_string()
 }
 
 /// Parse a `[audio] vad` value (trimmed, case-insensitive). `None` if unknown.
@@ -922,6 +971,7 @@ impl Default for AudioConfig {
         Self {
             device: default_device(),
             vad: default_vad(),
+            upload_format: default_upload_format(),
         }
     }
 }
@@ -2370,6 +2420,22 @@ impl Config {
             });
         }
 
+        match parse_upload_format(&self.audio.upload_format) {
+            None => warnings.push(ConfigWarning {
+                message: format!(
+                    "[audio] upload_format = {:?} is not a known format, using \"wav\". Use \
+                     wav or opus.",
+                    self.audio.upload_format
+                ),
+            }),
+            Some(UploadCodec::Opus) if !cfg!(feature = "opus") => warnings.push(ConfigWarning {
+                message: "[audio] upload_format = \"opus\", but this whisrs was built without \
+                          the opus feature, so dictation is sent as WAV"
+                    .to_string(),
+            }),
+            Some(_) => {}
+        }
+
         if self.general.silence_timeout_ms == 0 {
             warnings.push(ConfigWarning {
                 message: "[general] silence_timeout_ms is 0, so auto-stop is off: dictation, \
@@ -3408,10 +3474,10 @@ impl Config {
     /// stop at groq, openai and asr-sidecar. It is a real backend and it does
     /// send the prompt, but the `whisrs-linux-{x86_64,aarch64}-minimal`
     /// release artifacts are built `--no-default-features --features
-    /// tray,overlay,hooks,recording,mcp`, and in those binaries the stub that
-    /// stands in for it bails with "local-whisper feature not enabled". Half the artifacts
-    /// this project ships cannot act on that advice, and a warning cannot tell
-    /// which binary it is running in. The test helper
+    /// tray,overlay,hooks,recording,mcp,opus`, and in those binaries the stub
+    /// that stands in for it bails with "local-whisper feature not enabled".
+    /// Half the artifacts this project ships cannot act on that advice, and a
+    /// warning cannot tell which binary it is running in. The test helper
     /// `assert_inert_prompt_advice_is_reachable` holds the line, and it bans
     /// the name from the whole message rather than from the recommendation
     /// sentences alone: a message here has no other reason to say it, so
@@ -4229,7 +4295,7 @@ mod tests {
     /// `local-whisper` is the third name no warning may send the user to, for
     /// a different reason. It is a real backend in the default build, but the
     /// `whisrs-linux-{x86_64,aarch64}-minimal` release artifacts are built
-    /// `--no-default-features --features tray,overlay,hooks,recording,mcp` (see
+    /// `--no-default-features --features tray,overlay,hooks,recording,mcp,opus` (see
     /// `.github/workflows/release.yml`), and in those binaries the stub that
     /// stands in for it bails with "local-whisper feature not enabled". Half
     /// the artifacts this project ships cannot act on the advice, and the
@@ -4609,6 +4675,52 @@ mod tests {
         assert_eq!(parse_vad(vad_name(Vad::Earshot)), Some(Vad::Earshot));
         assert_eq!(parse_vad(vad_name(Vad::Rms)), Some(Vad::Rms));
         assert_eq!(AudioConfig::default().vad(), Vad::Earshot);
+    }
+
+    /// `[audio] upload_format`: wav by default, opus in any case (WAV in a
+    /// build without the `opus` feature, with a warning), and an unknown value
+    /// warns and uses wav.
+    #[test]
+    fn audio_upload_format_default_opus_and_unknown() {
+        let config: Config = toml::from_str("[general]\nbackend = \"groq\"\n").unwrap();
+        assert_eq!(config.audio.upload_format, "wav");
+        assert_eq!(config.audio.upload_codec(), UploadCodec::Wav);
+        let opus = "[audio]\nupload_format = \" Opus \"\n";
+        assert!(unknown_config_keys(opus).is_empty());
+
+        let warnings = |config: &Config| -> Vec<String> {
+            config
+                .validate()
+                .unwrap()
+                .into_iter()
+                .map(|w| w.message)
+                .filter(|m| m.contains("[audio] upload_format"))
+                .collect()
+        };
+        let built = cfg!(feature = "opus");
+        // (value, codec sent, warning expected)
+        for (value, codec, warns) in [
+            ("wav", UploadCodec::Wav, false),
+            (
+                " Opus ",
+                if built {
+                    UploadCodec::Opus
+                } else {
+                    UploadCodec::Wav
+                },
+                !built,
+            ),
+            ("flac", UploadCodec::Wav, true),
+        ] {
+            let mut config = validatable_config("groq");
+            config.audio.upload_format = value.to_string();
+            assert_eq!(config.audio.upload_codec(), codec, "{value:?}");
+            assert_eq!(warnings(&config).len(), usize::from(warns), "{value:?}");
+        }
+
+        for codec in [UploadCodec::Wav, UploadCodec::Opus] {
+            assert_eq!(parse_upload_format(upload_format_name(codec)), Some(codec));
+        }
     }
 
     /// `[openai-compatible-realtime]` is checked whole: a URL that is set and
@@ -7012,6 +7124,7 @@ mod tests {
                 diarize: false,
                 vad: Default::default(),
                 soft_voices: true,
+                upload: None,
             };
             assert!(
                 request

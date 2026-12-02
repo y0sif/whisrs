@@ -1,6 +1,7 @@
 //! OpenAI REST API transcription backend (non-streaming).
 //!
-//! Sends WAV audio (FLAC for whisper-1 recording chunks) to OpenAI's
+//! Sends WAV audio (Ogg Opus for dictation with `[audio] upload_format =
+//! "opus"`, FLAC for whisper-1 recording chunks) to OpenAI's
 //! `/v1/audio/transcriptions` endpoint via multipart HTTP POST. Same pattern
 //! as the Groq backend.
 
@@ -9,7 +10,8 @@ use reqwest::multipart;
 use serde::Deserialize;
 use tracing::{debug, warn};
 
-use super::flac::{recording_upload, UploadFormat};
+use super::flac::recording_upload;
+use super::upload::{BatchUpload, UploadFormat};
 use super::verbose_json::parse_verbose_segments;
 use super::{
     segments_by_phrase, StreamText, Transcript, TranscriptionBackend, TranscriptionConfig,
@@ -164,10 +166,13 @@ impl TranscriptionBackend for OpenAIRestBackend {
         config: &TranscriptionConfig,
     ) -> anyhow::Result<String> {
         check_audio_size(audio)?;
+        let prepared = BatchUpload::prepare(audio, config).await;
+        let upload = &prepared.upload;
 
         debug!(
-            "sending {} bytes to OpenAI API (model={}, language={})",
-            audio.len(),
+            "sending {} bytes ({}) to OpenAI API (model={}, language={})",
+            upload.bytes.len(),
+            upload.format.mime,
             config.model,
             config.language
         );
@@ -178,9 +183,12 @@ impl TranscriptionBackend for OpenAIRestBackend {
         } else {
             "json"
         };
-        let body = self
-            .post(audio, UploadFormat::WAV, config, response_format, &[])
-            .await?;
+        let started = std::time::Instant::now();
+        let result = self
+            .post(&upload.bytes, upload.format, config, response_format, &[])
+            .await;
+        prepared.log_request(started.elapsed(), result.is_ok());
+        let body = result?;
 
         let parsed: OpenAITranscriptionResponse = serde_json::from_str(&body)?;
         let text = parsed.text.trim().to_string();
@@ -259,6 +267,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         };
         let err = backend.transcribe(&[], &config).await.unwrap_err();
         assert!(err.to_string().contains("empty audio"));
@@ -275,6 +284,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         };
         let huge = vec![0u8; MAX_FILE_SIZE + 1];
         let err = backend.transcribe(&huge, &config).await.unwrap_err();
@@ -319,6 +329,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         };
         let err = backend.transcribe_segments(&[], &config).await.unwrap_err();
         assert!(err.to_string().contains("empty audio"));
@@ -341,6 +352,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         }
     }
 
@@ -368,23 +380,46 @@ mod tests {
         assert!(data.starts_with(b"fLaC"));
     }
 
+    /// Dictation goes as `[audio] upload_format` says: WAV, or Ogg Opus in a
+    /// build with the encoder (WAV without it).
     #[tokio::test]
-    async fn whisper_dictation_uploads_as_wav() {
-        let wav = crate::audio::wav::encode_wav(&[300i16; 16_000]).unwrap();
+    async fn dictation_uploads_in_the_configured_format() {
+        use crate::config::UploadCodec;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend = local_backend(&listener);
-        let server = tokio::spawn(serve_once(listener, r#"{"text": "hi"}"#));
-        let text = backend
-            .transcribe(&wav, &config_for("whisper-1"))
-            .await
-            .unwrap();
-        assert_eq!(text, "hi");
-        let request = server.await.unwrap();
-        let (headers, data) = request.file_part();
-        assert!(headers.contains("filename=\"audio.wav\""), "{headers}");
-        assert!(headers.contains("Content-Type: audio/wav"), "{headers}");
-        assert!(data.starts_with(&wav));
+        let wav = crate::audio::wav::encode_wav(&[300i16; 16_000]).unwrap();
+        let opus = cfg!(feature = "opus");
+        for (upload, file_name, mime, magic) in [
+            (None, "audio.wav", "audio/wav", &b"RIFF"[..]),
+            (Some(UploadCodec::Wav), "audio.wav", "audio/wav", b"RIFF"),
+            if opus {
+                (Some(UploadCodec::Opus), "audio.ogg", "audio/ogg", b"OggS")
+            } else {
+                (Some(UploadCodec::Opus), "audio.wav", "audio/wav", b"RIFF")
+            },
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = local_backend(&listener);
+            let server = tokio::spawn(serve_once(listener, r#"{"text": "hi"}"#));
+            let config = TranscriptionConfig {
+                upload,
+                ..config_for("whisper-1")
+            };
+            assert_eq!(backend.transcribe(&wav, &config).await.unwrap(), "hi");
+            let request = server.await.unwrap();
+            let (headers, data) = request.file_part();
+            assert!(
+                headers.contains(&format!("filename=\"{file_name}\"")),
+                "{headers}"
+            );
+            assert!(
+                headers.contains(&format!("Content-Type: {mime}")),
+                "{headers}"
+            );
+            assert!(data.starts_with(magic), "{upload:?}");
+            if magic == b"RIFF" {
+                assert!(data.starts_with(&wav));
+            }
+        }
     }
 
     #[tokio::test]
