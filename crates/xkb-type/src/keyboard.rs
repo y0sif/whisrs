@@ -384,11 +384,12 @@ impl Keyboard {
         }
     }
 
-    /// [`Keyboard::type_text_gated`] on XTEST: plan the text for the
-    /// server's keymap and active group, then bind the spare keycodes of
-    /// each stretch and send it. When the keymap changed before a stretch,
-    /// plan the rest again. The spare keycodes are unbound at the end, after
-    /// an error or a stop too; a failure to unbind is only logged.
+    /// [`Keyboard::type_text_gated`] on XTEST: unlock Caps Lock, plan the
+    /// text for the server's keymap and active group, then bind the spare
+    /// keycodes of each stretch and send it. When the keymap changed before a
+    /// stretch, plan the rest again. The spare keycodes are unbound at the
+    /// end, after an error or a stop too, and Caps Lock is locked again if it
+    /// was; a failure to do either is only logged.
     #[cfg(feature = "xtest")]
     fn type_text_xtest(
         &mut self,
@@ -397,6 +398,7 @@ impl Keyboard {
     ) -> anyhow::Result<Typed> {
         use crate::xtest::{BindError, MAX_REPLANS};
 
+        let caps = self.xtest().unlock_caps()?;
         let typed = (|| {
             let mut start = 0;
             for _ in 0..=MAX_REPLANS {
@@ -431,6 +433,9 @@ impl Keyboard {
         // the next connection.
         if let Err(_e) = self.xtest().unbind_all() {
             warn!("failed to unbind spare keycodes: {_e:#}");
+        }
+        if let Err(_e) = self.xtest().relock_caps(caps) {
+            warn!("failed to lock Caps Lock again: {_e:#}");
         }
         typed
     }

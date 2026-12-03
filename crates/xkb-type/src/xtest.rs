@@ -48,6 +48,17 @@
 //!   them undone by the next connection.
 //! - The XKB group is never locked: mutter and muffin lock their own group
 //!   again whenever a client changes it.
+//!
+//! # Caps Lock
+//!
+//! A locked Caps Lock capitalizes a letter on a key that does not use Lock
+//! to pick a level, as a spare keycode's, and apps do not agree on when it
+//! does (XKB lets a key type use up Lock, the core protocol does not). So
+//! [`XtestSink::unlock_caps`] unlocks the Lock modifier before a text,
+//! every text is planned without it, and [`XtestSink::relock_caps`] locks
+//! it again afterwards. Other locked modifiers (Num Lock) are left alone
+//! and planned with: they only change keypad keys, which a character is
+//! typed on only when no other key gives it.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -58,7 +69,7 @@ use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, PropMode, Window, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    AtomEnum, ConnectionExt as _, ModMask, PropMode, Window, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
 };
 use x11rb::protocol::xtest::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
@@ -90,6 +101,15 @@ const SPARE_RECORD_PROPERTY: &[u8] = b"_XKB_TYPE_SPARE_KEYCODES";
 /// Root window property with the XKB rule names the server's keymap was
 /// built from: rules, model, layout, variant and options, NUL-separated.
 const RULES_NAMES_PROPERTY: &[u8] = b"_XKB_RULES_NAMES";
+
+/// The Lock modifier's bit in a modifier mask.
+const LOCK_MASK: u8 = 0x02;
+
+/// The locked modifiers a text is planned with: `locked` without Lock,
+/// which [`XtestSink::unlock_caps`] unlocks while typing.
+fn typing_mods(locked: u8) -> u8 {
+    locked & !LOCK_MASK
+}
 
 /// How many times a text is planned again after the keymap changed under
 /// it before typing gives up.
@@ -583,6 +603,52 @@ impl XtestSink {
         Ok((u8::from(state.group), locked))
     }
 
+    /// Lock or unlock the Lock modifier (Caps Lock) of the master keyboard;
+    /// the server passes the lock on to its keyboards.
+    fn lock_caps(&self, locked: bool) -> anyhow::Result<()> {
+        let lock = if locked {
+            ModMask::LOCK
+        } else {
+            ModMask::from(0u16)
+        };
+        self.conn
+            .xkb_latch_lock_state(
+                self.master_id.into(),
+                ModMask::LOCK,
+                lock,
+                false,
+                xkb::Group::M1,
+                ModMask::from(0u16),
+                false,
+                0,
+            )
+            .context("failed to request a Caps Lock change")?
+            .check()
+            .context("the X server refused the Caps Lock change")?;
+        Ok(())
+    }
+
+    /// Unlock Caps Lock for typing; returns whether it was locked, which
+    /// is what [`Self::relock_caps`] must be told.
+    pub(crate) fn unlock_caps(&mut self) -> anyhow::Result<bool> {
+        let (_, locked) = self.get_state()?;
+        let caps = locked & LOCK_MASK != 0;
+        if caps {
+            self.lock_caps(false)?;
+        }
+        Ok(caps)
+    }
+
+    /// Lock Caps Lock again after typing if [`Self::unlock_caps`] unlocked
+    /// it, once the server has processed every key sent.
+    pub(crate) fn relock_caps(&mut self, was_locked: bool) -> anyhow::Result<()> {
+        if !was_locked {
+            return Ok(());
+        }
+        self.sync()?;
+        self.lock_caps(true)
+    }
+
     /// The server's XKB rule names as NUL-separated bytes, empty if unset.
     fn rules_names(&self) -> anyhow::Result<Vec<u8>> {
         let atom = self
@@ -624,7 +690,7 @@ impl XtestSink {
         let xtest = self.get_map(self.xtest_id)?;
         let master = self.get_map(self.master_id)?;
         let names = self.rules_names()?;
-        self.group_keymap(names, group, locked)?;
+        self.group_keymap(names, group, typing_mods(locked))?;
         let compiled = self.group_keymap.as_ref().expect("just set");
         let level3 = compiled.keymap.level3_keycode();
         let lookup = |ch| verified_lookup(compiled, &xtest, group, ch);
@@ -1040,6 +1106,36 @@ mod tests {
                 want,
                 "{group_info:#x} {group}"
             );
+        }
+    }
+
+    /// A text is planned for an unlocked Caps Lock, whatever the lock and
+    /// Num Lock are: lowercase without Shift, capitals with it.
+    #[test]
+    fn letters_are_planned_without_caps_lock() {
+        let fallback = KeyboardLayout {
+            layout: String::new(),
+            variant: String::new(),
+        };
+        let server = server("us,il", "");
+        const NUM_LOCK: u8 = 0x10;
+        for locked in [0, LOCK_MASK, NUM_LOCK, LOCK_MASK | NUM_LOCK] {
+            for group in [0, 1] {
+                let key = (names("us,il", ""), group, typing_mods(locked));
+                let keymap = GroupKeymap::compile(key, &fallback).unwrap();
+                let shift = |ch| verified_lookup(&keymap, &server, group, ch).map(|m| m.main.shift);
+                assert_eq!(
+                    shift('A'),
+                    Some(true),
+                    "'A', locked {locked:#x}, group {group}"
+                );
+                if group == 0 {
+                    assert_eq!(shift('a'), Some(false), "'a', locked {locked:#x}");
+                    assert_eq!(shift('1'), Some(false), "'1', locked {locked:#x}");
+                } else {
+                    assert_eq!(shift('ש'), Some(false), "'ש', locked {locked:#x}");
+                }
+            }
         }
     }
 
