@@ -60,6 +60,7 @@ They differ in:
 
 Bind `whisrs toggle`, `whisrs cancel` and the other commands in your compositor, or let
 whisrs listen for its own global hotkeys in `[hotkeys]`, `[[llm_commands]]` and `[[agents]]`.
+The built-in listener discovers keyboards connected after startup within a few seconds.
 
 - A hotkey is modifiers (`Super`, `Alt`, `Ctrl`, `Shift`) and a key: `A`-`Z`, `0`-`9`,
   `F1`-`F24`, `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, `Delete`, `Insert`, `Home`,
