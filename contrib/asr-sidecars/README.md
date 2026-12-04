@@ -14,7 +14,8 @@ POST /transcribe
 
 Multipart fields:
 
-- `file`: WAV audio
+- `file`: WAV audio (Ogg Opus for dictation when the user sets
+  `[audio] upload_format = "opus"`, so only for a sidecar that reads Ogg)
 - `model`: model identifier
 - `language`: ISO 639-1 language code; left out when the language is `auto`
 - `hotwords`: optional vocabulary/context prompt

@@ -1,7 +1,9 @@
 //! Generic HTTP ASR sidecar transcription backend.
 //!
 //! This backend keeps the Rust daemon independent from Python/PyTorch by
-//! sending WAV audio to a local HTTP sidecar.
+//! sending WAV audio to a local HTTP sidecar. Dictation goes as Ogg Opus
+//! instead when the user sets `[audio] upload_format = "opus"`: the server is
+//! unknown, so that is the user's call on whether it reads Ogg.
 //!
 //! Dictation sends a plain request and reads `text`. A recording chunk asks
 //! for timings as well ([`TimingForm`]), and falls back to transcribing
@@ -14,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use super::upload::{BatchUpload, UploadFormat};
 use super::verbose_json::{split_sentences, VerboseResponse, MAX_SEGMENT_MS};
 use super::{
     segments_by_phrase, StreamText, Transcript, TranscriptionBackend, TranscriptionConfig,
@@ -175,11 +178,13 @@ impl AsrSidecarBackend {
 }
 
 impl AsrSidecarBackend {
-    /// POST `audio` to the sidecar with `timing`'s fields and return the raw
-    /// success body. An HTTP 400 or 422 comes back as a [`BadRequest`].
+    /// POST `audio`, in `format`, to the sidecar with `timing`'s fields and
+    /// return the raw success body. An HTTP 400 or 422 comes back as a
+    /// [`BadRequest`].
     async fn post(
         &self,
         audio: &[u8],
+        format: UploadFormat,
         config: &TranscriptionConfig,
         timing: TimingForm,
     ) -> anyhow::Result<String> {
@@ -200,15 +205,16 @@ impl AsrSidecarBackend {
         }
 
         debug!(
-            "sending {} bytes to ASR sidecar (model={}, language={})",
+            "sending {} bytes ({}) to ASR sidecar (model={}, language={})",
             audio.len(),
+            format.mime,
             config.model,
             config.language
         );
 
         let file_part = multipart::Part::bytes(audio.to_vec())
-            .file_name("audio.wav")
-            .mime_str("audio/wav")?;
+            .file_name(format.file_name)
+            .mime_str(format.mime)?;
 
         let mut form = multipart::Form::new()
             .part("file", file_part)
@@ -290,7 +296,7 @@ impl AsrSidecarBackend {
     ) -> anyhow::Result<(TimingForm, String)> {
         loop {
             debug!("ASR sidecar recording request: {}", timing.describe());
-            match self.post(audio, config, timing).await {
+            match self.post(audio, UploadFormat::WAV, config, timing).await {
                 Ok(body) => return Ok((timing, body)),
                 Err(err) => match timing.next() {
                     Some(next) if err.is::<BadRequest>() => {
@@ -511,7 +517,14 @@ impl TranscriptionBackend for AsrSidecarBackend {
         audio: &[u8],
         config: &TranscriptionConfig,
     ) -> anyhow::Result<String> {
-        let body = self.post(audio, config, TimingForm::Plain).await?;
+        let prepared = BatchUpload::prepare(audio, config).await;
+        let upload = &prepared.upload;
+        let started = std::time::Instant::now();
+        let result = self
+            .post(&upload.bytes, upload.format, config, TimingForm::Plain)
+            .await;
+        prepared.log_request(started.elapsed(), result.is_ok());
+        let body = result?;
         let parsed: AsrSidecarResponse = serde_json::from_str(&body)?;
         let text = parsed.text.trim().to_string();
 
@@ -615,6 +628,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         }
     }
 
@@ -649,6 +663,45 @@ mod tests {
         config: &TranscriptionConfig,
     ) -> Transcript {
         backend.transcribe_segments(wav, config).await.unwrap()
+    }
+
+    /// Dictation goes as WAV unless the user picks Ogg Opus
+    /// (`[audio] upload_format`), in a build with the encoder; a recording
+    /// chunk stays WAV either way.
+    #[tokio::test]
+    async fn dictation_uploads_ogg_opus_only_when_asked() {
+        use crate::config::UploadCodec;
+
+        let wav = crate::audio::wav::encode_wav(&[300i16; 16_000]).unwrap();
+        let ogg = cfg!(feature = "opus");
+        for (upload, expect_ogg) in [
+            (None, false),
+            (Some(UploadCodec::Wav), false),
+            (Some(UploadCodec::Opus), ogg),
+        ] {
+            let (backend, server) = sidecar(vec![(200, r#"{"text": "ok"}"#)]).await;
+            let config = TranscriptionConfig {
+                upload,
+                ..test_config()
+            };
+            assert_eq!(backend.transcribe(&wav, &config).await.unwrap(), "ok");
+            let requests = server.await.unwrap();
+            let (headers, data) = requests[0].file_part();
+            let (file_name, mime, magic) = if expect_ogg {
+                ("audio.ogg", "audio/ogg", &b"OggS"[..])
+            } else {
+                ("audio.wav", "audio/wav", &b"RIFF"[..])
+            };
+            assert!(
+                headers.contains(&format!("filename=\"{file_name}\"")),
+                "{headers}"
+            );
+            assert!(
+                headers.contains(&format!("Content-Type: {mime}")),
+                "{headers}"
+            );
+            assert!(data.starts_with(magic), "{upload:?}");
+        }
     }
 
     #[tokio::test]

@@ -15,7 +15,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::audio::AudioChunk;
 
-use super::flac::{recording_upload, UploadFormat};
+use super::flac::recording_upload;
+use super::upload::{BatchUpload, UploadFormat};
 use super::{
     secs_to_ms, Segment, StreamText, Transcript, TranscriptionBackend, TranscriptionConfig, Word,
 };
@@ -652,9 +653,12 @@ impl TranscriptionBackend for DeepgramRestBackend {
             anyhow::bail!("cannot transcribe empty audio");
         }
 
+        let prepared = BatchUpload::prepare(audio, config).await;
+        let upload = &prepared.upload;
         debug!(
-            "sending {} bytes to Deepgram REST API (model={}, language={})",
-            audio.len(),
+            "sending {} bytes ({}) to Deepgram REST API (model={}, language={})",
+            upload.bytes.len(),
+            upload.format.mime,
             config.model,
             config.language
         );
@@ -664,7 +668,10 @@ impl TranscriptionBackend for DeepgramRestBackend {
         } else {
             &[]
         };
-        let body = self.post(audio, UploadFormat::WAV, config, extra).await?;
+        let started = std::time::Instant::now();
+        let result = self.post(&upload.bytes, upload.format, config, extra).await;
+        prepared.log_request(started.elapsed(), result.is_ok());
+        let body = result?;
 
         let parsed: DeepgramResponse = serde_json::from_str(&body)?;
         let text = parsed
@@ -1036,6 +1043,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         }
     }
 
@@ -1049,6 +1057,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         }
     }
 
@@ -1664,21 +1673,39 @@ mod tests {
         assert_eq!(decoded, samples);
     }
 
+    /// Dictation goes as `[audio] upload_format` says, labelled by
+    /// `Content-Type`: WAV, or Ogg Opus in a build with the encoder.
     #[tokio::test]
-    async fn dictation_uploads_as_wav() {
-        let config = query_config("nova-3", &[]);
-        let (_, wav) = tone_wav();
+    async fn dictation_uploads_in_the_configured_format() {
+        use crate::config::UploadCodec;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend = local_backend(&listener);
-        let server = tokio::spawn(serve_once(
-            listener,
-            r#"{"results": {"channels": [{"alternatives": [{"transcript": "hi"}]}]}}"#,
-        ));
-        assert_eq!(backend.transcribe(&wav, &config).await.unwrap(), "hi");
-        let request = server.await.unwrap();
-        assert_eq!(request.header("content-type"), Some("audio/wav"));
-        assert_eq!(request.body, wav);
+        let (_, wav) = tone_wav();
+        let ogg = cfg!(feature = "opus");
+        for (upload, expect_ogg) in [
+            (None, false),
+            (Some(UploadCodec::Wav), false),
+            (Some(UploadCodec::Opus), ogg),
+        ] {
+            let config = TranscriptionConfig {
+                upload,
+                ..query_config("nova-3", &[])
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = local_backend(&listener);
+            let server = tokio::spawn(serve_once(
+                listener,
+                r#"{"results": {"channels": [{"alternatives": [{"transcript": "hi"}]}]}}"#,
+            ));
+            assert_eq!(backend.transcribe(&wav, &config).await.unwrap(), "hi");
+            let request = server.await.unwrap();
+            if expect_ogg {
+                assert_eq!(request.header("content-type"), Some("audio/ogg"));
+                assert!(request.body.starts_with(b"OggS"));
+            } else {
+                assert_eq!(request.header("content-type"), Some("audio/wav"));
+                assert_eq!(request.body, wav);
+            }
+        }
     }
     /// A Cloudflare origin timeout (524) on a recording chunk is retried on the
     /// server-error schedule, here with short stand-ins for its waits.
