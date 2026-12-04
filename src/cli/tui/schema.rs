@@ -706,9 +706,9 @@ const AUDIO: &[Field] = &[
         "audio.upload_format",
         "upload format",
         Kind::Choice(catalog::UPLOAD_FORMATS),
-        "What a dictation goes to OpenAI, Groq, Deepgram or an ASR sidecar as: wav, or opus \
-         for about a tenth of the bytes, which is faster on a slow uplink. Recordings keep \
-         their own format.",
+        "What a dictation goes to the openai, groq, deepgram or asr-sidecar backend as: wav, \
+         or opus for about a tenth of the bytes, which is faster on a slow uplink. Other \
+         backends and recordings ignore it.",
     ),
 ];
 

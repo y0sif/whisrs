@@ -3,7 +3,7 @@
 //! Every batch backend gets WAV. A recording chunk may go up as FLAC
 //! ([`super::flac`]); a dictation, command or agent turn goes up as
 //! `[audio] upload_format` says ([`BatchUpload::prepare`]): the WAV, or Ogg Opus
-//! ([`super::opus`]) from OpenAI, Groq, Deepgram REST and an ASR sidecar.
+//! ([`super::opus`]) to OpenAI, Groq, Deepgram REST and an ASR sidecar.
 //! Encoding never fails a turn: on any error the WAV goes as it is.
 //!
 //! [`BatchUpload::log_request`] writes the turn's timing line: format,

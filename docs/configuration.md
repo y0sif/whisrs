@@ -57,9 +57,8 @@ They differ in:
   `[audio] upload_format = "opus"` sends dictation, command mode, `[[llm_commands]]` and
   agent turns as Ogg Opus at 24 kb/s instead, about a tenth of the bytes, to `openai`,
   `groq`, `deepgram` and `asr-sidecar` (only if your server reads Ogg). Recordings keep
-  their own format. A build without `opus` warns and sends WAV. The log
-  has one `upload:` line per request: bytes, encode time, request time, and kB/s, the
-  payload over the whole request (server time included), not the uplink speed.
+  their own format. `whisrsd` warns at startup when it does nothing: on another backend,
+  or in a build without `opus`.
 - **local-whisper with `segmentation = "none"`** types nothing until you stop, then waits
   for the whole dictation to decode (a few seconds per minute of speech on a GPU, longer on
   a CPU). Command mode and `[[llm_commands]]` always take this batch path.

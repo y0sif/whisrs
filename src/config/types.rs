@@ -2023,6 +2023,11 @@ enum BackendNameKind {
 struct BackendName {
     name: &'static str,
     kind: BackendNameKind,
+    /// Whether a dictation goes to it as `[audio] upload_format` says: true
+    /// exactly when its `transcribe` builds the request with
+    /// `BatchUpload::prepare`, whose Ogg Opus body each such backend's own
+    /// test pins. The streaming and local backends upload no file.
+    takes_upload_format: bool,
 }
 
 /// Every `[general] backend` string [`Config::validate`] accepts, in the order
@@ -2044,54 +2049,67 @@ const BACKEND_NAMES: &[BackendName] = &[
     BackendName {
         name: "deepgram",
         kind: BackendNameKind::Primary,
+        takes_upload_format: true,
     },
     BackendName {
         name: "deepgram-streaming",
         kind: BackendNameKind::Primary,
+        takes_upload_format: false,
     },
     BackendName {
         name: "groq",
         kind: BackendNameKind::Primary,
+        takes_upload_format: true,
     },
     BackendName {
         name: "openai",
         kind: BackendNameKind::Primary,
+        takes_upload_format: true,
     },
     BackendName {
         name: "openai-realtime",
         kind: BackendNameKind::Primary,
+        takes_upload_format: false,
     },
     BackendName {
         name: "openai-compatible-realtime",
         kind: BackendNameKind::Primary,
+        takes_upload_format: false,
     },
     BackendName {
         name: "local-whisper",
         kind: BackendNameKind::Primary,
+        takes_upload_format: false,
     },
     BackendName {
         name: "asr-sidecar",
         kind: BackendNameKind::Primary,
+        takes_upload_format: true,
     },
     BackendName {
         name: "local",
         kind: BackendNameKind::Alias,
+        takes_upload_format: false,
     },
     BackendName {
         name: "asr",
         kind: BackendNameKind::Alias,
+        takes_upload_format: true,
     },
     BackendName {
         name: "vibevoice",
         kind: BackendNameKind::Alias,
+        takes_upload_format: true,
     },
     BackendName {
         name: "local-vosk",
         kind: BackendNameKind::Stub,
+        takes_upload_format: false,
     },
     BackendName {
         name: "local-parakeet",
         kind: BackendNameKind::Stub,
+        takes_upload_format: false,
     },
 ];
 
@@ -2122,6 +2140,13 @@ fn backend_names_of(kind: BackendNameKind) -> Vec<&'static str> {
         .filter(|b| b.kind == kind)
         .map(|b| b.name)
         .collect()
+}
+
+/// Whether a dictation with `backend` goes up as `[audio] upload_format` says.
+fn takes_upload_format(backend: &str) -> bool {
+    BACKEND_NAMES
+        .iter()
+        .any(|b| b.name == backend && b.takes_upload_format)
 }
 
 /// What `[general] vocabulary` actually reaches on Deepgram, given the
@@ -2433,6 +2458,20 @@ impl Config {
                           the opus feature, so dictation is sent as WAV"
                     .to_string(),
             }),
+            Some(UploadCodec::Opus) if !takes_upload_format(backend) => {
+                let takers: Vec<_> = BACKEND_NAMES
+                    .iter()
+                    .filter(|b| b.kind == BackendNameKind::Primary && b.takes_upload_format)
+                    .map(|b| b.name)
+                    .collect();
+                warnings.push(ConfigWarning {
+                    message: format!(
+                        "[audio] upload_format = \"opus\" does nothing with backend = \
+                         \"{backend}\", which uploads no audio file. It applies to {}.",
+                        takers.join(", ")
+                    ),
+                });
+            }
             Some(_) => {}
         }
 
@@ -4679,7 +4718,7 @@ mod tests {
 
     /// `[audio] upload_format`: wav by default, opus in any case (WAV in a
     /// build without the `opus` feature, with a warning), and an unknown value
-    /// warns and uses wav.
+    /// warns and uses wav. Opus with a backend that uploads no file warns.
     #[test]
     fn audio_upload_format_default_opus_and_unknown() {
         let config: Config = toml::from_str("[general]\nbackend = \"groq\"\n").unwrap();
@@ -4698,24 +4737,33 @@ mod tests {
                 .collect()
         };
         let built = cfg!(feature = "opus");
-        // (value, codec sent, warning expected)
-        for (value, codec, warns) in [
-            ("wav", UploadCodec::Wav, false),
-            (
-                " Opus ",
-                if built {
-                    UploadCodec::Opus
-                } else {
-                    UploadCodec::Wav
-                },
-                !built,
-            ),
-            ("flac", UploadCodec::Wav, true),
+        let opus = if built {
+            UploadCodec::Opus
+        } else {
+            UploadCodec::Wav
+        };
+        // (backend, value, codec sent, warning expected)
+        for (backend, value, codec, warns) in [
+            ("groq", "wav", UploadCodec::Wav, false),
+            ("groq", " Opus ", opus, !built),
+            ("groq", "flac", UploadCodec::Wav, true),
+            ("deepgram", "opus", opus, !built),
+            ("deepgram-streaming", "opus", opus, true),
+            ("deepgram-streaming", "wav", UploadCodec::Wav, false),
         ] {
-            let mut config = validatable_config("groq");
+            let mut config = validatable_config(backend);
             config.audio.upload_format = value.to_string();
-            assert_eq!(config.audio.upload_codec(), codec, "{value:?}");
-            assert_eq!(warnings(&config).len(), usize::from(warns), "{value:?}");
+            assert_eq!(config.audio.upload_codec(), codec, "{backend} {value:?}");
+            let warnings = warnings(&config);
+            assert_eq!(warnings.len(), usize::from(warns), "{backend} {value:?}");
+            if built && warns && value == "opus" {
+                assert!(
+                    warnings[0].contains(&format!("backend = \"{backend}\""))
+                        && warnings[0].ends_with("deepgram, groq, openai, asr-sidecar."),
+                    "{}",
+                    warnings[0]
+                );
+            }
         }
 
         for codec in [UploadCodec::Wav, UploadCodec::Opus] {
