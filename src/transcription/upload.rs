@@ -164,7 +164,6 @@ async fn encode_opus<'a>(_wav: &'a [u8], unchanged: BatchUpload<'a>) -> BatchUpl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::wav::encode_wav;
 
     fn config(upload: Option<UploadCodec>) -> TranscriptionConfig {
         TranscriptionConfig {
@@ -179,40 +178,15 @@ mod tests {
         }
     }
 
-    /// Opus only for a turn that asks for it, in a build that has it; WAV
-    /// for everything else, including a recording phrase and empty audio.
+    /// Audio the encoder cannot take, empty or not a WAV, goes as it is when
+    /// the turn asks for Opus. (Each backend's wire test pins the Opus, WAV
+    /// and recording-phrase bodies.)
     #[tokio::test]
-    async fn dictation_upload_format_follows_the_config() {
-        let wav = encode_wav(&[300i16; 16_000]).unwrap();
-        let opus = if cfg!(feature = "opus") {
-            "audio/ogg"
-        } else {
-            "audio/wav"
-        };
-        for (upload, audio, mime) in [
-            (Some(UploadCodec::Opus), &wav[..], opus),
-            (Some(UploadCodec::Wav), &wav[..], "audio/wav"),
-            (None, &wav[..], "audio/wav"),
-            (Some(UploadCodec::Opus), &[][..], "audio/wav"),
-        ] {
-            let prepared = BatchUpload::prepare(audio, &config(upload)).await;
-            assert_eq!(prepared.upload.format.mime, mime, "{upload:?}");
-            if prepared.upload.format == UploadFormat::WAV {
-                assert_eq!(&prepared.upload.bytes[..], audio);
-                assert!(prepared.encoded_in.is_none());
-            } else {
-                assert!(prepared.upload.bytes.starts_with(b"OggS"));
-                assert!(prepared.encoded_in.is_some());
-            }
+    async fn audio_the_encoder_cannot_take_goes_as_it_is() {
+        for audio in [&b""[..], &b"RIFF but not really"[..]] {
+            let prepared = BatchUpload::prepare(audio, &config(Some(UploadCodec::Opus))).await;
+            assert_eq!(prepared.upload.format, UploadFormat::WAV, "{audio:?}");
+            assert_eq!(&prepared.upload.bytes[..], audio);
         }
-    }
-
-    /// A WAV the encoder refuses goes as it is.
-    #[tokio::test]
-    async fn an_encoder_failure_sends_the_wav() {
-        let not_wav = b"RIFF but not really".to_vec();
-        let prepared = BatchUpload::prepare(&not_wav, &config(Some(UploadCodec::Opus))).await;
-        assert_eq!(prepared.upload.format, UploadFormat::WAV);
-        assert_eq!(&prepared.upload.bytes[..], &not_wav[..]);
     }
 }

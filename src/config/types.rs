@@ -2033,7 +2033,7 @@ struct BackendName {
 /// Every `[general] backend` string [`Config::validate`] accepts, in the order
 /// the unknown-backend error lists them.
 ///
-/// One list, three readers, which is the point. `validate` rejects anything
+/// One list, several readers, which is the point. `validate` rejects anything
 /// not in here *before* the per-backend match, so a name absent from this
 /// const cannot be selected at all however many match arms it grows; the
 /// unknown-backend message is built from it, so the "Valid options" list
@@ -2042,7 +2042,7 @@ struct BackendName {
 /// to require a case per name, so a new backend whose `sends_prompt` is false
 /// cannot reach a user without the inert-prompt gate being taught about it.
 ///
-/// That chain is the whole reason this is a const rather than three hand-kept
+/// That chain is the whole reason this is a const rather than hand-kept
 /// lists: a test that enumerates its own cases stays green when a promptless
 /// backend is added to `validate` and `create_backend` but not to the gate.
 const BACKEND_NAMES: &[BackendName] = &[
