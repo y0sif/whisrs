@@ -10,6 +10,7 @@
 //! type with their own keymap.
 
 use std::ops::{ControlFlow, Range};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -45,6 +46,15 @@ const INITIAL_WARMUP_DELAY: Duration = Duration::from_secs(1);
 
 /// See [`Sink::min_delay`].
 const UINPUT_MIN_DELAY: Duration = Duration::from_millis(1);
+
+/// How long a fallback paste leaves its text on the clipboard after the
+/// paste keystroke, before the next paste or the restore replaces it. The
+/// target reads the clipboard when it handles the keystroke, which can be
+/// well after the keystroke reached the X server or compositor: Java Swing
+/// read its first paste of a text 300 to 400 ms late, and LibreOffice Writer
+/// some later ones, and a shorter wait pasted the user's clipboard or a
+/// neighbouring run's text there. Each pasted run costs this much.
+const PASTE_READ_WAIT: Duration = Duration::from_millis(400);
 
 /// Where a [`Keyboard`]'s key events go.
 enum Sink {
@@ -148,7 +158,7 @@ pub(crate) fn plan_steps(
 pub struct Keyboard {
     sink: Sink,
     keymap: XkbKeymap,
-    clipboard: Box<dyn ClipboardBackend>,
+    clipboard: Arc<dyn ClipboardBackend>,
     key_delay: Duration,
     managed_layouts: bool,
 }
@@ -273,7 +283,7 @@ impl Keyboard {
         Ok(Self {
             sink: Sink::Uinput(device),
             keymap,
-            clipboard,
+            clipboard: Arc::from(clipboard),
             key_delay,
             managed_layouts: false,
         })
@@ -297,7 +307,7 @@ impl Keyboard {
         Ok(Self {
             sink,
             keymap,
-            clipboard: default_clipboard(),
+            clipboard: Arc::from(default_clipboard()),
             key_delay,
             managed_layouts: false,
         })
@@ -514,35 +524,64 @@ impl Keyboard {
         self.sink.sync()
     }
 
-    /// Set clipboard to `text`, inject Ctrl+V, then restore previous content.
+    /// Paste `text` through the clipboard with Ctrl+V, then restore the
+    /// clipboard (see [`paste_with_restore`]). [`Keyboard::inject_ctrl_v`]
+    /// syncs, so the keys reach the server before the wait starts.
     fn paste_text(&mut self, text: &str) -> anyhow::Result<()> {
-        // Save current clipboard.
-        let saved = self.clipboard.get_text().ok();
+        let clipboard = Arc::clone(&self.clipboard);
+        paste_with_restore(clipboard.as_ref(), text, PASTE_READ_WAIT, || {
+            self.release_all_modifiers()?;
+            self.inject_ctrl_v()
+        })
+    }
+}
 
-        // Set new clipboard content.
-        self.clipboard
-            .set_text(text)
-            .context("failed to set clipboard for paste")?;
+/// Put `text` on `clipboard`, run `send_paste` (the paste keystroke), wait
+/// `read_wait` for the target to read the clipboard, then put back what the
+/// clipboard held before.
+///
+/// The wait is inline, never on another thread: the pasted runs of one text
+/// go out one after another, and a restore still pending when the next run
+/// starts would let that run save this run's text as the user's clipboard,
+/// and leave it there at the end. The restore is skipped when the clipboard
+/// no longer holds `text` (the user or another app copied something during
+/// the wait, which a restore would throw away), and when the clipboard could
+/// not be read before the paste (non-text content is never overwritten with
+/// a guess). A failed `send_paste` leaves `text` on the clipboard.
+fn paste_with_restore(
+    clipboard: &dyn ClipboardBackend,
+    text: &str,
+    read_wait: Duration,
+    send_paste: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let saved = clipboard.get_text().ok();
+    clipboard
+        .set_text(text)
+        .context("failed to set clipboard for paste")?;
 
-        // Small delay to ensure clipboard is ready.
-        thread::sleep(Duration::from_millis(10));
+    // Small delay to ensure clipboard is ready.
+    thread::sleep(Duration::from_millis(10));
 
-        // Inject Ctrl+V.
-        self.release_all_modifiers()?;
-        self.inject_ctrl_v()?;
+    send_paste()?;
+    thread::sleep(read_wait);
 
-        // Small delay before restoring clipboard.
-        thread::sleep(Duration::from_millis(50));
-
-        // Restore previous clipboard content.
-        if let Some(previous) = saved {
-            if let Err(_e) = self.clipboard.set_text(&previous) {
+    let Some(previous) = saved else {
+        return Ok(());
+    };
+    match clipboard.get_text() {
+        Ok(current) if current == text => {
+            if let Err(_e) = clipboard.set_text(&previous) {
                 warn!("failed to restore clipboard: {_e}");
             }
         }
-
-        Ok(())
+        Ok(_) => {
+            debug!("clipboard changed during paste; not restoring it");
+        }
+        Err(_e) => {
+            warn!("failed to read clipboard before restoring it, not restoring: {_e}");
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -656,6 +695,62 @@ mod tests {
             }
         }
         assert_eq!(covered, text);
+    }
+
+    /// A clipboard holding one text, shared with a fake app thread.
+    struct FakeClipboard(std::sync::Mutex<String>);
+
+    impl ClipboardBackend for FakeClipboard {
+        fn get_text(&self) -> anyhow::Result<String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+
+        fn set_text(&self, text: &str) -> anyhow::Result<()> {
+            *self.0.lock().unwrap() = text.to_string();
+            Ok(())
+        }
+
+        fn get_primary_selection(&self) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    /// Two pasted runs into an app that reads the clipboard some time after
+    /// each paste keystroke, the first time slowly. Each run pastes its own
+    /// text, the user's clipboard is back after a run, and a copy the user
+    /// makes during a paste is kept, not overwritten by the restore.
+    #[test]
+    fn a_paste_keeps_its_text_for_a_slow_read_and_restores_only_the_users_copy() {
+        let clipboard = Arc::new(FakeClipboard(std::sync::Mutex::new("user's copy".into())));
+        let document = Arc::new(std::sync::Mutex::new(String::new()));
+        // (text, when the app reads it after the keystroke, what the user
+        // copies right after that read, the clipboard after the run)
+        let runs = [
+            ("שלום", 100, None, "user's copy"),
+            ("עולם", 5, Some("copied meanwhile"), "copied meanwhile"),
+        ];
+        let mut apps = Vec::new();
+        for (text, read_after_ms, user_copy, clipboard_after) in runs {
+            paste_with_restore(clipboard.as_ref(), text, PASTE_READ_WAIT, || {
+                let clipboard = Arc::clone(&clipboard);
+                let document = Arc::clone(&document);
+                apps.push(thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(read_after_ms));
+                    let pasted = clipboard.get_text().unwrap();
+                    document.lock().unwrap().push_str(&pasted);
+                    if let Some(copy) = user_copy {
+                        clipboard.set_text(copy).unwrap();
+                    }
+                }));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(clipboard.get_text().unwrap(), clipboard_after, "{text:?}");
+        }
+        for app in apps {
+            app.join().unwrap();
+        }
+        assert_eq!(*document.lock().unwrap(), "שלוםעולם");
     }
 
     /// The gate is asked once per step, so a break mid-text stops at a step
