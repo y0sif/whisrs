@@ -38,7 +38,7 @@ impl UploadFormat {
         mime: "audio/flac",
         file_name: "audio.flac",
     };
-    #[cfg(any(feature = "opus", feature = "opus-system"))]
+    #[cfg(feature = "opus")]
     pub(crate) const OGG_OPUS: Self = Self {
         mime: "audio/ogg",
         file_name: "audio.ogg",
@@ -126,7 +126,7 @@ impl<'a> BatchUpload<'a> {
     }
 }
 
-#[cfg(any(feature = "opus", feature = "opus-system"))]
+#[cfg(feature = "opus")]
 async fn encode_opus<'a>(wav: &'a [u8], unchanged: BatchUpload<'a>) -> BatchUpload<'a> {
     use tracing::warn;
 
@@ -152,11 +152,11 @@ async fn encode_opus<'a>(wav: &'a [u8], unchanged: BatchUpload<'a>) -> BatchUplo
     }
 }
 
-/// Without the `opus` or `opus-system` feature there is no encoder: the WAV, unchanged. The
+/// Without the `opus` feature there is no encoder: the WAV, unchanged. The
 /// config never asks for Opus in such a build
 /// ([`AudioConfig::upload_codec`](crate::config::AudioConfig::upload_codec)),
 /// and its load warned once about an `upload_format = "opus"`.
-#[cfg(not(any(feature = "opus", feature = "opus-system")))]
+#[cfg(not(feature = "opus"))]
 async fn encode_opus<'a>(_wav: &'a [u8], unchanged: BatchUpload<'a>) -> BatchUpload<'a> {
     unchanged
 }
@@ -184,7 +184,7 @@ mod tests {
     #[tokio::test]
     async fn dictation_upload_format_follows_the_config() {
         let wav = encode_wav(&[300i16; 16_000]).unwrap();
-        let opus = if cfg!(any(feature = "opus", feature = "opus-system")) {
+        let opus = if cfg!(feature = "opus") {
             "audio/ogg"
         } else {
             "audio/wav"

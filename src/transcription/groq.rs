@@ -388,7 +388,7 @@ mod tests {
 
         // With `[audio] upload_format = "opus"`, Ogg Opus in a build with
         // the encoder.
-        #[cfg(any(feature = "opus", feature = "opus-system"))]
+        #[cfg(feature = "opus")]
         {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let backend = local_backend(&listener);

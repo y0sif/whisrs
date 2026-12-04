@@ -696,10 +696,9 @@ pub struct AudioConfig {
     pub vad: String,
     /// What a dictation goes to a cloud batch backend as: `"wav"` (default,
     /// uncompressed) or `"opus"` (Ogg Opus, about a tenth of the bytes; needs
-    /// the `opus` or `opus-system` build feature). Recordings keep their own
-    /// format. Unknown values fall back to `"wav"`; [`Config::validate`]
-    /// warns. A string, not an enum, so a typo never stops the config from
-    /// loading.
+    /// the `opus` build feature). Recordings keep their own format. Unknown
+    /// values fall back to `"wav"`; [`Config::validate`] warns. A string, not
+    /// an enum, so a typo never stops the config from loading.
     #[serde(default = "default_upload_format")]
     pub upload_format: String,
 }
@@ -711,13 +710,10 @@ impl AudioConfig {
     }
 
     /// Parsed [`Self::upload_format`] as this build can send it: unknown
-    /// values, and `"opus"` in a build without an Opus encoder (feature `opus`
-    /// or `opus-system`), are WAV.
+    /// values, and `"opus"` in a build without the `opus` feature, are WAV.
     pub fn upload_codec(&self) -> UploadCodec {
         match parse_upload_format(&self.upload_format) {
-            Some(UploadCodec::Opus) if cfg!(any(feature = "opus", feature = "opus-system")) => {
-                UploadCodec::Opus
-            }
+            Some(UploadCodec::Opus) if cfg!(feature = "opus") => UploadCodec::Opus,
             _ => UploadCodec::Wav,
         }
     }
@@ -2432,14 +2428,11 @@ impl Config {
                     self.audio.upload_format
                 ),
             }),
-            Some(UploadCodec::Opus) if !cfg!(any(feature = "opus", feature = "opus-system")) => {
-                warnings.push(ConfigWarning {
-                    message: "[audio] upload_format = \"opus\", but this whisrs was built without \
-                          an Opus encoder (feature opus or opus-system), so dictation is sent \
-                          as WAV"
-                        .to_string(),
-                })
-            }
+            Some(UploadCodec::Opus) if !cfg!(feature = "opus") => warnings.push(ConfigWarning {
+                message: "[audio] upload_format = \"opus\", but this whisrs was built without \
+                          the opus feature, so dictation is sent as WAV"
+                    .to_string(),
+            }),
             Some(_) => {}
         }
 
@@ -4685,8 +4678,8 @@ mod tests {
     }
 
     /// `[audio] upload_format`: wav by default, opus in any case (WAV in a
-    /// build without the `opus` or `opus-system` feature, with a warning), and an unknown
-    /// value warns and uses wav.
+    /// build without the `opus` feature, with a warning), and an unknown value
+    /// warns and uses wav.
     #[test]
     fn audio_upload_format_default_opus_and_unknown() {
         let config: Config = toml::from_str("[general]\nbackend = \"groq\"\n").unwrap();
@@ -4704,7 +4697,7 @@ mod tests {
                 .filter(|m| m.contains("[audio] upload_format"))
                 .collect()
         };
-        let built = cfg!(any(feature = "opus", feature = "opus-system"));
+        let built = cfg!(feature = "opus");
         // (value, codec sent, warning expected)
         for (value, codec, warns) in [
             ("wav", UploadCodec::Wav, false),

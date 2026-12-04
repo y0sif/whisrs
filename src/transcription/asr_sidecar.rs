@@ -673,7 +673,7 @@ mod tests {
         use crate::config::UploadCodec;
 
         let wav = crate::audio::wav::encode_wav(&[300i16; 16_000]).unwrap();
-        let ogg = cfg!(any(feature = "opus", feature = "opus-system"));
+        let ogg = cfg!(feature = "opus");
         for (upload, expect_ogg) in [
             (None, false),
             (Some(UploadCodec::Wav), false),

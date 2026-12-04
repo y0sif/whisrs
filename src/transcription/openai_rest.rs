@@ -387,7 +387,7 @@ mod tests {
         use crate::config::UploadCodec;
 
         let wav = crate::audio::wav::encode_wav(&[300i16; 16_000]).unwrap();
-        let opus = cfg!(any(feature = "opus", feature = "opus-system"));
+        let opus = cfg!(feature = "opus");
         for (upload, file_name, mime, magic) in [
             (None, "audio.wav", "audio/wav", &b"RIFF"[..]),
             (Some(UploadCodec::Wav), "audio.wav", "audio/wav", b"RIFF"),

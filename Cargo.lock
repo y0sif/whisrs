@@ -4409,7 +4409,6 @@ dependencies = [
  "libc",
  "notify-rust",
  "ogg",
- "pkg-config",
  "png",
  "prompt-echo",
  "ratatui",

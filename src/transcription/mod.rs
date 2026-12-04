@@ -67,7 +67,7 @@ pub mod openai_compatible_realtime;
 pub mod openai_realtime;
 pub mod openai_realtime_protocol;
 pub mod openai_rest;
-#[cfg(any(feature = "opus", feature = "opus-system"))]
+#[cfg(feature = "opus")]
 mod opus;
 pub mod phrase_split;
 pub mod retry;
