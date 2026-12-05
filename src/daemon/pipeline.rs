@@ -1006,11 +1006,20 @@ pub(crate) async fn transcribe_batch_audio(
 
     let config = batch_transcription_config(&context.config, language, opts.use_prompt);
 
-    let text = match context
-        .transcription_backend
-        .transcribe(&wav_data, &config)
+    // Keep the same audio for each attempt. Commands and agent instructions
+    // retain their existing behavior; dictation and recovery share this path.
+    let result = if matches!(opts.origin, BatchOrigin::Dictation) {
+        whisrs::transcription::retry::retry_rate_limited(std::time::Duration::from_secs(60), || {
+            context.transcription_backend.transcribe(&wav_data, &config)
+        })
         .await
-    {
+    } else {
+        context
+            .transcription_backend
+            .transcribe(&wav_data, &config)
+            .await
+    };
+    let text = match result {
         Ok(t) => t,
         Err(e) => {
             if opts.save_recovery {
@@ -2677,6 +2686,59 @@ pub(crate) mod tests {
         }
     }
 
+    /// Fails once with an HTTP status, then succeeds if called again.
+    struct RetryOnceBackend {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        status: u16,
+        retry_after: std::time::Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl TranscriptionBackend for RetryOnceBackend {
+        async fn transcribe(
+            &self,
+            _audio: &[u8],
+            _config: &TranscriptionConfig,
+        ) -> anyhow::Result<String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                if self.status == 429 {
+                    return Err(whisrs::transcription::RetryableHttpError {
+                        status: 429,
+                        retry_after: Some(self.retry_after),
+                        message: "rate limited".into(),
+                    }
+                    .into());
+                }
+                return Err(whisrs::transcription::HttpStatusError {
+                    status: self.status,
+                    message: "authentication failed".into(),
+                }
+                .into());
+            }
+            Ok("recovered transcript".into())
+        }
+
+        fn sends_prompt(&self, _config: &TranscriptionConfig) -> bool {
+            false
+        }
+
+        fn stream_text(&self) -> StreamText {
+            StreamText::Phrases
+        }
+
+        async fn transcribe_segments(
+            &self,
+            _audio: &[u8],
+            _config: &TranscriptionConfig,
+        ) -> anyhow::Result<whisrs::transcription::Transcript> {
+            unreachable!("the dictation batch path does not request segments")
+        }
+
+        fn max_segment_chunk_secs(&self, _config: &TranscriptionConfig) -> Option<u32> {
+            None
+        }
+    }
+
     /// Terms a user would put in `[general] vocabulary`. They are what
     /// `batch_transcription_config` turns into the prompt.
     const WIRING_VOCABULARY: [&str; 4] = ["Hyprland", "whisrs", "Wayland", "systemd"];
@@ -2719,6 +2781,48 @@ pub(crate) mod tests {
         (0..SAMPLE_RATE as usize / 2)
             .map(|i| if i % 2 == 0 { 8_000 } else { -8_000 })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn dictation_retries_rate_limits_but_not_authentication_errors() {
+        for (status, expected_calls) in [(429, 2), (401, 1)] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let context = context_with_backend(RetryOnceBackend {
+                calls: Arc::clone(&calls),
+                status,
+                retry_after: std::time::Duration::ZERO,
+            });
+            let result = transcribe_batch_audio(
+                &audio_that_passes_the_gate(),
+                &context,
+                "en",
+                &BatchOptions::dictation(),
+            )
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            if status == 429 {
+                assert_eq!(result.unwrap(), "recovered transcript");
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dictation_does_not_retry_before_a_long_retry_after() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let context = context_with_backend(RetryOnceBackend {
+            calls: Arc::clone(&calls),
+            status: 429,
+            retry_after: std::time::Duration::from_secs(61),
+        });
+        take_saved_recoveries();
+        let audio = audio_that_passes_the_gate();
+        let result =
+            transcribe_batch_audio(&audio, &context, "en", &BatchOptions::dictation()).await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(take_saved_recoveries(), [audio.len()]);
     }
 
     /// Audio the speech gate rejects (silence) never reaches the backend

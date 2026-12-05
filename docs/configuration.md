@@ -39,6 +39,10 @@ A streaming backend types text while you talk: `deepgram-streaming`, `openai-rea
 `openai-compatible-realtime`, and `local-whisper` (phrase by phrase). A batch backend sends
 the audio when you stop and types the whole transcript at once: `groq`, `openai`,
 `deepgram`, `asr-sidecar`, and `local-whisper` with `[local-whisper] segmentation = "none"`.
+Batch dictation retries rate limits and transient failures for up to 60 seconds of waiting.
+It honors `Retry-After` when present, otherwise backs off. If retries fail, the audio is
+saved for `whisrs transcribe-recovery`; a server-requested delay beyond the remaining
+budget is not shortened. The daemon remains in transcribing state while it retries.
 They differ in:
 
 - **Auto-stop.** Streaming dictation stops after `[general] silence_timeout_ms` of silence
