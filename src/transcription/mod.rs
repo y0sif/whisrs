@@ -67,10 +67,13 @@ pub mod openai_compatible_realtime;
 pub mod openai_realtime;
 pub mod openai_realtime_protocol;
 pub mod openai_rest;
+#[cfg(feature = "opus")]
+mod opus;
 pub mod phrase_split;
 pub mod retry;
 #[cfg(test)]
 pub(crate) mod test_server;
+mod upload;
 pub mod verbose_json;
 
 use async_trait::async_trait;
@@ -374,6 +377,11 @@ pub struct TranscriptionConfig {
     /// recording's system track
     /// ([`TrackKind::soft_voices`](crate::recording::TrackKind::soft_voices)).
     pub soft_voices: bool,
+    /// `[audio] upload_format` for a dictation, command or agent turn: what
+    /// a cloud batch backend sends the audio as. `None` for a recording,
+    /// whose chunks pick their own format (FLAC or WAV) and whose phrases
+    /// go as WAV.
+    pub upload: Option<crate::config::UploadCodec>,
 }
 
 impl TranscriptionConfig {
@@ -664,6 +672,7 @@ mod tests {
             diarize: false,
             vad: audio_silence_gate::Vad::Rms,
             soft_voices: true,
+            upload: None,
         }
     }
 

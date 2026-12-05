@@ -473,6 +473,7 @@ pub fn recording_transcription_config(
         diarize: false,
         vad: config.audio.vad(),
         soft_voices: true,
+        upload: None,
     }
 }
 
@@ -829,6 +830,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         };
 
         let backend = openai_realtime_backend(&config);
@@ -1013,6 +1015,7 @@ mod tests {
                 diarize: false,
                 vad: Default::default(),
                 soft_voices: true,
+                upload: None,
             };
             let wav = crate::audio::wav::encode_wav(&[0i16; 1600]).unwrap();
             for case in &cases {

@@ -10,7 +10,8 @@ use reqwest::multipart;
 use serde::Deserialize;
 use tracing::{debug, warn};
 
-use super::flac::{recording_upload, UploadFormat};
+use super::flac::recording_upload;
+use super::upload::{BatchUpload, UploadFormat};
 use super::verbose_json::parse_verbose_segments;
 use super::{StreamText, Transcript, TranscriptionBackend, TranscriptionConfig, UPLOAD_CHUNK_SECS};
 
@@ -172,17 +173,23 @@ impl TranscriptionBackend for GroqBackend {
         config: &TranscriptionConfig,
     ) -> anyhow::Result<String> {
         check_audio_size(audio)?;
+        let prepared = BatchUpload::prepare(audio, config).await;
+        let upload = &prepared.upload;
 
         debug!(
-            "sending {} bytes to Groq API (model={}, language={})",
-            audio.len(),
+            "sending {} bytes ({}) to Groq API (model={}, language={})",
+            upload.bytes.len(),
+            upload.format.mime,
             config.model,
             config.language
         );
 
-        let body = self
-            .post(audio, UploadFormat::WAV, config, &["word"])
-            .await?;
+        let started = std::time::Instant::now();
+        let result = self
+            .post(&upload.bytes, upload.format, config, &["word"])
+            .await;
+        prepared.log_request(started.elapsed(), result.is_ok());
+        let body = result?;
         let parsed: GroqTranscriptionResponse = serde_json::from_str(&body)?;
 
         if !parsed.words.is_empty() {
@@ -349,7 +356,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dictation_uploads_as_wav() {
+    async fn dictation_uploads_as_wav_or_ogg_opus() {
         // Language auto and a prompt, so the form's no-language and prompt
         // branches run too.
         let config = TranscriptionConfig {
@@ -360,6 +367,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         };
         let wav = encode_wav(&[300i16; 16_000]).unwrap();
 
@@ -377,6 +385,25 @@ mod tests {
         assert!(headers.contains("filename=\"audio.wav\""), "{headers}");
         assert!(headers.contains("Content-Type: audio/wav"), "{headers}");
         assert!(data.starts_with(&wav));
+
+        // With `[audio] upload_format = "opus"`, Ogg Opus in a build with
+        // the encoder.
+        #[cfg(feature = "opus")]
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = local_backend(&listener);
+            let server = tokio::spawn(serve_once(listener, r#"{"text": "hi"}"#));
+            let config = TranscriptionConfig {
+                upload: Some(crate::config::UploadCodec::Opus),
+                ..config
+            };
+            assert_eq!(backend.transcribe(&wav, &config).await.unwrap(), "hi");
+            let request = server.await.unwrap();
+            let (headers, data) = request.file_part();
+            assert!(headers.contains("filename=\"audio.ogg\""), "{headers}");
+            assert!(headers.contains("Content-Type: audio/ogg"), "{headers}");
+            assert!(data.starts_with(b"OggS"));
+        }
     }
 
     /// Short stand-ins for the server-error waits, so these tests talk to a
@@ -395,6 +422,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         };
         (encode_wav(&[300i16; 16_000]).unwrap(), config)
     }
