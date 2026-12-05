@@ -79,8 +79,9 @@ virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
 - `xtest` (X11 only, never picked by `auto`) types through the X server: no `/dev/uinput`
   access needed, and `key_delay_ms = 0` drops no keys. It reads the X server's keymap and
   the layout active at that moment, so with two layouts (`us,il`) the text comes out right
-  whichever one is active; a character the active layout lacks is pasted. It refuses to
-  start on Xwayland and when an XKB option moves Ctrl or Shift.
+  whichever one is active; a character the active layout lacks is pasted. A locked
+  Caps Lock is turned off while it types and back on after, so its light may blink. It
+  refuses to start on Xwayland and when an XKB option moves Ctrl or Shift.
 - `xtest_spare_keycodes = true` (with `xtest`) types those characters instead of pasting
   them: each is bound, for the length of the text, to a keycode your keymap leaves empty,
   so the clipboard is never touched and the active layout never switched. Every binding is
