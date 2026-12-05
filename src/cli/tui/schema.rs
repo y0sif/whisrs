@@ -702,6 +702,14 @@ const AUDIO: &[Field] = &[
          small learned model that holds up in background noise, or rms, a plain loudness test. \
          The Mic test's quality line uses it too.",
     ),
+    field(
+        "audio.upload_format",
+        "upload format",
+        Kind::Choice(catalog::UPLOAD_FORMATS),
+        "What a dictation goes to the openai, groq, deepgram or asr-sidecar backend as: wav, \
+         or opus for about a tenth of the bytes, which is faster on a slow uplink. Other \
+         backends and recordings ignore it.",
+    ),
 ];
 
 const VOCABULARY: &[Field] = &[
@@ -1485,6 +1493,7 @@ mod tests {
             audio: AudioConfig {
                 device: "default".into(),
                 vad: "earshot".into(),
+                upload_format: "opus".into(),
             },
             input: InputConfig {
                 key_delay_ms: 1,

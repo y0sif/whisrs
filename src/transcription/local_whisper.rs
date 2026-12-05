@@ -1107,6 +1107,7 @@ mod tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         };
         let err = backend.transcribe(&[1, 2, 3], &config).await.unwrap_err();
         let msg = err.to_string();

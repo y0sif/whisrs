@@ -1120,6 +1120,7 @@ mod stream_lifecycle_tests {
             diarize: false,
             vad: Default::default(),
             soft_voices: true,
+            upload: None,
         }
     }
 

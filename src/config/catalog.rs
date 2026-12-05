@@ -208,6 +208,12 @@ pub const VADS: &[Entry] = &[
     ("rms", "the 0.1.31 loudness test"),
 ];
 
+/// `[audio] upload_format`: what a dictation goes to a cloud backend as.
+pub const UPLOAD_FORMATS: &[Entry] = &[
+    ("wav", "uncompressed, as recorded"),
+    ("opus", "Ogg Opus, about a tenth of the bytes"),
+];
+
 /// `[openai-compatible-realtime] turn_detection`.
 pub const TURN_DETECTIONS: &[Entry] = &[
     ("server-vad", "the server ends a turn at a pause"),

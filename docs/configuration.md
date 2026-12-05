@@ -52,6 +52,13 @@ They differ in:
   sees through `/dev/input` (the `input` group; without access it types at once). A batch
   dictation waits up to `[input] modifier_wait_ms`, then copies the rest to the clipboard; a
   streaming one waits for the release however long it takes (`whisrs cancel` ends the wait).
+- **Upload size.** A batch cloud backend gets the whole dictation as WAV, about 32 kB per
+  second of speech, so on a slow uplink sending it is most of the wait after you stop.
+  `[audio] upload_format = "opus"` sends dictation, command mode, `[[llm_commands]]` and
+  agent turns as Ogg Opus at 24 kb/s instead, about a tenth of the bytes, to `openai`,
+  `groq`, `deepgram` and `asr-sidecar` (only if your server reads Ogg). Recordings keep
+  their own format. `whisrsd` warns at startup when it does nothing: on another backend,
+  or in a build without `opus`.
 - **local-whisper with `segmentation = "none"`** types nothing until you stop, then waits
   for the whole dictation to decode (a few seconds per minute of speech on a GPU, longer on
   a CPU). Command mode and `[[llm_commands]]` always take this batch path.
