@@ -123,8 +123,8 @@ pub fn recording_phrase_silence_ms(configured: u64) -> u64 {
 /// (overloaded), or a server or gateway error (500, 502, 504, and
 /// Cloudflare's 520 to 524, such as a 524 origin timeout on a long upload).
 /// Cloud backends return it inside their `anyhow::Error` so a long job such
-/// as a recording can back off and resume ([`retry::retry_rate_limited`]),
-/// while dictation, which does not retry, shows the same message as before.
+/// as a recording or batch dictation can back off and resume
+/// ([`retry::retry_rate_limited`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryableHttpError {
     pub status: u16,
