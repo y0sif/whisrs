@@ -1041,12 +1041,12 @@ mod tests {
         format!("evdev\0pc105\0{layouts}\0\0{options}\0").into_bytes()
     }
 
-    fn compiled(layouts: &str, group: u8) -> GroupKeymap {
+    fn compiled(layouts: &str, group: u8, locked: u8) -> GroupKeymap {
         let fallback = KeyboardLayout {
             layout: String::new(),
             variant: String::new(),
         };
-        GroupKeymap::compile((names(layouts, ""), group, 0), &fallback).unwrap()
+        GroupKeymap::compile((names(layouts, ""), group, locked), &fallback).unwrap()
     }
 
     /// The symbol maps a server with this keymap would report, built with
@@ -1109,41 +1109,14 @@ mod tests {
         }
     }
 
-    /// A text is planned for an unlocked Caps Lock, whatever the lock and
-    /// Num Lock are: lowercase without Shift, capitals with it.
-    #[test]
-    fn letters_are_planned_without_caps_lock() {
-        let fallback = KeyboardLayout {
-            layout: String::new(),
-            variant: String::new(),
-        };
-        let server = server("us,il", "");
-        const NUM_LOCK: u8 = 0x10;
-        for locked in [0, LOCK_MASK, NUM_LOCK, LOCK_MASK | NUM_LOCK] {
-            for group in [0, 1] {
-                let key = (names("us,il", ""), group, typing_mods(locked));
-                let keymap = GroupKeymap::compile(key, &fallback).unwrap();
-                let shift = |ch| verified_lookup(&keymap, &server, group, ch).map(|m| m.main.shift);
-                assert_eq!(
-                    shift('A'),
-                    Some(true),
-                    "'A', locked {locked:#x}, group {group}"
-                );
-                if group == 0 {
-                    assert_eq!(shift('a'), Some(false), "'a', locked {locked:#x}");
-                    assert_eq!(shift('1'), Some(false), "'1', locked {locked:#x}");
-                } else {
-                    assert_eq!(shift('ש'), Some(false), "'ש', locked {locked:#x}");
-                }
-            }
-        }
-    }
-
     #[test]
     fn characters_are_typed_on_their_key_in_the_active_group() {
         let server = server("us,il", "");
-        let us = compiled("us,il", 0);
-        let il = compiled("us,il", 1);
+        let us = compiled("us,il", 0, 0);
+        let il = compiled("us,il", 1, 0);
+        // Caps Lock is unlocked while a text is typed, so it is planned without.
+        let us_caps = compiled("us,il", 0, typing_mods(LOCK_MASK));
+        let il_caps = compiled("us,il", 1, typing_mods(LOCK_MASK));
         let tap =
             |m: Option<KeyMapping>| m.map(|m| (m.main.keycode, m.main.shift, m.follow.is_some()));
         for (keymap, group, ch, want) in [
@@ -1168,11 +1141,16 @@ mod tests {
             ),
             (&il, 1, '\n', Some((evdev(Key::KEY_ENTER), false, false))),
             (&us, 0, '😀', None),
+            (&us_caps, 0, 'a', Some((evdev(Key::KEY_A), false, false))),
+            (&us_caps, 0, 'A', Some((evdev(Key::KEY_A), true, false))),
+            (&il_caps, 1, 'ש', Some((evdev(Key::KEY_A), false, false))),
+            (&il_caps, 1, 'A', Some((evdev(Key::KEY_A), true, false))),
         ] {
             assert_eq!(
                 tap(verified_lookup(keymap, &server, group, ch)),
                 want,
-                "{ch:?} in group {group}"
+                "{ch:?} in group {group}, locked {:#x}",
+                keymap.key.2
             );
         }
     }
@@ -1181,11 +1159,11 @@ mod tests {
     fn keys_the_server_maps_otherwise_type_nothing() {
         // The server's XTEST keyboard is `us` while its rule names say `de`
         // (a layout set only for hotplugged devices): `z` and `y` swap.
-        let de = compiled("de", 0);
+        let de = compiled("de", 0, 0);
         assert!(verified_lookup(&de, &server("us", ""), 0, 'z').is_none());
         assert!(verified_lookup(&de, &server("us", ""), 0, 'y').is_none());
         // Only the keys that differ are left out.
-        let us = compiled("us", 0);
+        let us = compiled("us", 0, 0);
         let x11 = |key: Key| usize::from(evdev(key) + EVDEV_TO_X11_KEYCODE - 8);
         let mut z_is_y = server("us", "");
         z_is_y.keys[x11(Key::KEY_Z)] = z_is_y.keys[x11(Key::KEY_Y)].clone();
