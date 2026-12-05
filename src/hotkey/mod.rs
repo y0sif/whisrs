@@ -23,6 +23,15 @@ pub use parse::{hotkey_parts, parse_hotkey, HotkeyBinding, KEY_NAMES, MODIFIER_N
 /// How often to discover newly connected or disconnected keyboards.
 const HOTKEY_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Scans in a row with no keyboard listener before the one warning (~10 s).
+/// Boot needs the grace period: keyboards, and udev's `input` group on their
+/// nodes, can arrive after the daemon starts.
+const HOTKEY_WARN_SCANS: u32 = 5;
+
+/// Names of whisrs's own uinput devices: the typing keyboard and the selection copy's keyboard.
+#[doc(hidden)]
+pub const OWN_DEVICE_NAMES: [&str; 2] = ["whisrs virtual keyboard", "whisrs command"];
+
 /// A configured hotkey action.
 struct HotkeyAction {
     binding: HotkeyBinding,
@@ -31,9 +40,10 @@ struct HotkeyAction {
 
 /// Start the global hotkey listener.
 ///
-/// Enumerates keyboard input devices, listens for key events, and sends
-/// matching commands through the provided channel. Rescans for keyboards while
-/// running so hotplugged devices and late permission changes are picked up.
+/// Enumerates keyboard input devices other than whisrs's own, listens for key
+/// events, and sends matching commands through the provided channel. Rescans
+/// for keyboards while running so hotplugged devices and late permission
+/// changes are picked up.
 pub async fn start_hotkey_listener(
     config: &HotkeyConfig,
     llm_commands: &[LlmCommandConfig],
@@ -48,28 +58,37 @@ pub async fn start_hotkey_listener(
     }
 
     let mut listeners: HashMap<NodeId, tokio::task::JoinHandle<()>> = HashMap::new();
+    // Not keyboards, or our own devices: remembered so they are not reopened.
     let mut non_keyboards = HashSet::new();
+    // Scans in a row with no listener, and whether an open in them was denied.
+    let mut idle_scans = 0;
+    let mut denied = false;
+    // Each warning below fires once.
+    let mut warned = false;
+    let mut listing_warned = false;
     loop {
         match input_nodes() {
             Ok(nodes) => {
-                non_keyboards.retain(|node| nodes.contains(node));
-                listeners.retain(|node, task| {
-                    if !nodes.contains(node) {
+                // A listener that ended is dropped, so its node is reopened.
+                listeners.retain(|_, task| !task.is_finished());
+                let (added, removed) =
+                    diff_nodes(listeners.keys().chain(non_keyboards.iter()), &nodes);
+                for node in removed {
+                    if let Some(task) = listeners.remove(&node) {
                         task.abort();
-                        false
-                    } else {
-                        !task.is_finished()
                     }
-                });
-                for node in nodes_to_open(&nodes, &listeners, &non_keyboards) {
+                    non_keyboards.remove(&node);
+                }
+                for node in added {
                     let device = match Device::open(&node.0) {
                         Ok(device) => device,
                         Err(e) => {
+                            denied |= e.kind() == std::io::ErrorKind::PermissionDenied;
                             debug!("cannot open {}: {e}", node.0.display());
                             continue;
                         }
                     };
-                    if !is_keyboard(&device, &node.0) {
+                    if !is_keyboard(&device, &node.0, &OWN_DEVICE_NAMES) {
                         non_keyboards.insert(node);
                         continue;
                     }
@@ -95,24 +114,38 @@ pub async fn start_hotkey_listener(
                         }),
                     );
                 }
+                if listeners.is_empty() {
+                    idle_scans += 1;
+                } else {
+                    idle_scans = 0;
+                    denied = false;
+                }
+                if idle_scans >= HOTKEY_WARN_SCANS && !warned {
+                    warned = true;
+                    if denied {
+                        warn!(
+                            "Cannot open /dev/input devices: permission denied, so hotkeys \
+                             cannot fire.\n\
+                             Fix: sudo usermod -aG input $USER\n\
+                                  # Then log out and log back in"
+                        );
+                    } else {
+                        warn!(
+                            "No keyboard found in /dev/input yet. Hotkeys start when one is \
+                             connected."
+                        );
+                    }
+                }
             }
-            Err(e) => warn!("failed to enumerate input devices: {e}"),
+            Err(e) => {
+                if !listing_warned {
+                    listing_warned = true;
+                    warn!("failed to enumerate input devices: {e}");
+                }
+            }
         }
         tokio::time::sleep(HOTKEY_SCAN_INTERVAL).await;
     }
-}
-
-/// Nodes already monitored or classified as non-keyboards need no reopening.
-fn nodes_to_open<T>(
-    nodes: &HashSet<NodeId>,
-    listeners: &HashMap<NodeId, T>,
-    non_keyboards: &HashSet<NodeId>,
-) -> Vec<NodeId> {
-    nodes
-        .iter()
-        .filter(|node| !listeners.contains_key(*node) && !non_keyboards.contains(*node))
-        .cloned()
-        .collect()
 }
 
 /// Build the dispatch table: every set `[hotkeys]` field, every
@@ -279,8 +312,9 @@ fn is_event_node(path: &Path) -> bool {
         .is_some_and(|n| n.starts_with("event"))
 }
 
-/// Whether `device` is a keyboard: it reports both `KEY_A` and `KEY_LEFTMETA`.
-fn is_keyboard(device: &Device, path: &Path) -> bool {
+/// Whether `device` is a keyboard to use: it reports both `KEY_A` and
+/// `KEY_LEFTMETA`, and is not named in `skip_names` (our own devices).
+fn is_keyboard(device: &Device, path: &Path, skip_names: &[&str]) -> bool {
     let Some(keys) = device.supported_keys() else {
         return false;
     };
@@ -288,6 +322,10 @@ fn is_keyboard(device: &Device, path: &Path) -> bool {
         return false;
     }
     let dev_name = device.name().unwrap_or("unknown");
+    if skip_names.contains(&dev_name) {
+        debug!("skipping own device: {} ({})", dev_name, path.display());
+        return false;
+    }
     debug!("found keyboard: {} ({})", dev_name, path.display());
     true
 }
@@ -333,17 +371,7 @@ impl KeyboardCache {
     /// Bring the cache in line with `/dev/input`: classify new nodes, drop
     /// vanished ones. Cheap when nothing changed (one `read_dir`).
     pub fn refresh(&mut self) -> anyhow::Result<()> {
-        use std::os::unix::fs::DirEntryExt;
-
-        let mut current = HashSet::new();
-        for entry in std::fs::read_dir("/dev/input")? {
-            let entry = entry?;
-            let path = entry.path();
-            if is_event_node(&path) {
-                current.insert((path, entry.ino()));
-            }
-        }
-
+        let current = input_nodes()?;
         let (added, removed) = diff_nodes(self.nodes.keys(), &current);
         for node in removed {
             self.nodes.remove(&node);
@@ -356,8 +384,7 @@ impl KeyboardCache {
                     continue;
                 }
             };
-            let probe = is_keyboard(&device, &node.0)
-                && !device.name().is_some_and(|n| self.skip_names.contains(&n));
+            let probe = is_keyboard(&device, &node.0, self.skip_names);
             self.nodes.insert(node, probe.then_some(device));
         }
         Ok(())
@@ -813,26 +840,6 @@ mod tests {
         let (added, removed) = diff_nodes(cached.iter(), &current);
         assert_eq!(sorted(added), vec![node("/dev/input/event3", 8)]);
         assert_eq!(sorted(removed), vec![node("/dev/input/event3", 7)]);
-    }
-
-    #[test]
-    fn hotkey_scan_opens_new_and_replaced_nodes_without_duplicating_listeners() {
-        let existing = node("/dev/input/event1", 1);
-        let new = node("/dev/input/event2", 2);
-        let replaced = node("/dev/input/event3", 4);
-        let other = node("/dev/input/event4", 5);
-        let nodes = HashSet::from([
-            existing.clone(),
-            new.clone(),
-            replaced.clone(),
-            other.clone(),
-        ]);
-        let listeners = HashMap::from([(existing, ()), (node("/dev/input/event3", 3), ())]);
-        let non_keyboards = HashSet::from([other]);
-        assert_eq!(
-            sorted(nodes_to_open(&nodes, &listeners, &non_keyboards)),
-            sorted(vec![new, replaced])
-        );
     }
 
     #[test]

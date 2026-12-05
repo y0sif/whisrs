@@ -406,7 +406,8 @@ async fn main() -> Result<()> {
     // section, any [[llm_commands]] entry, or any [[agents]] entry with a
     // hotkey or a new_session_hotkey (each carries its own hotkeys
     // independent of [hotkeys]).
-    // Spawned as a background task so retries don't block the IPC server.
+    // Spawned as a background task: it runs for the daemon's lifetime,
+    // rescanning /dev/input for keyboards.
     if context.config.hotkeys.is_some()
         || !context.config.llm_commands.is_empty()
         || context.agents.has_hotkeys()
