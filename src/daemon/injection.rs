@@ -641,13 +641,6 @@ const MODIFIER_RELEASE_POLL: std::time::Duration = std::time::Duration::from_mil
 /// Only paid when a modifier was actually seen held.
 const MODIFIER_RELEASE_SETTLE: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// Names of our own uinput devices: the persistent keyboard
-/// (`crates/xkb-type/src/keyboard.rs`) and the temporary one the selection
-/// copy builds (`selection.rs`). Both are skipped by the probe: their
-/// modifiers are the ones we press.
-#[cfg(not(test))]
-const OWN_DEVICE_NAMES: [&str; 2] = ["whisrs virtual keyboard", "whisrs command"];
-
 /// Block until no physical keyboard holds a modifier, up to `cap`
 /// (`[input] modifier_wait_ms`): the batch wait, for a keystroke sent outside
 /// [`with_persistent_keyboard`] (the selection copy). Call before sending any
@@ -730,8 +723,11 @@ static KEYBOARD_CACHE: OnceLock<StdMutex<whisrs::hotkey::KeyboardCache>> = OnceL
 
 #[cfg(not(test))]
 fn keyboard_cache() -> &'static StdMutex<whisrs::hotkey::KeyboardCache> {
-    KEYBOARD_CACHE
-        .get_or_init(|| StdMutex::new(whisrs::hotkey::KeyboardCache::new(&OWN_DEVICE_NAMES)))
+    KEYBOARD_CACHE.get_or_init(|| {
+        StdMutex::new(whisrs::hotkey::KeyboardCache::new(
+            &whisrs::hotkey::OWN_DEVICE_NAMES,
+        ))
+    })
 }
 
 /// Sync [`KEYBOARD_CACHE`] with `/dev/input`, opening only new nodes.
