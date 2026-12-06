@@ -59,6 +59,8 @@ They differ in:
   `groq`, `deepgram` and `asr-sidecar` (only if your server reads Ogg). Recordings keep
   their own format. `whisrsd` warns at startup when it does nothing: on another backend,
   or in a build without `opus`.
+- **Rate limits.** Batch dictation waits out a rate limit for up to a minute, then saves the
+  audio for `whisrs transcribe-recovery`.
 - **local-whisper with `segmentation = "none"`** types nothing until you stop, then waits
   for the whole dictation to decode (a few seconds per minute of speech on a GPU, longer on
   a CPU). Command mode and `[[llm_commands]]` always take this batch path.

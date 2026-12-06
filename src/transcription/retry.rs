@@ -1,7 +1,7 @@
 //! Waiting out rate limits (HTTP 429/503) and riding out server errors
 //! (500, 502, 504, Cloudflare's 520 to 524) and network failures for long
-//! jobs such as recordings. Only recording requests go through here;
-//! dictation does not retry.
+//! jobs such as recordings. Batch dictation waits out rate limits only
+//! ([`retry_rate_limits_only`]).
 //!
 //! One retry layer per request: [`retry_rate_limited`] retries an operation
 //! that fails with a [`RetryableHttpError`] or a transport error
@@ -20,6 +20,9 @@ use super::RetryableHttpError;
 
 /// Longest one request waits out rate limits before giving up.
 pub const RATE_LIMIT_BUDGET: Duration = Duration::from_secs(300);
+
+/// The rate-limit budget of a batch dictation: shorter, since the user waits at the keyboard.
+pub const DICTATION_RATE_LIMIT_BUDGET: Duration = Duration::from_secs(60);
 
 /// First backoff without a `Retry-After`, doubled per attempt up to
 /// [`BACKOFF_MAX`].
@@ -283,6 +286,32 @@ pub(crate) async fn retry_with_backoff<T, F, Fut>(
     budget: Duration,
     server_backoff: &[Duration],
     network_backoff: &[Duration],
+    op: F,
+) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    retry_loop(budget, server_backoff, network_backoff, false, op).await
+}
+
+/// Run `op`, waiting out rate limits (429, 503) within `budget`. Any other
+/// error is returned as is, at once. When the waits run out the result is a
+/// [`RateLimitExhausted`], as from [`retry_rate_limited`].
+pub async fn retry_rate_limits_only<T, F, Fut>(budget: Duration, op: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    retry_loop(budget, &[], &[], true, op).await
+}
+
+/// The loop under [`retry_with_backoff`] and [`retry_rate_limits_only`].
+async fn retry_loop<T, F, Fut>(
+    budget: Duration,
+    server_backoff: &[Duration],
+    network_backoff: &[Duration],
+    rate_limits_only: bool,
     mut op: F,
 ) -> anyhow::Result<T>
 where
@@ -304,6 +333,7 @@ where
             .cloned()
         {
             Some(retryable) if retryable.is_rate_limit() => Failure::RateLimited(retryable),
+            _ if rate_limits_only => return Err(err),
             Some(retryable) => Failure::Server(retryable),
             None if is_transport_error(&err) => Failure::Network,
             None => return Err(err),
@@ -716,11 +746,22 @@ mod tests {
 
     /// A network that stays down is tried once and four more times, then
     /// given up on as a [`NetworkUnavailable`], which an outer layer does
-    /// not retry again.
+    /// not retry again. Waiting out rate limits only, it comes back at once
+    /// as it was.
     #[tokio::test]
     async fn a_lasting_network_error_ends_in_network_unavailable() {
         let (_closed, url) = refused_url();
         let client = reqwest::Client::new();
+        let calls = AtomicUsize::new(0);
+        let err = retry_rate_limits_only(RATE_LIMIT_BUDGET, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            post(&client, &url)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "rate limits only");
+        assert!(is_transport_error(&err), "rate limits only: as it was");
+
         let calls = AtomicUsize::new(0);
         let err = retry_with_backoff(RATE_LIMIT_BUDGET, &[], &QUICK_NETWORK, || {
             calls.fetch_add(1, Ordering::Relaxed);

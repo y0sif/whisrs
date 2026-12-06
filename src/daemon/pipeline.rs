@@ -41,6 +41,7 @@ use whisrs::history::HistoryEntry;
 use whisrs::llm;
 use whisrs::replacements::Replacer;
 use whisrs::state::Action;
+use whisrs::transcription::retry::{retry_rate_limits_only, DICTATION_RATE_LIMIT_BUDGET};
 use whisrs::transcription::{
     http_status, needs_space_between, transcription_prompt, StreamText, TranscriptionBackend,
     TranscriptionConfig,
@@ -799,6 +800,10 @@ pub(crate) struct BatchOptions<'a> {
     /// recovery retry: that audio passed the gate when it was saved, and
     /// the file is removed only once the backend answered.
     pub(crate) speech_gate: bool,
+    /// Wait out a rate limit (429, 503) for up to
+    /// [`DICTATION_RATE_LIMIT_BUDGET`] before failing. Dictation only: its
+    /// audio is saved for recovery anyway, and the user is waiting for it.
+    pub(crate) wait_out_rate_limits: bool,
     /// Which flow is asking; picks the notification/log wording.
     pub(crate) origin: BatchOrigin<'a>,
 }
@@ -814,6 +819,7 @@ impl<'a> BatchOptions<'a> {
             apply_filler: true,
             apply_replacements: true,
             speech_gate: true,
+            wait_out_rate_limits: true,
             origin: BatchOrigin::Dictation,
         }
     }
@@ -841,6 +847,7 @@ impl<'a> BatchOptions<'a> {
             apply_filler: false,
             apply_replacements: false,
             speech_gate: true,
+            wait_out_rate_limits: false,
             origin: BatchOrigin::CommandMode,
         }
     }
@@ -858,6 +865,7 @@ impl<'a> BatchOptions<'a> {
             apply_filler: false,
             apply_replacements: false,
             speech_gate: true,
+            wait_out_rate_limits: false,
             origin: BatchOrigin::LlmCommand { name },
         }
     }
@@ -875,6 +883,7 @@ impl<'a> BatchOptions<'a> {
             apply_filler: false,
             apply_replacements: true,
             speech_gate: true,
+            wait_out_rate_limits: false,
             origin: BatchOrigin::Agent { name },
         }
     }
@@ -1006,11 +1015,16 @@ pub(crate) async fn transcribe_batch_audio(
 
     let config = batch_transcription_config(&context.config, language, opts.use_prompt);
 
-    let text = match context
-        .transcription_backend
-        .transcribe(&wav_data, &config)
-        .await
-    {
+    // A failed dictation keeps its audio for `whisrs transcribe-recovery`, so a
+    // rate limit is the only failure worth waiting out with the user at the
+    // keyboard.
+    let transcribe = || context.transcription_backend.transcribe(&wav_data, &config);
+    let result = if opts.wait_out_rate_limits {
+        retry_rate_limits_only(DICTATION_RATE_LIMIT_BUDGET, transcribe).await
+    } else {
+        transcribe().await
+    };
+    let text = match result {
         Ok(t) => t,
         Err(e) => {
             if opts.save_recovery {
@@ -2106,6 +2120,7 @@ pub(crate) mod tests {
                     apply_filler: true,
                     apply_replacements: true,
                     speech_gate: true,
+                    wait_out_rate_limits: true,
                     origin: BatchOrigin::Dictation,
                 },
             ),
@@ -2119,6 +2134,7 @@ pub(crate) mod tests {
                     apply_filler: false,
                     apply_replacements: false,
                     speech_gate: true,
+                    wait_out_rate_limits: false,
                     origin: BatchOrigin::CommandMode,
                 },
             ),
@@ -2132,6 +2148,7 @@ pub(crate) mod tests {
                     apply_filler: true,
                     apply_replacements: true,
                     speech_gate: false,
+                    wait_out_rate_limits: true,
                     origin: BatchOrigin::Dictation,
                 },
             ),
@@ -2145,6 +2162,7 @@ pub(crate) mod tests {
                     apply_filler: false,
                     apply_replacements: false,
                     speech_gate: true,
+                    wait_out_rate_limits: false,
                     origin: BatchOrigin::LlmCommand { name: "proofread" },
                 },
             ),
@@ -2608,6 +2626,8 @@ pub(crate) mod tests {
     pub(crate) struct StubBackend {
         pub(crate) text: &'static str,
         pub(crate) sends_prompt: bool,
+        /// The answer to the first call instead of `text`, when set.
+        pub(crate) fails_first: StdMutex<Option<anyhow::Error>>,
     }
 
     #[async_trait::async_trait]
@@ -2617,6 +2637,9 @@ pub(crate) mod tests {
             _audio: &[u8],
             _config: &TranscriptionConfig,
         ) -> anyhow::Result<String> {
+            if let Some(err) = self.fails_first.lock().unwrap().take() {
+                return Err(err);
+            }
             Ok(self.text.to_string())
         }
 
@@ -2721,6 +2744,51 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// A dictation waits out a rate limit and sends the same audio again; any
+    /// other error, or a rate limit asking to wait past the budget, ends it at
+    /// once with the audio saved. The stub answers once its one failure is
+    /// spent, so a transcript means a second call and an error means one.
+    #[tokio::test(start_paused = true)]
+    async fn dictation_waits_out_only_a_rate_limit() {
+        let failure = |status, retry_after| -> anyhow::Error {
+            whisrs::transcription::RetryableHttpError {
+                status,
+                retry_after: Some(Duration::from_secs(retry_after)),
+                message: format!("API error ({status})"),
+            }
+            .into()
+        };
+        for (name, first, want) in [
+            ("a rate limit", failure(429, 0), Ok("sent again")),
+            ("a server error", failure(502, 0), Err("API error (502)")),
+            (
+                "a rate limit past the budget",
+                failure(429, 61),
+                Err(
+                    "rate limited (HTTP 429); the server asked to wait 61 s, more than the \
+                     60 s budget: API error (429)",
+                ),
+            ),
+        ] {
+            let context = context_with_backend(StubBackend {
+                text: "sent again",
+                sends_prompt: false,
+                fails_first: StdMutex::new(Some(first)),
+            });
+            take_saved_recoveries();
+            let audio = audio_that_passes_the_gate();
+            let got =
+                transcribe_batch_audio(&audio, &context, "en", &BatchOptions::dictation()).await;
+            assert_eq!(
+                got.as_deref().map_err(|e| e.to_string()),
+                want.map_err(String::from),
+                "{name}"
+            );
+            let saved = usize::from(want.is_err());
+            assert_eq!(take_saved_recoveries().len(), saved, "{name}: saved");
+        }
+    }
+
     /// Audio the speech gate rejects (silence) never reaches the backend
     /// from a dictation, but does from a recovery retry: that audio passed
     /// the gate before it was saved, and its file goes only once the backend
@@ -2730,6 +2798,7 @@ pub(crate) mod tests {
         let context = context_with_backend(StubBackend {
             text: "the backend heard it",
             sends_prompt: false,
+            fails_first: Default::default(),
         });
         let silence = vec![0i16; SAMPLE_RATE as usize];
 
@@ -2788,6 +2857,7 @@ pub(crate) mod tests {
             let context = context_with_backend(StubBackend {
                 text: VOCABULARY_SHAPED_SPEECH,
                 sends_prompt,
+                fails_first: Default::default(),
             });
 
             let text = transcribe_batch_audio(
@@ -2825,6 +2895,7 @@ pub(crate) mod tests {
         let mut context = context_with_backend(StubBackend {
             text: "heard",
             sends_prompt: false,
+            fails_first: Default::default(),
         });
         let opts = BatchOptions::dictation();
         let sent = transcribe_batch_audio(&hiss, &context, "en", &opts).await;
@@ -2860,6 +2931,7 @@ pub(crate) mod tests {
             let mut context = context_with_backend(StubBackend {
                 text: spoken,
                 sends_prompt: false,
+                fails_first: Default::default(),
             });
             context.config.general.remove_filler_words = true;
             context.config.general.backend = "deepgram".to_string();

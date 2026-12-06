@@ -299,6 +299,7 @@ mod tests {
         let context = context_with_backend(StubBackend {
             text: "hello from the past",
             sends_prompt: false,
+            fails_first: Default::default(),
         });
         let daemon_state = Mutex::new(DaemonState::new());
         let (clipboard, copied) = fake_clipboard();
@@ -333,6 +334,7 @@ mod tests {
         let context = context_with_backend(StubBackend {
             text: "",
             sends_prompt: false,
+            fails_first: Default::default(),
         });
         let daemon_state = Mutex::new(DaemonState::new());
         let (clipboard, copied) = fake_clipboard();
@@ -356,6 +358,7 @@ mod tests {
         let context = context_with_backend(StubBackend {
             text: "hello from the past",
             sends_prompt: false,
+            fails_first: Default::default(),
         });
         let daemon_state = Mutex::new(DaemonState::new());
         let (clipboard, copied) = clipboard_doing(|| anyhow::bail!("no clipboard here"));
@@ -383,6 +386,7 @@ mod tests {
         let context = context_with_backend(StubBackend {
             text: "hello from the past",
             sends_prompt: false,
+            fails_first: Default::default(),
         });
         let daemon_state = Mutex::new(DaemonState::new());
         let swap = path.clone();
@@ -448,6 +452,7 @@ mod tests {
         let context = context_with_backend(StubBackend {
             text: "never",
             sends_prompt: false,
+            fails_first: Default::default(),
         });
         let mut ds = DaemonState::new();
         ds.state_machine.transition(Action::Toggle).unwrap();
@@ -471,6 +476,7 @@ mod tests {
         let context = context_with_backend(StubBackend {
             text: "never",
             sends_prompt: false,
+            fails_first: Default::default(),
         });
         let daemon_state = Mutex::new(DaemonState::new());
         let (clipboard, copied) = fake_clipboard();
