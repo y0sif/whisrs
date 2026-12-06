@@ -899,7 +899,10 @@ mod tests {
     /// and is no touchpad and not whisrs's own.
     #[test]
     fn a_mouse_is_listened_to_for_its_bound_buttons() {
-        use Key::{BTN_EXTRA, BTN_LEFT, BTN_SIDE, BTN_TOOL_FINGER};
+        const BTN_EXTRA: Key = Key::BTN_EXTRA;
+        const BTN_LEFT: Key = Key::BTN_LEFT;
+        const BTN_SIDE: Key = Key::BTN_SIDE;
+        const BTN_TOOL_FINGER: Key = Key::BTN_TOOL_FINGER;
         let bound = HashSet::from([BTN_SIDE]);
         for (what, name, keys, listened) in [
             (
