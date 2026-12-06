@@ -250,7 +250,13 @@ pub fn hotkey_keys() -> Options {
         .iter()
         .map(|name| {
             let alone = whisrs::hotkey::parse_hotkey(name).is_ok();
-            Pick::of((name, if alone { "can be bound alone" } else { "" }))
+            let modified = whisrs::hotkey::parse_hotkey(&format!("Super+{name}")).is_ok();
+            let about = match (alone, modified) {
+                (true, true) => "can be bound alone",
+                (true, false) => "bound alone only",
+                _ => "",
+            };
+            Pick::of((name, about))
         })
         .collect();
     Options::closed(picks, None)
@@ -778,18 +784,18 @@ mod tests {
         assert_eq!(size(900), "1 kB");
     }
 
-    /// Every key a hotkey picker offers parses as a hotkey's key.
+    /// Every key a hotkey picker offers parses as a hotkey's key, with a
+    /// modifier or, for a mouse button, alone.
     #[test]
     fn hotkey_keys_all_parse() {
         let keys = hotkey_keys();
         for pick in &keys.picks {
-            assert!(
-                whisrs::hotkey::parse_hotkey(&format!("Super+{}", pick.value)).is_ok(),
-                "{}",
-                pick.value
-            );
+            let alone = whisrs::hotkey::parse_hotkey(&pick.value);
+            let modified = whisrs::hotkey::parse_hotkey(&format!("Super+{}", pick.value));
+            assert!(modified.is_ok() || alone.is_ok(), "{}", pick.value);
         }
         assert_eq!(keys.find("F13").unwrap().about, "can be bound alone");
         assert_eq!(keys.find("D").unwrap().about, "");
+        assert_eq!(keys.find("MouseSide").unwrap().about, "bound alone only");
     }
 }

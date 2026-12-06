@@ -837,7 +837,8 @@ const HOTKEYS: &[Field] = &[
         "hotkeys.hold",
         "hold",
         HOTKEY,
-        "Push-to-talk: dictate while it is held, transcribe on release.",
+        "Push-to-talk: dictate while it is held, transcribe on release. A mouse button works \
+         too (MouseSide).",
     ),
 ];
 
