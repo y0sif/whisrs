@@ -196,8 +196,8 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         // atomic is enough to carry the flag into the 'static sink futures.
         let focused = Arc::new(AtomicBool::new(false));
         // Whether the target is a terminal, resolved at most once per session
-        // and only when a delta first holds a line break to fold, so a session
-        // without one never reads the window class (see
+        // and only when a delta first holds a line break to fold or pastes,
+        // so a session with neither never reads the window class (see
         // `fold_line_breaks_at_terminal`).
         let at_terminal = Arc::new(std::sync::OnceLock::<bool>::new());
         let terminal_classes = Arc::new(terminal_classes);
@@ -231,16 +231,21 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                             }
                         }
 
-                        if let Some(folded) =
-                            owned(fold_line_breaks_at_terminal(&text_to_type, || {
-                                *at_terminal.get_or_init(|| {
-                                    is_terminal_window(
-                                        tracker.get_focused_window_class().as_deref(),
-                                        &terminal_classes,
-                                    )
-                                })
-                            }))
-                        {
+                        // Asked by the fold for a delta with a line break, and
+                        // by the typing at its first paste of a character the
+                        // layout lacks, so a delta with neither reads nothing.
+                        let at_terminal = move || {
+                            *at_terminal.get_or_init(|| {
+                                is_terminal_window(
+                                    tracker.get_focused_window_class().as_deref(),
+                                    &terminal_classes,
+                                )
+                            })
+                        };
+                        if let Some(folded) = owned(fold_line_breaks_at_terminal(
+                            &text_to_type,
+                            at_terminal.clone(),
+                        )) {
                             warn!(
                                 "folded line breaks in dictation: the focused window is a terminal"
                             );
@@ -254,8 +259,14 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                         // until it is released or the session is cancelled.
                         let delta = text_to_type.clone();
                         match tokio::task::spawn_blocking(move || {
-                            deliver_streaming_delta(&delta, keys, &cancel, &modifier_waits)
-                                .map(|delivery| (delivery, delta))
+                            deliver_streaming_delta(
+                                &delta,
+                                at_terminal,
+                                keys,
+                                &cancel,
+                                &modifier_waits,
+                            )
+                            .map(|delivery| (delivery, delta))
                         })
                         .await
                         {
@@ -1384,22 +1395,29 @@ pub(crate) async fn process_recording_batch(
 
     // Inject the text at the cursor — type keystrokes, or paste via the
     // clipboard when `[input] paste = true` (layout-independent).
-    let terminal_classes = &context.config.input.terminal_classes;
-    let is_terminal = if paste {
-        is_terminal_window(
-            context.window_tracker.get_focused_window_class().as_deref(),
-            terminal_classes,
-        )
-    } else {
-        false
+    // Whether the target is a terminal, read at most once and only when
+    // asked: by `paste = true`, by the fold below, or at the typing's first
+    // paste of a character the layout lacks.
+    let at_terminal = {
+        let terminal = Arc::new(std::sync::OnceLock::new());
+        let tracker = Arc::clone(&context.window_tracker);
+        let terminal_classes = context.config.input.terminal_classes.clone();
+        move || {
+            *terminal.get_or_init(|| {
+                is_terminal_window(
+                    tracker.get_focused_window_class().as_deref(),
+                    &terminal_classes,
+                )
+            })
+        }
     };
 
     // No line break reaches a terminal, where it would be an Enter: a
     // transcript holds one only when `[deepgram] paragraphs` asks for it, and
     // with `llm_post_process` a steered model could otherwise add one on
     // every dictation. The class is
-    // only read for text that has a line break to fold (and reused when
-    // `paste` already read it). Under `clipboard_only` nothing is typed, so
+    // only read for text that has a line break to fold (and reused when the
+    // injection needs it). Under `clipboard_only` nothing is typed, so
     // nothing is folded. `outcome.text` takes the sanitized, folded form so
     // history records what was typed.
     let mut outcome = outcome;
@@ -1407,17 +1425,10 @@ pub(crate) async fn process_recording_batch(
         outcome.text = sanitized;
     }
     if !clipboard_only {
-        let at_terminal = || {
-            if paste {
-                is_terminal
-            } else {
-                is_terminal_window(
-                    context.window_tracker.get_focused_window_class().as_deref(),
-                    terminal_classes,
-                )
-            }
-        };
-        if let Some(folded) = owned(fold_line_breaks_at_terminal(&outcome.text, at_terminal)) {
+        if let Some(folded) = owned(fold_line_breaks_at_terminal(
+            &outcome.text,
+            at_terminal.clone(),
+        )) {
             if types_paragraphs(&context.config) {
                 debug!("folded paragraph breaks: the focused window is a terminal");
             } else {
@@ -1430,7 +1441,7 @@ pub(crate) async fn process_recording_batch(
     match tokio::task::spawn_blocking(move || {
         inject_text(
             &text_clone,
-            is_terminal,
+            at_terminal,
             keys,
             paste,
             clipboard_fallback,

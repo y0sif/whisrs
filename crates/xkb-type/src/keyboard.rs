@@ -29,7 +29,7 @@ macro_rules! warn {
 }
 
 use crate::keymap::{KeyboardLayout, XkbKeymap};
-use crate::{default_clipboard, run_gated, ClipboardBackend, KeyMapping, KeyTap, Typed};
+use crate::{default_clipboard, run_gated, ClipboardBackend, KeyMapping, KeyTap, PasteKeys, Typed};
 
 /// Delay after creating the virtual device on the runtime path (e.g. when
 /// the daemon re-creates the keyboard after an error). Short, because this
@@ -161,6 +161,7 @@ pub struct Keyboard {
     clipboard: Arc<dyn ClipboardBackend>,
     key_delay: Duration,
     managed_layouts: bool,
+    paste_keys: PasteKeySource,
 }
 
 impl Keyboard {
@@ -286,6 +287,7 @@ impl Keyboard {
             clipboard: Arc::from(clipboard),
             key_delay,
             managed_layouts: false,
+            paste_keys: PasteKeySource::default(),
         })
     }
 
@@ -310,12 +312,20 @@ impl Keyboard {
             clipboard: Arc::from(default_clipboard()),
             key_delay,
             managed_layouts: false,
+            paste_keys: PasteKeySource::default(),
         })
     }
 
     // -----------------------------------------------------------------------
     // Public API
     // -----------------------------------------------------------------------
+
+    /// Paste what the keymap lacks with the keys `keys` gives (Ctrl+V until
+    /// this is called), such as Ctrl+Shift+V for a terminal. See
+    /// [`crate::KeyInjector::set_paste_keys`].
+    pub fn set_paste_keys(&mut self, keys: PasteKeys) {
+        self.paste_keys.set(keys);
+    }
 
     pub fn set_key_delay(&mut self, key_delay: Duration) {
         self.key_delay = key_delay;
@@ -326,7 +336,8 @@ impl Keyboard {
     /// Characters found in the keymap are typed via direct key events
     /// (with Shift/AltGr modifiers as needed, including dead-key sequences).
     /// Characters *not* found in the keymap are accumulated and pasted as
-    /// a batch via the clipboard (Ctrl+V), with clipboard save/restore
+    /// a batch via the clipboard (Ctrl+V, or the keys from
+    /// [`Keyboard::set_paste_keys`]), with clipboard save/restore
     /// so the user's clipboard is not permanently overwritten.
     ///
     /// Types everything; [`Keyboard::type_text_gated`] (and
@@ -512,27 +523,45 @@ impl Keyboard {
         self.pause()
     }
 
-    /// Inject Ctrl+V to paste from clipboard.
-    fn inject_ctrl_v(&mut self) -> anyhow::Result<()> {
-        self.set_modifier(Key::KEY_LEFTCTRL, true)?;
-        self.sink.key(Key::KEY_V.code(), true)?;
-        self.pause()?;
-        self.sink.key(Key::KEY_V.code(), false)?;
-        self.pause()?;
-        self.set_modifier(Key::KEY_LEFTCTRL, false)?;
-        // The paste must reach the server before the clipboard is restored.
-        self.sink.sync()
-    }
-
-    /// Paste `text` through the clipboard with Ctrl+V, then restore the
-    /// clipboard (see [`paste_with_restore`]). [`Keyboard::inject_ctrl_v`]
-    /// syncs, so the keys reach the server before the wait starts.
+    /// Paste `text` through the clipboard with the paste keys (Ctrl+V, or
+    /// those from [`Keyboard::set_paste_keys`]), then restore the clipboard
+    /// (see [`paste_with_restore`]). [`Keyboard::send_combo`] syncs, so the
+    /// keys reach the server before the wait starts.
     fn paste_text(&mut self, text: &str) -> anyhow::Result<()> {
         let clipboard = Arc::clone(&self.clipboard);
+        let keys = self.paste_keys.keys().to_vec();
         paste_with_restore(clipboard.as_ref(), text, PASTE_READ_WAIT, || {
-            self.release_all_modifiers()?;
-            self.inject_ctrl_v()
+            self.send_combo(&keys)
         })
+    }
+}
+
+/// The keys a [`Keyboard`] pastes with: Ctrl+V, or what the last
+/// [`PasteKeys`] gave, asked at the first paste after it was set.
+struct PasteKeySource {
+    keys: Vec<Key>,
+    pending: Option<PasteKeys>,
+}
+
+impl Default for PasteKeySource {
+    fn default() -> Self {
+        Self {
+            keys: vec![Key::KEY_LEFTCTRL, Key::KEY_V],
+            pending: None,
+        }
+    }
+}
+
+impl PasteKeySource {
+    fn set(&mut self, keys: PasteKeys) {
+        self.pending = Some(keys);
+    }
+
+    fn keys(&mut self) -> &[Key] {
+        if let Some(pending) = self.pending.take() {
+            self.keys = pending();
+        }
+        &self.keys
     }
 }
 
@@ -751,6 +780,29 @@ mod tests {
             app.join().unwrap();
         }
         assert_eq!(*document.lock().unwrap(), "שלוםעולם");
+    }
+
+    /// The paste keys are Ctrl+V until set. A source that is set is asked at
+    /// the first paste only, and never when nothing is pasted.
+    #[test]
+    fn paste_keys_are_asked_once_at_the_first_paste() {
+        let ctrl_v = [Key::KEY_LEFTCTRL, Key::KEY_V];
+        let ctrl_shift_v = [Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT, Key::KEY_V];
+        for pastes in [0, 1, 3] {
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut source = PasteKeySource::default();
+            assert_eq!(source.keys(), ctrl_v);
+            let counter = Arc::clone(&asked);
+            source.set(Box::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ctrl_shift_v.to_vec()
+            }));
+            for _ in 0..pastes {
+                assert_eq!(source.keys(), ctrl_shift_v);
+            }
+            let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(asked, pastes.min(1), "{pastes} pastes");
+        }
     }
 
     /// The gate is asked once per step, so a break mid-text stops at a step
