@@ -173,7 +173,7 @@ fn hotkeys_with_an_agent() -> Fixture {
     let mut fixture =
         mockup_with("\n[[agents]]\nname = \"jarvis\"\nhotkey = \"Super+J\"\ndir = \"/tmp\"\n");
     // Hotkeys is the seventh section; the cursor on the agent's key.
-    press(&mut fixture.app, "jjjjjj\njjjjjj");
+    press(&mut fixture.app, "jjjjjj\njjjjjjj");
     fixture
 }
 

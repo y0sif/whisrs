@@ -2,12 +2,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use whisrs::audio::capture::AudioCaptureHandle;
 use whisrs::audio::feedback;
 use whisrs::state::Action;
-use whisrs::{validate_language_override, Response, State};
+use whisrs::{validate_language_override, HoldAction, Response, State};
 
 use crate::context::{DaemonContext, DaemonState};
 use crate::injection::KeystrokeSettings;
@@ -25,11 +25,69 @@ pub(crate) async fn handle_toggle(
     context: Arc<DaemonContext>,
     language: Option<String>,
 ) -> Response {
+    toggle(daemon_state, context, language, None).await
+}
+
+/// `hold`: push-to-talk. `start` starts a dictation from idle only and
+/// claims it; `stop` and `cancel` end only the dictation the hold claimed,
+/// so a release never starts a recording, and never ends one a toggle,
+/// command mode or an agent began.
+pub(crate) async fn handle_hold(
+    daemon_state: Arc<Mutex<DaemonState>>,
+    context: Arc<DaemonContext>,
+    action: HoldAction,
+) -> Response {
+    if action != HoldAction::Cancel {
+        return toggle(daemon_state, context, None, Some(action)).await;
+    }
     let mut ds = daemon_state.lock().await;
+    if !take_hold_claim(&mut ds) {
+        debug!("hold: cancel ignored, no dictation of its own is recording");
+        return Response::Ok {
+            state: ds.state_machine.state(),
+        };
+    }
+    cancel(&mut ds, &context)
+}
+
+/// Whether the dictation recording now is the one the hold claimed. The
+/// claim ends either way.
+fn take_hold_claim(ds: &mut DaemonState) -> bool {
+    let claim = ds.hold_session.take();
+    ds.state_machine.state() == State::Recording
+        && claim.is_some()
+        && claim == ds.recording_started_at
+}
+
+/// A toggle, or a hold's `start` or `stop`. The hold is checked and claimed
+/// under the same lock as the transition, so nothing that starts or stops
+/// a dictation in between is taken for the hold's.
+async fn toggle(
+    daemon_state: Arc<Mutex<DaemonState>>,
+    context: Arc<DaemonContext>,
+    language: Option<String>,
+    hold: Option<HoldAction>,
+) -> Response {
+    let mut ds = daemon_state.lock().await;
+    if hold == Some(HoldAction::Stop) && !take_hold_claim(&mut ds) {
+        debug!("hold: stop ignored, no dictation of its own is recording");
+        return Response::Ok {
+            state: ds.state_machine.state(),
+        };
+    }
     // An agent reply playing does not block dictation: it is stopped and
     // the toggle goes ahead (a selection read-aloud still refuses it).
     crate::speak::stop_agent_playback(&mut ds, &context, "toggle");
     let current_state = ds.state_machine.state();
+    // A hold starts from idle only, checked after an agent reply was
+    // stopped (as for a toggle). A refused start leaves the claim alone: it
+    // may be the hold recording now, whose release must still stop it.
+    if hold == Some(HoldAction::Start) && current_state != State::Idle {
+        info!("hold: not started, the daemon is {current_state:?}");
+        return Response::Error {
+            message: format!("hold: dictation not started, the daemon is {current_state:?}"),
+        };
+    }
 
     match current_state {
         State::Idle => {
@@ -157,6 +215,9 @@ pub(crate) async fn handle_toggle(
             match ds.state_machine.transition(Action::Toggle) {
                 Ok(new_state) => {
                     info!("started recording");
+                    if hold == Some(HoldAction::Start) {
+                        ds.hold_session = ds.recording_started_at;
+                    }
                     // Broadcast recording state for tray.
                     context.state_tx.publish(&ds);
                     if context.config.general.audio_feedback {
@@ -384,12 +445,14 @@ pub(crate) async fn handle_cancel(
     daemon_state: Arc<Mutex<DaemonState>>,
     context: Arc<DaemonContext>,
 ) -> Response {
-    let mut ds = daemon_state.lock().await;
+    cancel(&mut *daemon_state.lock().await, &context)
+}
 
+fn cancel(ds: &mut DaemonState, context: &DaemonContext) -> Response {
     // Cancelling an agent reply also drops the replies queued after it.
     // Any cancel drops the queued acknowledgements and progress updates:
     // they are only worth saying while they are new.
-    if crate::speak::agent_playback(&ds) {
+    if crate::speak::agent_playback(ds) {
         context.agents.drop_queued();
     } else {
         context.agents.drop_interims();
@@ -406,7 +469,7 @@ pub(crate) async fn handle_cancel(
 
     match ds.state_machine.transition(Action::Cancel) {
         Ok(new_state) => {
-            discard_recording_session(&mut ds);
+            discard_recording_session(ds);
             if let Some(level_tx) = &context.overlay_level_tx {
                 let _ = level_tx.send(0.0);
             }
@@ -686,6 +749,128 @@ mod tests {
             "streaming typing loop must be told to discard its tail"
         );
         assert_eq!(ds.state_machine.state(), State::Idle);
+    }
+
+    /// A context that never opens a device: nothing notified, no cue, a
+    /// batch backend that is never reached (a stop with no capture has no
+    /// audio to send).
+    fn hold_context() -> Arc<DaemonContext> {
+        Arc::new(DaemonContext {
+            config: toml::from_str("[general]\nbackend = \"groq\"\naudio_feedback = false\n")
+                .unwrap(),
+            window_tracker: Arc::new(whisrs::window::NoopTracker),
+            transcription_backend: Arc::new(whisrs::transcription::groq::GroqBackend::new(
+                String::new(),
+            )),
+            notify: false,
+            state_tx: crate::context::StateBus::new(),
+            overlay_level_tx: None,
+            overlay_enabled: false,
+            #[cfg(feature = "recording")]
+            recording: crate::recording::RecordingRuntime::new().0,
+            agents: crate::agent::AgentRuntime::disabled(),
+            agent_board: tokio::sync::watch::channel(Vec::new()).0,
+            agent_overlay_shown: AtomicBool::new(false),
+            started_at: 0,
+            profile: crate::profile::ProfileRuntime::inert(),
+        })
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        /// A dictation starts recording, as a start from idle leaves it:
+        /// claimed by the hold when `hold` (no mic is opened in a test).
+        Recording {
+            hold: bool,
+        },
+        Hold(HoldAction),
+        /// A toggle while recording: it stops.
+        ToggleStop,
+    }
+
+    /// A hold's stop and cancel end the dictation its start began, and
+    /// nothing else; a refused start never takes the claim away.
+    #[tokio::test]
+    async fn a_hold_ends_only_its_own_dictation() {
+        use HoldAction::{Cancel, Start, Stop};
+        use Step::{Hold, Recording, ToggleStop};
+        let rows: [(&str, &[Step], State); 6] = [
+            (
+                "start, start, stop: the release still stops",
+                &[Recording { hold: true }, Hold(Start), Hold(Stop)],
+                State::Idle,
+            ),
+            (
+                "start, start, cancel: the release still cancels",
+                &[Recording { hold: true }, Hold(Start), Hold(Cancel)],
+                State::Idle,
+            ),
+            (
+                "a toggle's dictation: a hold neither stops nor cancels it",
+                &[
+                    Recording { hold: false },
+                    Hold(Start),
+                    Hold(Stop),
+                    Hold(Cancel),
+                ],
+                State::Recording,
+            ),
+            (
+                "a toggle stops the hold's dictation and starts its own",
+                &[
+                    Recording { hold: true },
+                    ToggleStop,
+                    Recording { hold: false },
+                    Hold(Stop),
+                ],
+                State::Recording,
+            ),
+            (
+                "the claim ends with the hold's release",
+                &[
+                    Recording { hold: true },
+                    Hold(Stop),
+                    Recording { hold: false },
+                    Hold(Cancel),
+                ],
+                State::Recording,
+            ),
+            (
+                "a stop with nothing recording stays idle",
+                &[Hold(Stop), Hold(Cancel)],
+                State::Idle,
+            ),
+        ];
+        let context = hold_context();
+        for (what, steps, expected) in rows {
+            let ds = Arc::new(Mutex::new(DaemonState::new()));
+            for &step in steps {
+                match step {
+                    Recording { hold } => {
+                        let mut ds = ds.lock().await;
+                        ds.state_machine.transition(Action::Toggle).unwrap();
+                        ds.recording_started_at = Some(std::time::Instant::now());
+                        if hold {
+                            ds.hold_session = ds.recording_started_at;
+                        }
+                    }
+                    Hold(action) => {
+                        let response =
+                            handle_hold(Arc::clone(&ds), Arc::clone(&context), action).await;
+                        if action == Start {
+                            assert!(
+                                matches!(response, Response::Error { .. }),
+                                "{what}: a start while recording is refused, got {response:?}"
+                            );
+                        }
+                    }
+                    ToggleStop => {
+                        handle_toggle(Arc::clone(&ds), Arc::clone(&context), None).await;
+                    }
+                }
+            }
+            assert_eq!(ds.lock().await.state_machine.state(), expected, "{what}");
+        }
     }
 
     /// A stopped streaming session is cancellable only while its flag

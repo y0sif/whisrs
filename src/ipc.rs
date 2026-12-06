@@ -123,6 +123,13 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         language: Option<String>,
     },
+    /// Push-to-talk (`[hotkeys] hold`, `caps_lock_hold`): `start` begins a
+    /// dictation from idle, as `toggle` does; `stop` (transcribe) and
+    /// `cancel` end only a dictation a `start` began, so a release never
+    /// starts a recording, and never ends one another command began.
+    Hold {
+        action: HoldAction,
+    },
     /// Switch the config profile (`config::profile`): a profile's name,
     /// `base`, or `None` for the next one. The daemon checks it loads, writes
     /// the active name and restarts on it; refused unless everything is idle.
@@ -131,6 +138,18 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+}
+
+/// What a `{"cmd":"hold"}` request asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HoldAction {
+    /// The hold key went down (or was held long enough): start dictating.
+    Start,
+    /// The hold key was released: stop and transcribe.
+    Stop,
+    /// The hold was too short, or turned out to be a shortcut: discard.
+    Cancel,
 }
 
 fn default_log_limit() -> usize {
@@ -696,6 +715,13 @@ mod tests {
             ..Default::default()
         };
         let rows: Vec<(&str, Command, &str)> = vec![
+            (
+                "hold start",
+                Command::Hold {
+                    action: HoldAction::Start,
+                },
+                r#"{"cmd":"hold","action":"start"}"#,
+            ),
             (
                 "toggle",
                 Command::Toggle { language: None },

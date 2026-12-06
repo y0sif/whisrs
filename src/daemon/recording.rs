@@ -4947,7 +4947,7 @@ mod tests {
         let dictation = production_code(include_str!("dictation.rs"));
         let command_mode = production_code(include_str!("command_mode.rs"));
         let cases = [
-            (&dictation, "fn handle_toggle(", "DictationStart::Dictation"),
+            (&dictation, "fn toggle(", "DictationStart::Dictation"),
             (
                 &command_mode,
                 "fn handle_command_mode(",

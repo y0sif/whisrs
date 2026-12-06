@@ -31,7 +31,7 @@ mod startup;
 
 use crate::command_mode::{handle_command_mode, handle_llm_command, handle_set_llm_instruction};
 use crate::context::{DaemonContext, DaemonState};
-use crate::dictation::{handle_cancel, handle_toggle};
+use crate::dictation::{handle_cancel, handle_hold, handle_toggle};
 use crate::factory::create_backend;
 use crate::injection::{prime_modifier_probe, warm_keyboard};
 use crate::notify::send_notification;
@@ -507,6 +507,7 @@ async fn handle_command(
     match cmd {
         Command::Toggle { language } => handle_toggle(daemon_state, context, language).await,
         Command::Cancel => handle_cancel(daemon_state, context).await,
+        Command::Hold { action } => handle_hold(daemon_state, context, action).await,
         Command::Status => {
             let ds = daemon_state.lock().await;
             Response::Ok {
@@ -837,6 +838,9 @@ mod tests {
             recording(whisrs::recording::RecordingAction::Toggle),
             Command::Toggle { language: None },
             Command::Cancel,
+            Command::Hold {
+                action: whisrs::HoldAction::Stop,
+            },
             Command::ClearHistory,
             Command::CommandMode,
             Command::Speak,

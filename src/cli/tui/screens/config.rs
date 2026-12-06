@@ -5458,7 +5458,7 @@ mod tests {
         open(&mut fixture, "Hotkeys");
         let labels = labels(&fixture);
         assert_eq!(
-            labels[6..],
+            labels[rows.len()..],
             [
                 "Agents",
                 "jarvis",
@@ -5469,7 +5469,7 @@ mod tests {
             ]
         );
         // The cursor passes over the headings, both ways.
-        to_path(&mut fixture, "hotkeys.next_profile");
+        to_path(&mut fixture, "hotkeys.hold");
         press(&mut fixture.app, "j");
         let screen = &fixture.app.config;
         assert!(matches!(
@@ -5480,7 +5480,7 @@ mod tests {
         let screen = &fixture.app.config;
         assert!(matches!(
             screen.items().get(screen.view().cursor()),
-            Some(Item::Field { path, .. }) if path == "hotkeys.next_profile"
+            Some(Item::Field { path, .. }) if path == "hotkeys.hold"
         ));
     }
 

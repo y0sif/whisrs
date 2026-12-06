@@ -78,6 +78,22 @@ whisrs listen for its own global hotkeys in `[hotkeys]`, `[[llm_commands]]` and 
   [physical positions](troubleshooting.md#hotkey-keys-are-physical-positions-not-layout-characters),
   not the characters of your layout.
 
+### Push-to-talk
+
+`hold` dictates while its key is held: the press starts, the release stops and
+transcribes. A release within 300 ms cancels instead, so a slip types nothing. Any other
+key pressed while it is held makes it a shortcut and cancels it. A hold starts only when
+whisrs is idle, and its release ends only the dictation it started.
+
+```toml
+[hotkeys]
+hold = "ScrollLock"
+```
+
+A compositor that runs a command on key release can do the same with `whisrs hold start`
+on the press and `whisrs hold stop` on the release (Hyprland `bindr`, sway
+`bindsym --release`).
+
 ## Typing
 
 whisrs types through a virtual keyboard. `[input] backend = "auto"` uses the Wayland

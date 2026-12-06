@@ -57,6 +57,9 @@ pub(crate) struct AgentRecordingContext {
 /// Shared daemon state protected by a mutex.
 pub(crate) struct DaemonState {
     pub(crate) state_machine: StateMachine,
+    /// The hold's claim: the `recording_started_at` of the dictation a
+    /// `hold` start began, the only one a hold's stop or cancel ends.
+    pub(crate) hold_session: Option<std::time::Instant>,
     pub(crate) audio_capture: Option<AudioCaptureHandle>,
     /// The window that was focused when recording started.
     pub(crate) recording_window_id: Option<String>,
@@ -132,6 +135,7 @@ impl DaemonState {
             tts_origin: None,
             tts_agent: None,
             agent_transcribing: None,
+            hold_session: None,
         }
     }
 

@@ -1,13 +1,15 @@
 //! Global hotkey listener via evdev input devices.
 //!
 //! Passively monitors keyboard input devices for configured key combos
-//! and sends commands to the daemon when they match.
+//! and sends commands to the daemon when they match. Each device's listener
+//! also runs push-to-talk ([`hold`]) for `[hotkeys] hold`.
 
+mod hold;
 mod parse;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use evdev::{AttributeSetRef, Device, EventType, InputEventKind, Key};
 use tokio::sync::mpsc;
@@ -17,7 +19,8 @@ use crate::agent::{Agent, AgentAction};
 use crate::llm::LlmCommandConfig;
 #[cfg(feature = "recording")]
 use crate::recording::{RecordingAction, RecordingOptions};
-use crate::{Command, HotkeyConfig};
+use crate::{Command, HoldAction, HotkeyConfig};
+use hold::HoldMachine;
 pub use parse::{hotkey_parts, parse_hotkey, HotkeyBinding, KEY_NAMES, MODIFIER_NAMES};
 
 /// How often to discover newly connected or disconnected keyboards.
@@ -51,8 +54,9 @@ pub async fn start_hotkey_listener(
     cmd_tx: mpsc::Sender<Command>,
 ) {
     let actions = build_actions(config, llm_commands, agents);
+    let hold = build_hold(config);
 
-    if actions.is_empty() {
+    if actions.is_empty() && hold.is_none() {
         debug!("no hotkeys configured");
         return;
     }
@@ -104,11 +108,12 @@ pub async fn start_hotkey_listener(
                             )
                         })
                         .collect();
+                    let hold = hold.clone().map(HoldMachine::new);
                     let tx = cmd_tx.clone();
                     listeners.insert(
                         node,
                         tokio::spawn(async move {
-                            if let Err(e) = listen_device(device, &bindings, tx).await {
+                            if let Err(e) = listen_device(device, &bindings, hold, tx).await {
                                 debug!("hotkey listener for '{name}' stopped: {e}");
                             }
                         }),
@@ -266,6 +271,22 @@ fn build_actions(
     }
 
     actions
+}
+
+/// `[hotkeys] hold`, the push-to-talk binding. An invalid one is warned
+/// about and skipped, as other bindings are.
+fn build_hold(config: &HotkeyConfig) -> Option<HotkeyBinding> {
+    let spec = config.hold.as_deref()?;
+    match parse_hotkey(spec) {
+        Ok(binding) => {
+            info!("hotkey: hold = {spec} (push-to-talk)");
+            Some(binding)
+        }
+        Err(e) => {
+            warn!("invalid hold hotkey '{spec}': {e}");
+            None
+        }
+    }
 }
 
 /// Modifier keys, left and right. A physically held one turns injected
@@ -447,10 +468,15 @@ fn diff_nodes<'a>(
 async fn listen_device(
     device: Device,
     actions: &[(Vec<Key>, Key, Command)],
+    hold: Option<HoldMachine>,
     cmd_tx: mpsc::Sender<Command>,
 ) -> anyhow::Result<()> {
     // Track which keys are currently held.
     let mut held_keys: HashSet<Key> = HashSet::new();
+    let mut hold = hold.map(|machine| EndHoldOnDrop {
+        machine,
+        tx: cmd_tx.clone(),
+    });
 
     // Wrap device in async fd.
     let mut stream = device.into_event_stream()?;
@@ -479,12 +505,52 @@ async fn listen_device(
                         let _ = cmd_tx.send(command.clone()).await;
                     }
                 }
+                if let Some(hold) = &mut hold {
+                    let action = hold.machine.press(key, &held_keys, Instant::now());
+                    send_hold(&cmd_tx, action).await;
+                }
             }
             0 => {
                 // Key release.
                 held_keys.remove(&key);
+                if let Some(hold) = &mut hold {
+                    send_hold(&cmd_tx, hold.machine.release(key, Instant::now())).await;
+                }
             }
             _ => {} // Repeat (2) — ignore.
+        }
+    }
+}
+
+async fn send_hold(cmd_tx: &mpsc::Sender<Command>, action: Option<HoldAction>) {
+    if let Some(action) = action {
+        debug!("hold: {action:?}");
+        let _ = cmd_tx.send(Command::Hold { action }).await;
+    }
+}
+
+/// A device's push-to-talk machine. Dropped with its listener, whether the
+/// device went away (a read error) or the rescan aborted the task, it ends
+/// a hold in progress, so the dictation does not wait for a release that
+/// never comes.
+struct EndHoldOnDrop {
+    machine: HoldMachine,
+    tx: mpsc::Sender<Command>,
+}
+
+impl Drop for EndHoldOnDrop {
+    fn drop(&mut self) {
+        let Some(action) = self.machine.end(Instant::now()) else {
+            return;
+        };
+        debug!("hold: {action:?} (its device went away)");
+        // Drop cannot await the send; a task does it. Without a runtime the
+        // daemon is shutting down and there is nothing to end.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let tx = self.tx.clone();
+            runtime.spawn(async move {
+                let _ = tx.send(Command::Hold { action }).await;
+            });
         }
     }
 }
@@ -584,11 +650,12 @@ mod tests {
             speak: Some("Super+Shift+R".to_string()),
             recording: Some("Super+Shift+M".to_string()),
             next_profile: Some("Super+Shift+P".to_string()),
+            hold: Some("Super+Shift+H".to_string()),
         }
     }
 
     /// Every field of [`HotkeyConfig`] must be wired to a command in
-    /// [`build_actions`]. Derived from serde rather than a hand-written count,
+    /// [`build_actions`], or be `hold` ([`build_hold`]). Derived from serde rather than a hand-written count,
     /// so a new field added to the struct fails here instead of shipping as
     /// a binding that parses, validates, and silently never fires.
     #[test]
@@ -600,12 +667,13 @@ mod tests {
             .expect("as a table")
             .len();
 
-        let actions = build_actions(&config, &[], &[]);
+        let actions =
+            build_actions(&config, &[], &[]).len() + usize::from(build_hold(&config).is_some());
         // `[hotkeys] recording` alone binds nothing in a build without the
         // recording feature, which warns that it is ignored.
         let ignored = usize::from(!cfg!(feature = "recording"));
         assert_eq!(
-            actions.len(),
+            actions,
             fields - ignored,
             "every set [hotkeys] field must produce a listener action — a new field \
              needs a line in build_actions' `fixed` table"

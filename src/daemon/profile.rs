@@ -24,7 +24,7 @@ use tracing::{error, info, warn};
 use whisrs::agent::AgentAction;
 use whisrs::config::profile::{self, Check, Paths, BASE};
 use whisrs::recording::RecordingAction;
-use whisrs::{Command, Response, State};
+use whisrs::{Command, HoldAction, Response, State};
 
 use crate::context::{DaemonContext, DaemonState};
 use crate::notify::send_notification;
@@ -151,6 +151,7 @@ fn starts_work(cmd: &Command) -> bool {
         | Command::Speak
         | Command::SpeakText { .. }
         | Command::TranscribeRecovery { .. } => true,
+        Command::Hold { action } => matches!(action, HoldAction::Start),
         Command::Agent { action, .. } => match action {
             AgentAction::Toggle | AgentAction::Send => true,
             AgentAction::List | AgentAction::Reset | AgentAction::Stop => false,
@@ -524,6 +525,9 @@ mod tests {
         };
         let starts = [
             Command::Toggle { language: None },
+            Command::Hold {
+                action: HoldAction::Start,
+            },
             Command::CommandMode,
             Command::LlmCommand { name: "x".into() },
             Command::Speak,
@@ -554,6 +558,12 @@ mod tests {
         );
         for cmd in [
             Command::Cancel,
+            Command::Hold {
+                action: HoldAction::Stop,
+            },
+            Command::Hold {
+                action: HoldAction::Cancel,
+            },
             Command::Status,
             Command::Info,
             Command::Log { limit: 1 },
