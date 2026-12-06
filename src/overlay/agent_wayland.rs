@@ -151,7 +151,7 @@ fn corner_anchor(corner: AgentOverlayCorner) -> Anchor {
 
 /// Wait until the Wayland socket or the wake socket can be read, or
 /// `timeout` passes (`None`: no limit). Says which of the two can be read.
-fn wait(
+pub(super) fn wait(
     wayland: BorrowedFd<'_>,
     wake: BorrowedFd<'_>,
     timeout: Option<Duration>,
@@ -191,7 +191,7 @@ fn wait(
 }
 
 /// Read every pending wake byte. `false` at end of file.
-fn drain(mut wake: &UnixStream) -> std::io::Result<bool> {
+pub(super) fn drain(mut wake: &UnixStream) -> std::io::Result<bool> {
     let mut buf = [0_u8; 64];
     loop {
         match wake.read(&mut buf) {
