@@ -82,8 +82,8 @@ whisrs listen for its own global hotkeys in `[hotkeys]`, `[[llm_commands]]` and 
 
 `hold` dictates while its key is held: the press starts, the release stops and
 transcribes. A release within 300 ms cancels instead, so a slip types nothing. Any other
-key pressed while it is held makes it a shortcut and cancels it. A hold starts only when
-whisrs is idle, and its release ends only the dictation it started.
+key pressed on the same keyboard while it is held makes it a shortcut and cancels it. A
+hold starts only when whisrs is idle, and its release ends only the dictation it started.
 
 ```toml
 [hotkeys]
