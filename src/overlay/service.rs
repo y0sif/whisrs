@@ -111,10 +111,10 @@ fn spawn_pill(feed: PillFeed, backend: OverlayBackend) {
     } = feed;
     let (tx, rx) = mpsc::channel::<State>();
     let (level_tx, level_rx_thread) = mpsc::channel::<f32>();
-    // The Wayland pill sleeps in `poll` while idle: a byte on this socket
-    // wakes it per state change.
+    // The pill sleeps in `poll` while idle: a byte on this socket wakes it
+    // per state change.
     let (wake_rx, wake_tx) = match backend {
-        OverlayBackend::Wayland => match UnixStream::pair()
+        OverlayBackend::Wayland | OverlayBackend::X11 => match UnixStream::pair()
             .and_then(|(rx, tx)| tx.set_nonblocking(true).map(|()| (rx, tx)))
         {
             Ok((rx, tx)) => (Some(rx), Some(tx)),
@@ -132,13 +132,15 @@ fn spawn_pill(feed: PillFeed, backend: OverlayBackend) {
     std::thread::Builder::new()
         .name("whisrs-overlay".to_string())
         .spawn(move || {
-            let result = match backend {
-                OverlayBackend::Wayland => match wake_rx {
-                    Some(wake_rx) => run_overlay(rx, level_rx_thread, wake_rx, overlay_config),
-                    None => return,
-                },
-                OverlayBackend::X11 => run_x11_overlay(rx, level_rx_thread, overlay_config),
-                OverlayBackend::Unavailable => {
+            let result = match (backend, wake_rx) {
+                (OverlayBackend::Wayland, Some(wake_rx)) => {
+                    run_overlay(rx, level_rx_thread, wake_rx, overlay_config)
+                }
+                (OverlayBackend::X11, Some(wake_rx)) => {
+                    run_x11_overlay(rx, level_rx_thread, wake_rx, overlay_config)
+                }
+                (OverlayBackend::Wayland | OverlayBackend::X11, None) => return,
+                (OverlayBackend::Unavailable, _) => {
                     warn!("overlay unavailable: no Wayland or X11 display in environment");
                     return;
                 }
