@@ -94,6 +94,7 @@ Guide: [Speech detection](configuration.md#speech-detection).
 |---|---|---|---|---|
 | `device` | string | `default` | `default`, or a source from `pactl list short sources` | The microphone: default, or a source the sound server lists. A monitor source records what the speakers play. |
 | `vad` | string | `earshot` | `earshot`, `rms` | What decides a sound is speech, for auto-stop, the skips and recordings: earshot, a small learned model that holds up in background noise, or rms, a plain loudness test. The Mic test's quality line uses it too. |
+| `upload_format` | string | `wav` | `wav`, `opus` | What a dictation goes to the openai, groq, deepgram or asr-sidecar backend as: wav, or opus for about a tenth of the bytes, which is faster on a slow uplink. Other backends and recordings ignore it. |
 
 ## [replacements]
 
@@ -115,6 +116,7 @@ Guide: [Terminal detection](configuration.md#terminal-detection).
 | `paste` | bool | `false` | `true`, `false` | Paste with Ctrl+V instead of typing (batch backends, command mode and LLM commands). |
 | `clipboard_fallback` | bool | `false` | `true`, `false` | Also leave the text in the clipboard, to paste if typing went wrong. |
 | `clipboard_only` | bool | `false` | `true`, `false` | Only copy the text to the clipboard, never type it. |
+| `xtest_spare_keycodes` | bool | `false` | `true`, `false` | With the xtest backend, type characters the active layout lacks on a spare key instead of pasting them. |
 | `terminal_classes` | list | none | strings | Window classes to treat as terminals, beside the built-in list. Matched whole, any case. |
 
 ## [hotkeys]

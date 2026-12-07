@@ -58,7 +58,7 @@ name = "whisrsd"
 path = "src/daemon/main.rs"
 
 [features]
-default = ["local-whisper", "tray", "overlay", "hooks", "recording", "mcp"]
+default = ["local-whisper", "tray", "overlay", "hooks", "recording", "mcp", "opus"]
 local-whisper = ["dep:whisper-rs"]
 tray = ["dep:ksni", "dep:png"]
 overlay = ["dep:smithay-client-toolkit", "dep:wayland-client", "dep:tiny-skia", "dep:fontdue", "dep:zbus"]
@@ -71,6 +71,10 @@ hooks = ["dep:zbus"]
 recording = ["dep:flacenc", "dep:realfft", "dep:bytes"]
 # `whisrs mcp`: a read-only MCP server (stdio) over the recordings folder.
 mcp = ["recording", "dep:rmcp", "dep:schemars"]
+# `[audio] upload_format = "opus"`: dictation goes to cloud backends as Ogg
+# Opus, about a tenth of the WAV. libopus (translated to Rust, so no C
+# toolchain) is built in; without the feature, "opus" warns and sends WAV.
+opus = ["dep:unsafe-libopus", "dep:ogg"]
 # GPU backends for the bundled whisper.cpp. Opt-in at build time: the backend
 # has to be linked in, so there is no runtime switch, and CPU stays the default.
 # The `whisper-rs?/…` weak syntax applies the feature to whisper-rs without
@@ -86,7 +90,7 @@ asr-dedup = { path = "crates/asr-dedup", version = "0.1" }
 audio-silence-gate = { path = "crates/audio-silence-gate", version = "0.2" }
 filler-remove = { path = "crates/filler-remove", version = "0.1" }
 prompt-echo = { path = "crates/prompt-echo", version = "0.1" }
-xkb-type = { path = "crates/xkb-type", version = "0.2.2", features = ["arboard", "wayland-vk", "xtest"] }
+xkb-type = { path = "crates/xkb-type", version = "0.2.3", features = ["arboard", "wayland-vk", "xtest"] }
 async-trait = "0.1"
 base64 = "0.22"
 # Shares one upload buffer between the retries of a diarization sidecar
@@ -105,6 +109,8 @@ futures-util = "0.3"
 hound = "3"
 libc = "0.2"
 notify-rust = "4"
+# Ogg pages for Opus uploads (feature `opus`).
+ogg = { version = "0.9", optional = true }
 # The `whisrs config` TUI, in the CLI binary only (whisrsd never uses it).
 # Default features off: no calendar widget, macros or layout cache.
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
@@ -131,6 +137,9 @@ toml = "0.8"
 toml_edit = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# libopus 1.3.1 translated to Rust: the Opus encoder for dictation uploads
+# (feature `opus`), with no C toolchain and nothing to link at run time.
+unsafe-libopus = { version = "0.2", optional = true }
 x11rb = { version = "0.13", features = ["randr", "shape"] }
 zbus = { version = "5", optional = true }
 

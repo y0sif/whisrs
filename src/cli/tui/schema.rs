@@ -702,6 +702,14 @@ const AUDIO: &[Field] = &[
          small learned model that holds up in background noise, or rms, a plain loudness test. \
          The Mic test's quality line uses it too.",
     ),
+    field(
+        "audio.upload_format",
+        "upload format",
+        Kind::Choice(catalog::UPLOAD_FORMATS),
+        "What a dictation goes to the openai, groq, deepgram or asr-sidecar backend as: wav, \
+         or opus for about a tenth of the bytes, which is faster on a slow uplink. Other \
+         backends and recordings ignore it.",
+    ),
 ];
 
 const VOCABULARY: &[Field] = &[
@@ -784,6 +792,13 @@ const TYPING: &[Field] = &[
         "clipboard only",
         Kind::Bool,
         "Only copy the text to the clipboard, never type it.",
+    ),
+    field(
+        "input.xtest_spare_keycodes",
+        "xtest spare keycodes",
+        Kind::Bool,
+        "With the xtest backend, type characters the active layout lacks on a spare key \
+         instead of pasting them.",
     ),
     field(
         "input.terminal_classes",
@@ -1485,6 +1500,7 @@ mod tests {
             audio: AudioConfig {
                 device: "default".into(),
                 vad: "earshot".into(),
+                upload_format: "opus".into(),
             },
             input: InputConfig {
                 key_delay_ms: 1,
@@ -1493,6 +1509,7 @@ mod tests {
                 paste: true,
                 clipboard_fallback: true,
                 clipboard_only: true,
+                xtest_spare_keycodes: true,
                 terminal_classes: vec!["kitty".into()],
             },
             deepgram: Some(DeepgramConfig {

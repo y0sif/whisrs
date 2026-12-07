@@ -117,7 +117,8 @@ async fn main() -> Result<()> {
     {
         let key_delay = std::time::Duration::from_millis(config.input.key_delay_ms);
         let backend = config.input.backend;
-        tokio::task::spawn_blocking(move || warm_keyboard(key_delay, backend));
+        let spare_keycodes = config.input.xtest_spare_keycodes;
+        tokio::task::spawn_blocking(move || warm_keyboard(key_delay, backend, spare_keycodes));
     }
     // Open the keyboards the pre-injection modifier check reads now,
     // off the hot path, so the first dictation does not pay for it. Always:
@@ -406,7 +407,8 @@ async fn main() -> Result<()> {
     // section, any [[llm_commands]] entry, or any [[agents]] entry with a
     // hotkey or a new_session_hotkey (each carries its own hotkeys
     // independent of [hotkeys]).
-    // Spawned as a background task so retries don't block the IPC server.
+    // Spawned as a background task: it runs for the daemon's lifetime,
+    // rescanning /dev/input for keyboards.
     if context.config.hotkeys.is_some()
         || !context.config.llm_commands.is_empty()
         || context.agents.has_hotkeys()

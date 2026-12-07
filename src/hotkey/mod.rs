@@ -20,11 +20,17 @@ use crate::recording::{RecordingAction, RecordingOptions};
 use crate::{Command, HotkeyConfig};
 pub use parse::{hotkey_parts, parse_hotkey, HotkeyBinding, KEY_NAMES, MODIFIER_NAMES};
 
-/// Maximum number of attempts to find keyboard input devices.
-const HOTKEY_MAX_RETRIES: u32 = 10;
+/// How often to discover newly connected or disconnected keyboards.
+const HOTKEY_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Initial retry delay (doubles each attempt, capped at 10 s).
-const HOTKEY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+/// Scans in a row with no keyboard listener before the one warning (~10 s).
+/// Boot needs the grace period: keyboards, and udev's `input` group on their
+/// nodes, can arrive after the daemon starts.
+const HOTKEY_WARN_SCANS: u32 = 5;
+
+/// Names of whisrs's own uinput devices: the typing keyboard and the selection copy's keyboard.
+#[doc(hidden)]
+pub const OWN_DEVICE_NAMES: [&str; 2] = ["whisrs virtual keyboard", "whisrs command"];
 
 /// A configured hotkey action.
 struct HotkeyAction {
@@ -34,10 +40,10 @@ struct HotkeyAction {
 
 /// Start the global hotkey listener.
 ///
-/// Enumerates keyboard input devices, listens for key events, and sends
-/// matching commands through the provided channel. Retries with exponential
-/// backoff if no keyboards are found yet (common on boot when the daemon
-/// starts before input devices are fully initialized). Runs until dropped.
+/// Enumerates keyboard input devices other than whisrs's own, listens for key
+/// events, and sends matching commands through the provided channel. Rescans
+/// for keyboards while running so hotplugged devices and late permission
+/// changes are picked up.
 pub async fn start_hotkey_listener(
     config: &HotkeyConfig,
     llm_commands: &[LlmCommandConfig],
@@ -51,71 +57,94 @@ pub async fn start_hotkey_listener(
         return;
     }
 
-    // Find keyboard input devices, retrying with backoff on boot.
-    let mut delay = HOTKEY_INITIAL_DELAY;
-    let mut devices = Vec::new();
-
-    for attempt in 1..=HOTKEY_MAX_RETRIES {
-        match enumerate_keyboards() {
-            Ok(d) if !d.is_empty() => {
-                if attempt > 1 {
-                    info!("found {} keyboard device(s) (attempt {attempt})", d.len());
+    let mut listeners: HashMap<NodeId, tokio::task::JoinHandle<()>> = HashMap::new();
+    // Not keyboards, or our own devices: remembered so they are not reopened.
+    let mut non_keyboards = HashSet::new();
+    // Scans in a row with no listener, and whether an open in them was denied.
+    let mut idle_scans = 0;
+    let mut denied = false;
+    // Each warning below fires once.
+    let mut warned = false;
+    let mut listing_warned = false;
+    loop {
+        match input_nodes() {
+            Ok(nodes) => {
+                // A listener that ended is dropped, so its node is reopened.
+                listeners.retain(|_, task| !task.is_finished());
+                let (added, removed) =
+                    diff_nodes(listeners.keys().chain(non_keyboards.iter()), &nodes);
+                for node in removed {
+                    if let Some(task) = listeners.remove(&node) {
+                        task.abort();
+                    }
+                    non_keyboards.remove(&node);
                 }
-                devices = d;
-                break;
-            }
-            Ok(_) => {
-                if attempt == HOTKEY_MAX_RETRIES {
-                    warn!(
-                        "no keyboard input devices found after {HOTKEY_MAX_RETRIES} attempts — hotkeys disabled"
+                for node in added {
+                    let device = match Device::open(&node.0) {
+                        Ok(device) => device,
+                        Err(e) => {
+                            denied |= e.kind() == std::io::ErrorKind::PermissionDenied;
+                            debug!("cannot open {}: {e}", node.0.display());
+                            continue;
+                        }
+                    };
+                    if !is_keyboard(&device, &node.0, &OWN_DEVICE_NAMES) {
+                        non_keyboards.insert(node);
+                        continue;
+                    }
+                    let name = device.name().unwrap_or("unknown").to_string();
+                    info!("hotkey listener monitoring keyboard: {name}");
+                    let bindings: Vec<_> = actions
+                        .iter()
+                        .map(|a| {
+                            (
+                                a.binding.modifiers.clone(),
+                                a.binding.trigger,
+                                a.command.clone(),
+                            )
+                        })
+                        .collect();
+                    let tx = cmd_tx.clone();
+                    listeners.insert(
+                        node,
+                        tokio::spawn(async move {
+                            if let Err(e) = listen_device(device, &bindings, tx).await {
+                                debug!("hotkey listener for '{name}' stopped: {e}");
+                            }
+                        }),
                     );
-                    return;
                 }
-                info!(
-                    "no keyboard devices found (attempt {attempt}/{HOTKEY_MAX_RETRIES}) — retrying in {delay:?}"
-                );
+                if listeners.is_empty() {
+                    idle_scans += 1;
+                } else {
+                    idle_scans = 0;
+                    denied = false;
+                }
+                if idle_scans >= HOTKEY_WARN_SCANS && !warned {
+                    warned = true;
+                    if denied {
+                        warn!(
+                            "Cannot open /dev/input devices: permission denied, so hotkeys \
+                             cannot fire.\n\
+                             Fix: sudo usermod -aG input $USER\n\
+                                  # Then log out and log back in"
+                        );
+                    } else {
+                        warn!(
+                            "No keyboard found in /dev/input yet. Hotkeys start when one is \
+                             connected."
+                        );
+                    }
+                }
             }
             Err(e) => {
-                if attempt == HOTKEY_MAX_RETRIES {
-                    warn!(
-                        "failed to enumerate input devices after {HOTKEY_MAX_RETRIES} attempts: {e} — hotkeys disabled"
-                    );
-                    return;
+                if !listing_warned {
+                    listing_warned = true;
+                    warn!("failed to enumerate input devices: {e}");
                 }
-                info!(
-                    "failed to enumerate input devices (attempt {attempt}/{HOTKEY_MAX_RETRIES}): {e} — retrying in {delay:?}"
-                );
             }
         }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(Duration::from_secs(10));
-    }
-
-    info!(
-        "hotkey listener monitoring {} keyboard device(s)",
-        devices.len()
-    );
-
-    // Spawn a listener task for each device.
-    for device in devices {
-        let name = device.name().unwrap_or("unknown").to_string();
-        let actions_clone: Vec<(Vec<Key>, Key, Command)> = actions
-            .iter()
-            .map(|a| {
-                (
-                    a.binding.modifiers.clone(),
-                    a.binding.trigger,
-                    a.command.clone(),
-                )
-            })
-            .collect();
-        let tx = cmd_tx.clone();
-
-        tokio::spawn(async move {
-            if let Err(e) = listen_device(device, &actions_clone, tx).await {
-                debug!("hotkey listener for '{name}' stopped: {e}");
-            }
-        });
+        tokio::time::sleep(HOTKEY_SCAN_INTERVAL).await;
     }
 }
 
@@ -261,29 +290,19 @@ pub fn any_modifier_down(keys: &AttributeSetRef<Key>) -> bool {
     MODIFIER_KEYS.iter().any(|&k| keys.contains(k))
 }
 
-/// Enumerate all keyboard input devices.
-///
-/// Opens each device without grabbing it. Used by the hotkey listener; the
-/// injection path uses the incremental [`KeyboardCache`] instead.
-fn enumerate_keyboards() -> anyhow::Result<Vec<Device>> {
-    let input_dir = Path::new("/dev/input");
+/// Enumerate input nodes by path and inode, so reused event numbers are new devices.
+fn input_nodes() -> anyhow::Result<HashSet<NodeId>> {
+    use std::os::unix::fs::DirEntryExt;
 
-    if !input_dir.exists() {
-        anyhow::bail!("/dev/input does not exist");
-    }
-
-    let mut keyboards = Vec::new();
-    for entry in std::fs::read_dir(input_dir)? {
-        let path = entry?.path();
-        if !is_event_node(&path) {
-            continue;
-        }
-        if let Some(device) = open_keyboard(&path) {
-            keyboards.push(device);
+    let mut nodes = HashSet::new();
+    for entry in std::fs::read_dir("/dev/input")? {
+        let entry = entry?;
+        let path = entry.path();
+        if is_event_node(&path) {
+            nodes.insert((path, entry.ino()));
         }
     }
-
-    Ok(keyboards)
+    Ok(nodes)
 }
 
 /// Whether `path` names an `eventN` node.
@@ -293,21 +312,9 @@ fn is_event_node(path: &Path) -> bool {
         .is_some_and(|n| n.starts_with("event"))
 }
 
-/// Open `path` (without grabbing it) and return it if it is a keyboard.
-/// `None` when it is not a keyboard or cannot be opened.
-fn open_keyboard(path: &Path) -> Option<Device> {
-    let device = match Device::open(path) {
-        Ok(device) => device,
-        Err(e) => {
-            debug!("cannot open {}: {e}", path.display());
-            return None;
-        }
-    };
-    is_keyboard(&device, path).then_some(device)
-}
-
-/// Whether `device` is a keyboard: it reports both `KEY_A` and `KEY_LEFTMETA`.
-fn is_keyboard(device: &Device, path: &Path) -> bool {
+/// Whether `device` is a keyboard to use: it reports both `KEY_A` and
+/// `KEY_LEFTMETA`, and is not named in `skip_names` (our own devices).
+fn is_keyboard(device: &Device, path: &Path, skip_names: &[&str]) -> bool {
     let Some(keys) = device.supported_keys() else {
         return false;
     };
@@ -315,6 +322,10 @@ fn is_keyboard(device: &Device, path: &Path) -> bool {
         return false;
     }
     let dev_name = device.name().unwrap_or("unknown");
+    if skip_names.contains(&dev_name) {
+        debug!("skipping own device: {} ({})", dev_name, path.display());
+        return false;
+    }
     debug!("found keyboard: {} ({})", dev_name, path.display());
     true
 }
@@ -360,17 +371,7 @@ impl KeyboardCache {
     /// Bring the cache in line with `/dev/input`: classify new nodes, drop
     /// vanished ones. Cheap when nothing changed (one `read_dir`).
     pub fn refresh(&mut self) -> anyhow::Result<()> {
-        use std::os::unix::fs::DirEntryExt;
-
-        let mut current = HashSet::new();
-        for entry in std::fs::read_dir("/dev/input")? {
-            let entry = entry?;
-            let path = entry.path();
-            if is_event_node(&path) {
-                current.insert((path, entry.ino()));
-            }
-        }
-
+        let current = input_nodes()?;
         let (added, removed) = diff_nodes(self.nodes.keys(), &current);
         for node in removed {
             self.nodes.remove(&node);
@@ -383,8 +384,7 @@ impl KeyboardCache {
                     continue;
                 }
             };
-            let probe = is_keyboard(&device, &node.0)
-                && !device.name().is_some_and(|n| self.skip_names.contains(&n));
+            let probe = is_keyboard(&device, &node.0, self.skip_names);
             self.nodes.insert(node, probe.then_some(device));
         }
         Ok(())

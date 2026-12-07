@@ -13,6 +13,8 @@
 
 use std::borrow::Cow;
 
+use super::upload::{Upload, UploadFormat};
+
 #[cfg(feature = "recording")]
 use flacenc::bitsink::ByteSink;
 #[cfg(feature = "recording")]
@@ -38,33 +40,6 @@ const BITS_PER_SAMPLE: usize = 16;
 /// Bytes per sample in the WAV data chunk.
 #[cfg(feature = "recording")]
 const BYTES_PER_SAMPLE: usize = BITS_PER_SAMPLE / 8;
-
-/// How an upload is labelled on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct UploadFormat {
-    /// `Content-Type` of a raw body (Deepgram) or of the multipart file part.
-    pub mime: &'static str,
-    /// File name of the multipart file part.
-    pub file_name: &'static str,
-}
-
-impl UploadFormat {
-    pub(crate) const WAV: Self = Self {
-        mime: "audio/wav",
-        file_name: "audio.wav",
-    };
-    #[cfg(feature = "recording")]
-    pub(crate) const FLAC: Self = Self {
-        mime: "audio/flac",
-        file_name: "audio.flac",
-    };
-}
-
-/// Audio ready to send, with the format it is in.
-pub(crate) struct Upload<'a> {
-    pub bytes: Cow<'a, [u8]>,
-    pub format: UploadFormat,
-}
 
 /// A recording chunk as it goes on the wire: FLAC, or the WAV unchanged when
 /// encoding fails for any reason. A recording never fails over compression.

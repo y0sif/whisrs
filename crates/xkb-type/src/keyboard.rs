@@ -6,10 +6,12 @@
 //! keyboard layout. On GNOME, a keyboard from [`Keyboard::new`] or
 //! [`Keyboard::new_prewarm`] types through `layout_control`, which picks the
 //! GNOME input source each run of the text needs and falls back to the
-//! detected keymap when it is unavailable. Explicit keymaps and XTEST always
-//! type with their own keymap.
+//! detected keymap when it is unavailable. Explicit keymaps always type with
+//! their own keymap; XTEST types with the X server's keymap in its active
+//! group (see the `xtest` module).
 
 use std::ops::{ControlFlow, Range};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -45,6 +47,15 @@ const INITIAL_WARMUP_DELAY: Duration = Duration::from_secs(1);
 
 /// See [`Sink::min_delay`].
 const UINPUT_MIN_DELAY: Duration = Duration::from_millis(1);
+
+/// How long a fallback paste leaves its text on the clipboard after the
+/// paste keystroke, before the next paste or the restore replaces it. The
+/// target reads the clipboard when it handles the keystroke, which can be
+/// well after the keystroke reached the X server or compositor: Java Swing
+/// read its first paste of a text 300 to 400 ms late, and LibreOffice Writer
+/// some later ones, and a shorter wait pasted the user's clipboard or a
+/// neighbouring run's text there. Each pasted run costs this much.
+const PASTE_READ_WAIT: Duration = Duration::from_millis(400);
 
 /// Where a [`Keyboard`]'s key events go.
 enum Sink {
@@ -148,7 +159,7 @@ pub(crate) fn plan_steps(
 pub struct Keyboard {
     sink: Sink,
     keymap: XkbKeymap,
-    clipboard: Box<dyn ClipboardBackend>,
+    clipboard: Arc<dyn ClipboardBackend>,
     key_delay: Duration,
     managed_layouts: bool,
 }
@@ -273,7 +284,7 @@ impl Keyboard {
         Ok(Self {
             sink: Sink::Uinput(device),
             keymap,
-            clipboard,
+            clipboard: Arc::from(clipboard),
             key_delay,
             managed_layouts: false,
         })
@@ -286,18 +297,22 @@ impl Keyboard {
     /// order, so nothing is dropped however fast they are sent: `key_delay`
     /// can be zero. Needs no `/dev/uinput` access and no settle delay.
     ///
+    /// Each character is typed on the key that gives it in the X server's
+    /// keymap and its active XKB group; one the group lacks is pasted, or,
+    /// with [`Keyboard::set_spare_keycodes`], typed on a spare keycode.
+    ///
     /// Fails on Xwayland (keys would only reach X11 clients) and when the
-    /// server's XTEST keyboard has a different layout than the detected one.
+    /// server's XTEST keyboard has Shift or Ctrl on another key.
     #[cfg(feature = "xtest")]
     pub fn new_xtest(key_delay: Duration) -> anyhow::Result<Self> {
         let layout = KeyboardLayout::detect();
-        let mut keymap = XkbKeymap::from_layout(&layout)?;
-        let sink = Sink::Xtest(Box::new(crate::xtest::XtestSink::connect(&mut keymap)?));
+        let keymap = XkbKeymap::from_layout(&layout)?;
+        let sink = Sink::Xtest(Box::new(crate::xtest::XtestSink::connect(layout)?));
         debug!("XTEST keyboard connected");
         Ok(Self {
             sink,
             keymap,
-            clipboard: default_clipboard(),
+            clipboard: Arc::from(default_clipboard()),
             key_delay,
             managed_layouts: false,
         })
@@ -309,6 +324,17 @@ impl Keyboard {
 
     pub fn set_key_delay(&mut self, key_delay: Duration) {
         self.key_delay = key_delay;
+    }
+
+    /// On an XTEST keyboard ([`Keyboard::new_xtest`]), type a character the
+    /// active XKB group lacks by binding its keysym to a keycode the keymap
+    /// leaves empty, instead of pasting it. The binding is undone after the
+    /// text. Off by default; other keyboards ignore it.
+    #[cfg(feature = "xtest")]
+    pub fn set_spare_keycodes(&mut self, enabled: bool) {
+        if let Sink::Xtest(xtest) = &mut self.sink {
+            xtest.set_spare_keycodes(enabled);
+        }
     }
 
     /// Type `text` by injecting keystrokes through the virtual device.
@@ -338,6 +364,10 @@ impl Keyboard {
         text: &str,
         gate: &mut dyn FnMut(usize) -> ControlFlow<()>,
     ) -> anyhow::Result<Typed> {
+        #[cfg(feature = "xtest")]
+        if let Sink::Xtest(_) = self.sink {
+            return self.type_text_xtest(text, gate);
+        }
         if self.managed_layouts {
             if let Some(mut session) = crate::layout_control::prepare() {
                 let typed = session.type_text(text, gate, |map, range, gate| {
@@ -353,6 +383,71 @@ impl Keyboard {
         let steps = plan_steps(text, 0..text.len(), |ch| keymap.lookup(ch).copied());
         let level3 = self.keymap.level3_keycode();
         self.send_steps(text, steps, level3, gate)
+    }
+
+    /// The XTEST sink. Panics on another sink.
+    #[cfg(feature = "xtest")]
+    fn xtest(&mut self) -> &mut crate::xtest::XtestSink {
+        match &mut self.sink {
+            Sink::Xtest(xtest) => xtest,
+            Sink::Uinput(_) => unreachable!("not an XTEST keyboard"),
+        }
+    }
+
+    /// [`Keyboard::type_text_gated`] on XTEST: unlock Caps Lock, plan the
+    /// text for the server's keymap and active group, then bind the spare
+    /// keycodes of each stretch and send it. When the keymap changed before a
+    /// stretch, plan the rest again. The spare keycodes are unbound at the
+    /// end, after an error or a stop too, and Caps Lock is locked again if it
+    /// was; a failure to do either is only logged.
+    #[cfg(feature = "xtest")]
+    fn type_text_xtest(
+        &mut self,
+        text: &str,
+        gate: &mut dyn FnMut(usize) -> ControlFlow<()>,
+    ) -> anyhow::Result<Typed> {
+        use crate::xtest::{BindError, MAX_REPLANS};
+
+        let caps = self.xtest().unlock_caps()?;
+        let typed = (|| {
+            let mut start = 0;
+            for _ in 0..=MAX_REPLANS {
+                let plan = self.xtest().plan(text, start..text.len())?;
+                let mut changed_at = None;
+                for segment in plan.segments {
+                    match self.xtest().bind(&segment.bind) {
+                        Ok(()) => {}
+                        Err(BindError::KeymapChanged) => {
+                            changed_at = segment.steps.first().map(|(at, _)| *at);
+                            break;
+                        }
+                        Err(BindError::Failed(e)) => return Err(e),
+                    }
+                    let typed = self.send_steps(text, segment.steps, plan.level3, gate);
+                    self.xtest().mark_sent();
+                    if let Typed::StoppedAt(at) = typed? {
+                        return Ok(Typed::StoppedAt(at));
+                    }
+                }
+                match changed_at {
+                    Some(at) => {
+                        debug!("X keymap changed while typing; planning again from byte {at}");
+                        start = at;
+                    }
+                    None => return Ok(Typed::All),
+                }
+            }
+            anyhow::bail!("the X keymap kept changing while typing; stopped before byte {start}")
+        })();
+        // The text went out either way; a binding left behind is undone by
+        // the next connection.
+        if let Err(_e) = self.xtest().unbind_all() {
+            warn!("failed to unbind spare keycodes: {_e:#}");
+        }
+        if let Err(_e) = self.xtest().relock_caps(caps) {
+            warn!("failed to lock Caps Lock again: {_e:#}");
+        }
+        typed
     }
 
     /// Release the modifiers, send `steps` (planned over `text`) through
@@ -514,35 +609,64 @@ impl Keyboard {
         self.sink.sync()
     }
 
-    /// Set clipboard to `text`, inject Ctrl+V, then restore previous content.
+    /// Paste `text` through the clipboard with Ctrl+V, then restore the
+    /// clipboard (see [`paste_with_restore`]). [`Keyboard::inject_ctrl_v`]
+    /// syncs, so the keys reach the server before the wait starts.
     fn paste_text(&mut self, text: &str) -> anyhow::Result<()> {
-        // Save current clipboard.
-        let saved = self.clipboard.get_text().ok();
+        let clipboard = Arc::clone(&self.clipboard);
+        paste_with_restore(clipboard.as_ref(), text, PASTE_READ_WAIT, || {
+            self.release_all_modifiers()?;
+            self.inject_ctrl_v()
+        })
+    }
+}
 
-        // Set new clipboard content.
-        self.clipboard
-            .set_text(text)
-            .context("failed to set clipboard for paste")?;
+/// Put `text` on `clipboard`, run `send_paste` (the paste keystroke), wait
+/// `read_wait` for the target to read the clipboard, then put back what the
+/// clipboard held before.
+///
+/// The wait is inline, never on another thread: the pasted runs of one text
+/// go out one after another, and a restore still pending when the next run
+/// starts would let that run save this run's text as the user's clipboard,
+/// and leave it there at the end. The restore is skipped when the clipboard
+/// no longer holds `text` (the user or another app copied something during
+/// the wait, which a restore would throw away), and when the clipboard could
+/// not be read before the paste (non-text content is never overwritten with
+/// a guess). A failed `send_paste` leaves `text` on the clipboard.
+fn paste_with_restore(
+    clipboard: &dyn ClipboardBackend,
+    text: &str,
+    read_wait: Duration,
+    send_paste: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let saved = clipboard.get_text().ok();
+    clipboard
+        .set_text(text)
+        .context("failed to set clipboard for paste")?;
 
-        // Small delay to ensure clipboard is ready.
-        thread::sleep(Duration::from_millis(10));
+    // Small delay to ensure clipboard is ready.
+    thread::sleep(Duration::from_millis(10));
 
-        // Inject Ctrl+V.
-        self.release_all_modifiers()?;
-        self.inject_ctrl_v()?;
+    send_paste()?;
+    thread::sleep(read_wait);
 
-        // Small delay before restoring clipboard.
-        thread::sleep(Duration::from_millis(50));
-
-        // Restore previous clipboard content.
-        if let Some(previous) = saved {
-            if let Err(_e) = self.clipboard.set_text(&previous) {
+    let Some(previous) = saved else {
+        return Ok(());
+    };
+    match clipboard.get_text() {
+        Ok(current) if current == text => {
+            if let Err(_e) = clipboard.set_text(&previous) {
                 warn!("failed to restore clipboard: {_e}");
             }
         }
-
-        Ok(())
+        Ok(_) => {
+            debug!("clipboard changed during paste; not restoring it");
+        }
+        Err(_e) => {
+            warn!("failed to read clipboard before restoring it, not restoring: {_e}");
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -656,6 +780,62 @@ mod tests {
             }
         }
         assert_eq!(covered, text);
+    }
+
+    /// A clipboard holding one text, shared with a fake app thread.
+    struct FakeClipboard(std::sync::Mutex<String>);
+
+    impl ClipboardBackend for FakeClipboard {
+        fn get_text(&self) -> anyhow::Result<String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+
+        fn set_text(&self, text: &str) -> anyhow::Result<()> {
+            *self.0.lock().unwrap() = text.to_string();
+            Ok(())
+        }
+
+        fn get_primary_selection(&self) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    /// Two pasted runs into an app that reads the clipboard some time after
+    /// each paste keystroke, the first time slowly. Each run pastes its own
+    /// text, the user's clipboard is back after a run, and a copy the user
+    /// makes during a paste is kept, not overwritten by the restore.
+    #[test]
+    fn a_paste_keeps_its_text_for_a_slow_read_and_restores_only_the_users_copy() {
+        let clipboard = Arc::new(FakeClipboard(std::sync::Mutex::new("user's copy".into())));
+        let document = Arc::new(std::sync::Mutex::new(String::new()));
+        // (text, when the app reads it after the keystroke, what the user
+        // copies right after that read, the clipboard after the run)
+        let runs = [
+            ("שלום", 100, None, "user's copy"),
+            ("עולם", 5, Some("copied meanwhile"), "copied meanwhile"),
+        ];
+        let mut apps = Vec::new();
+        for (text, read_after_ms, user_copy, clipboard_after) in runs {
+            paste_with_restore(clipboard.as_ref(), text, PASTE_READ_WAIT, || {
+                let clipboard = Arc::clone(&clipboard);
+                let document = Arc::clone(&document);
+                apps.push(thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(read_after_ms));
+                    let pasted = clipboard.get_text().unwrap();
+                    document.lock().unwrap().push_str(&pasted);
+                    if let Some(copy) = user_copy {
+                        clipboard.set_text(copy).unwrap();
+                    }
+                }));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(clipboard.get_text().unwrap(), clipboard_after, "{text:?}");
+        }
+        for app in apps {
+            app.join().unwrap();
+        }
+        assert_eq!(*document.lock().unwrap(), "שלוםעולם");
     }
 
     /// The gate is asked once per step, so a break mid-text stops at a step

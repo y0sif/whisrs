@@ -52,6 +52,15 @@ They differ in:
   sees through `/dev/input` (the `input` group; without access it types at once). A batch
   dictation waits up to `[input] modifier_wait_ms`, then copies the rest to the clipboard; a
   streaming one waits for the release however long it takes (`whisrs cancel` ends the wait).
+- **Upload size.** A batch cloud backend gets the whole dictation as WAV, about 32 kB per
+  second of speech, so on a slow uplink sending it is most of the wait after you stop.
+  `[audio] upload_format = "opus"` sends dictation, command mode, `[[llm_commands]]` and
+  agent turns as Ogg Opus at 24 kb/s instead, about a tenth of the bytes, to `openai`,
+  `groq`, `deepgram` and `asr-sidecar` (only if your server reads Ogg). Recordings keep
+  their own format. `whisrsd` warns at startup when it does nothing: on another backend,
+  or in a build without `opus`.
+- **Rate limits.** Batch dictation waits out a rate limit for up to a minute, then saves the
+  audio for `whisrs transcribe-recovery`.
 - **local-whisper with `segmentation = "none"`** types nothing until you stop, then waits
   for the whole dictation to decode (a few seconds per minute of speech on a GPU, longer on
   a CPU). Command mode and `[[llm_commands]]` always take this batch path.
@@ -77,9 +86,17 @@ whisrs types through a virtual keyboard. `[input] backend = "auto"` uses the Way
 virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
 
 - `xtest` (X11 only, never picked by `auto`) types through the X server: no `/dev/uinput`
-  access needed, and `key_delay_ms = 0` drops no keys. It refuses to start on Xwayland, when
-  an XKB option moves Ctrl or Shift, and when the X server's keyboard layout differs from
-  the one whisrs detected (run `setxkbmap` with your layout).
+  access needed, and `key_delay_ms = 0` drops no keys. It reads the X server's keymap and
+  the layout active at that moment, so with two layouts (`us,il`) the text comes out right
+  whichever one is active; a character the active layout lacks is pasted. A locked
+  Caps Lock is turned off while it types and back on after, so its light may blink. It
+  refuses to start on Xwayland and when an XKB option moves Ctrl or Shift.
+- `xtest_spare_keycodes = true` (with `xtest`) types those characters instead of pasting
+  them: each is bound, for the length of the text, to a keycode your keymap leaves empty,
+  so the clipboard is never touched and the active layout never switched. Every binding is
+  a keymap change all X clients see; whisrs makes one per stretch of text and undoes them
+  after. A text that needs more distinct characters than there are empty keycodes pauses
+  about 150 ms per extra stretch.
 - On X11, `xtest` is the fast choice. uinput waits at least 1 ms after every key event, so
   a long dictation takes seconds to type; XTEST at `key_delay_ms = 0` types it almost at once:
 
@@ -88,6 +105,10 @@ virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
   backend = "xtest"
   key_delay_ms = 0
   ```
+
+  With IBus running, keep `key_delay_ms` at 1 or more: IBus handles key events
+  asynchronously, and a burst with no pause comes out in the wrong order once it holds
+  characters outside ASCII (another script, accents, spare keycodes).
 - `key_delay_ms` (default 2) is the pause between keys. Raise it to 4 to 10 when a terminal UI
   drops characters (some Ink-based ones, such as Claude Code, do); uinput treats 0 as 1.
 - `paste = true` pastes with Ctrl+V (Ctrl+Shift+V in a terminal) instead of typing, which

@@ -61,9 +61,11 @@ The features and what each pulls in are `[features]` in `Cargo.toml`. All are on
 the GPU ones (`vulkan`, `cuda`, `hipblas`), which CI only checks resolve. Rules:
 
 - `Config` and the IPC wire types are not feature-gated: mixed builds still talk, and a left-out
-  feature's keys are ignored silently. `recording` and `mcp` say "built without" instead.
-- The minimal release build is `--no-default-features --features tray,overlay,hooks,recording,mcp`
-  (everything but whisper.cpp). It appears in `.github/workflows/ci.yml`,
+  feature's keys are ignored silently. `recording`, `mcp` and `opus` say "built without"
+  instead.
+- The minimal release build is
+  `--no-default-features --features tray,overlay,hooks,recording,mcp,opus` (everything but
+  whisper.cpp). It appears in `.github/workflows/ci.yml`,
   `.github/workflows/release.yml`, `CONTRIBUTING.md` and two comments in `src/config/types.rs`:
   change them together.
 - `flake.nix` builds the default features.

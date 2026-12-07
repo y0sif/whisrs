@@ -111,6 +111,21 @@ fn spawn_pill(feed: PillFeed, backend: OverlayBackend) {
     } = feed;
     let (tx, rx) = mpsc::channel::<State>();
     let (level_tx, level_rx_thread) = mpsc::channel::<f32>();
+    // The Wayland pill sleeps in `poll` while idle: a byte on this socket
+    // wakes it per state change.
+    let (wake_rx, wake_tx) = match backend {
+        OverlayBackend::Wayland => match UnixStream::pair()
+            .and_then(|(rx, tx)| tx.set_nonblocking(true).map(|()| (rx, tx)))
+        {
+            Ok((rx, tx)) => (Some(rx), Some(tx)),
+            Err(e) => {
+                warn!("overlay unavailable: no wake socket: {e}");
+                return;
+            }
+        },
+        _ => (None, None),
+    };
+    let wake = move || wake_tx.as_ref().is_none_or(wake_socket);
 
     info!("overlay backend selected: {backend:?}");
     let overlay_config = config;
@@ -118,7 +133,10 @@ fn spawn_pill(feed: PillFeed, backend: OverlayBackend) {
         .name("whisrs-overlay".to_string())
         .spawn(move || {
             let result = match backend {
-                OverlayBackend::Wayland => run_overlay(rx, level_rx_thread, overlay_config),
+                OverlayBackend::Wayland => match wake_rx {
+                    Some(wake_rx) => run_overlay(rx, level_rx_thread, wake_rx, overlay_config),
+                    None => return,
+                },
                 OverlayBackend::X11 => run_x11_overlay(rx, level_rx_thread, overlay_config),
                 OverlayBackend::Unavailable => {
                     warn!("overlay unavailable: no Wayland or X11 display in environment");
@@ -135,11 +153,13 @@ fn spawn_pill(feed: PillFeed, backend: OverlayBackend) {
     tokio::spawn(async move {
         let _ = tx.send(*state_rx.borrow());
         let _ = level_tx.send(*level_rx.borrow());
+        wake();
         loop {
             tokio::select! {
                 changed = state_rx.changed() => {
                     if changed.is_err() { break; }
                     if tx.send(*state_rx.borrow()).is_err() { break; }
+                    if !wake() { break; }
                 }
                 changed = level_rx.changed() => {
                     if changed.is_err() { break; }

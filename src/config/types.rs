@@ -694,6 +694,13 @@ pub struct AudioConfig {
     /// A string, not an enum, so a typo never stops the config from loading.
     #[serde(default = "default_vad")]
     pub vad: String,
+    /// What a dictation goes to a cloud batch backend as: `"wav"` (default,
+    /// uncompressed) or `"opus"` (Ogg Opus, about a tenth of the bytes; needs
+    /// the `opus` build feature). Recordings keep their own format. Unknown
+    /// values fall back to `"wav"`; [`Config::validate`] warns. A string, not
+    /// an enum, so a typo never stops the config from loading.
+    #[serde(default = "default_upload_format")]
+    pub upload_format: String,
 }
 
 impl AudioConfig {
@@ -701,6 +708,48 @@ impl AudioConfig {
     pub fn vad(&self) -> Vad {
         parse_vad(&self.vad).unwrap_or_default()
     }
+
+    /// Parsed [`Self::upload_format`] as this build can send it: unknown
+    /// values, and `"opus"` in a build without the `opus` feature, are WAV.
+    pub fn upload_codec(&self) -> UploadCodec {
+        match parse_upload_format(&self.upload_format) {
+            Some(UploadCodec::Opus) if cfg!(feature = "opus") => UploadCodec::Opus,
+            _ => UploadCodec::Wav,
+        }
+    }
+}
+
+/// `[audio] upload_format`: how a dictation is encoded for a cloud batch
+/// backend (OpenAI, Groq, Deepgram REST, an ASR sidecar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UploadCodec {
+    /// 16 kHz mono 16-bit PCM WAV, as recorded.
+    #[default]
+    Wav,
+    /// Ogg Opus at 24 kb/s, voice tuned.
+    Opus,
+}
+
+/// Parse a `[audio] upload_format` value (trimmed, case-insensitive). `None`
+/// if unknown.
+pub fn parse_upload_format(s: &str) -> Option<UploadCodec> {
+    Some(match s.trim().to_ascii_lowercase().as_str() {
+        "wav" => UploadCodec::Wav,
+        "opus" => UploadCodec::Opus,
+        _ => return None,
+    })
+}
+
+/// Canonical `[audio] upload_format` spelling of `codec`.
+pub fn upload_format_name(codec: UploadCodec) -> &'static str {
+    match codec {
+        UploadCodec::Wav => "wav",
+        UploadCodec::Opus => "opus",
+    }
+}
+
+fn default_upload_format() -> String {
+    upload_format_name(UploadCodec::default()).to_string()
 }
 
 /// Parse a `[audio] vad` value (trimmed, case-insensitive). `None` if unknown.
@@ -738,8 +787,8 @@ fn default_vad() -> String {
 /// server, and a fast burst overflows it: the server drops the rest of the
 /// text. The opt-in XTEST backend sends keys straight to the X server
 /// instead, so nothing is dropped even at `key_delay_ms = 0`. `auto` never
-/// picks it. It refuses to start on Xwayland and when the X server's XTEST
-/// keyboard has a different layout than the detected one.
+/// picks it. It refuses to start on Xwayland and when an XKB option moved
+/// Shift or Ctrl.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum InjectorBackend {
@@ -752,8 +801,7 @@ pub enum InjectorBackend {
     /// Force `zwp_virtual_keyboard_v1` (errors at startup if unsupported).
     WaylandVk,
     /// Force the X11 XTEST extension (errors at startup without an X server,
-    /// on Xwayland, or when the XTEST keyboard types differently than the
-    /// detected layout, e.g. an XKB option moved Ctrl or Shift).
+    /// on Xwayland, or when an XKB option moved Shift or Ctrl).
     Xtest,
 }
 
@@ -876,6 +924,15 @@ pub struct InputConfig {
     /// become no-ops), so `whisrsd` never injects while this is set.
     #[serde(default)]
     pub clipboard_only: bool,
+    /// With `backend = "xtest"`, type a character the active XKB group
+    /// lacks (Latin while a Hebrew layout is active, or an emoji) on a
+    /// keycode the keymap leaves empty, bound to that character for the
+    /// length of the text, instead of pasting it through the clipboard.
+    /// Each binding is one keymap change, which every X client sees; they
+    /// are undone after the text. Off by default; other backends ignore it.
+    /// Applies when the keyboard is next created (daemon restart).
+    #[serde(default)]
+    pub xtest_spare_keycodes: bool,
     /// Extra window classes to treat as terminal emulators, checked alongside
     /// the built-in list. Empty by default.
     ///
@@ -912,6 +969,7 @@ impl Default for InputConfig {
             paste: false,
             clipboard_fallback: false,
             clipboard_only: false,
+            xtest_spare_keycodes: false,
             terminal_classes: Vec::new(),
         }
     }
@@ -922,6 +980,7 @@ impl Default for AudioConfig {
         Self {
             device: default_device(),
             vad: default_vad(),
+            upload_format: default_upload_format(),
         }
     }
 }
@@ -1973,12 +2032,17 @@ enum BackendNameKind {
 struct BackendName {
     name: &'static str,
     kind: BackendNameKind,
+    /// Whether a dictation goes to it as `[audio] upload_format` says: true
+    /// exactly when its `transcribe` builds the request with
+    /// `BatchUpload::prepare`, whose Ogg Opus body each such backend's own
+    /// test pins. The streaming and local backends upload no file.
+    takes_upload_format: bool,
 }
 
 /// Every `[general] backend` string [`Config::validate`] accepts, in the order
 /// the unknown-backend error lists them.
 ///
-/// One list, three readers, which is the point. `validate` rejects anything
+/// One list, several readers, which is the point. `validate` rejects anything
 /// not in here *before* the per-backend match, so a name absent from this
 /// const cannot be selected at all however many match arms it grows; the
 /// unknown-backend message is built from it, so the "Valid options" list
@@ -1987,61 +2051,74 @@ struct BackendName {
 /// to require a case per name, so a new backend whose `sends_prompt` is false
 /// cannot reach a user without the inert-prompt gate being taught about it.
 ///
-/// That chain is the whole reason this is a const rather than three hand-kept
+/// That chain is the whole reason this is a const rather than hand-kept
 /// lists: a test that enumerates its own cases stays green when a promptless
 /// backend is added to `validate` and `create_backend` but not to the gate.
 const BACKEND_NAMES: &[BackendName] = &[
     BackendName {
         name: "deepgram",
         kind: BackendNameKind::Primary,
+        takes_upload_format: true,
     },
     BackendName {
         name: "deepgram-streaming",
         kind: BackendNameKind::Primary,
+        takes_upload_format: false,
     },
     BackendName {
         name: "groq",
         kind: BackendNameKind::Primary,
+        takes_upload_format: true,
     },
     BackendName {
         name: "openai",
         kind: BackendNameKind::Primary,
+        takes_upload_format: true,
     },
     BackendName {
         name: "openai-realtime",
         kind: BackendNameKind::Primary,
+        takes_upload_format: false,
     },
     BackendName {
         name: "openai-compatible-realtime",
         kind: BackendNameKind::Primary,
+        takes_upload_format: false,
     },
     BackendName {
         name: "local-whisper",
         kind: BackendNameKind::Primary,
+        takes_upload_format: false,
     },
     BackendName {
         name: "asr-sidecar",
         kind: BackendNameKind::Primary,
+        takes_upload_format: true,
     },
     BackendName {
         name: "local",
         kind: BackendNameKind::Alias,
+        takes_upload_format: false,
     },
     BackendName {
         name: "asr",
         kind: BackendNameKind::Alias,
+        takes_upload_format: true,
     },
     BackendName {
         name: "vibevoice",
         kind: BackendNameKind::Alias,
+        takes_upload_format: true,
     },
     BackendName {
         name: "local-vosk",
         kind: BackendNameKind::Stub,
+        takes_upload_format: false,
     },
     BackendName {
         name: "local-parakeet",
         kind: BackendNameKind::Stub,
+        takes_upload_format: false,
     },
 ];
 
@@ -2072,6 +2149,13 @@ fn backend_names_of(kind: BackendNameKind) -> Vec<&'static str> {
         .filter(|b| b.kind == kind)
         .map(|b| b.name)
         .collect()
+}
+
+/// Whether a dictation with `backend` goes up as `[audio] upload_format` says.
+fn takes_upload_format(backend: &str) -> bool {
+    BACKEND_NAMES
+        .iter()
+        .any(|b| b.name == backend && b.takes_upload_format)
 }
 
 /// What `[general] vocabulary` actually reaches on Deepgram, given the
@@ -2368,6 +2452,36 @@ impl Config {
                     vad_name(Vad::default())
                 ),
             });
+        }
+
+        match parse_upload_format(&self.audio.upload_format) {
+            None => warnings.push(ConfigWarning {
+                message: format!(
+                    "[audio] upload_format = {:?} is not a known format, using \"wav\". Use \
+                     wav or opus.",
+                    self.audio.upload_format
+                ),
+            }),
+            Some(UploadCodec::Opus) if !cfg!(feature = "opus") => warnings.push(ConfigWarning {
+                message: "[audio] upload_format = \"opus\", but this whisrs was built without \
+                          the opus feature, so dictation is sent as WAV"
+                    .to_string(),
+            }),
+            Some(UploadCodec::Opus) if !takes_upload_format(backend) => {
+                let takers: Vec<_> = BACKEND_NAMES
+                    .iter()
+                    .filter(|b| b.kind == BackendNameKind::Primary && b.takes_upload_format)
+                    .map(|b| b.name)
+                    .collect();
+                warnings.push(ConfigWarning {
+                    message: format!(
+                        "[audio] upload_format = \"opus\" does nothing with backend = \
+                         \"{backend}\", which uploads no audio file. It applies to {}.",
+                        takers.join(", ")
+                    ),
+                });
+            }
+            Some(_) => {}
         }
 
         if self.general.silence_timeout_ms == 0 {
@@ -3408,10 +3522,10 @@ impl Config {
     /// stop at groq, openai and asr-sidecar. It is a real backend and it does
     /// send the prompt, but the `whisrs-linux-{x86_64,aarch64}-minimal`
     /// release artifacts are built `--no-default-features --features
-    /// tray,overlay,hooks,recording,mcp`, and in those binaries the stub that
-    /// stands in for it bails with "local-whisper feature not enabled". Half the artifacts
-    /// this project ships cannot act on that advice, and a warning cannot tell
-    /// which binary it is running in. The test helper
+    /// tray,overlay,hooks,recording,mcp,opus`, and in those binaries the stub
+    /// that stands in for it bails with "local-whisper feature not enabled".
+    /// Half the artifacts this project ships cannot act on that advice, and a
+    /// warning cannot tell which binary it is running in. The test helper
     /// `assert_inert_prompt_advice_is_reachable` holds the line, and it bans
     /// the name from the whole message rather than from the recommendation
     /// sentences alone: a message here has no other reason to say it, so
@@ -4229,7 +4343,7 @@ mod tests {
     /// `local-whisper` is the third name no warning may send the user to, for
     /// a different reason. It is a real backend in the default build, but the
     /// `whisrs-linux-{x86_64,aarch64}-minimal` release artifacts are built
-    /// `--no-default-features --features tray,overlay,hooks,recording,mcp` (see
+    /// `--no-default-features --features tray,overlay,hooks,recording,mcp,opus` (see
     /// `.github/workflows/release.yml`), and in those binaries the stub that
     /// stands in for it bails with "local-whisper feature not enabled". Half
     /// the artifacts this project ships cannot act on the advice, and the
@@ -4609,6 +4723,61 @@ mod tests {
         assert_eq!(parse_vad(vad_name(Vad::Earshot)), Some(Vad::Earshot));
         assert_eq!(parse_vad(vad_name(Vad::Rms)), Some(Vad::Rms));
         assert_eq!(AudioConfig::default().vad(), Vad::Earshot);
+    }
+
+    /// `[audio] upload_format`: wav by default, opus in any case (WAV in a
+    /// build without the `opus` feature, with a warning), and an unknown value
+    /// warns and uses wav. Opus with a backend that uploads no file warns.
+    #[test]
+    fn audio_upload_format_default_opus_and_unknown() {
+        let config: Config = toml::from_str("[general]\nbackend = \"groq\"\n").unwrap();
+        assert_eq!(config.audio.upload_format, "wav");
+        assert_eq!(config.audio.upload_codec(), UploadCodec::Wav);
+        let opus = "[audio]\nupload_format = \" Opus \"\n";
+        assert!(unknown_config_keys(opus).is_empty());
+
+        let warnings = |config: &Config| -> Vec<String> {
+            config
+                .validate()
+                .unwrap()
+                .into_iter()
+                .map(|w| w.message)
+                .filter(|m| m.contains("[audio] upload_format"))
+                .collect()
+        };
+        let built = cfg!(feature = "opus");
+        let opus = if built {
+            UploadCodec::Opus
+        } else {
+            UploadCodec::Wav
+        };
+        // (backend, value, codec sent, warning expected)
+        for (backend, value, codec, warns) in [
+            ("groq", "wav", UploadCodec::Wav, false),
+            ("groq", " Opus ", opus, !built),
+            ("groq", "flac", UploadCodec::Wav, true),
+            ("deepgram", "opus", opus, !built),
+            ("deepgram-streaming", "opus", opus, true),
+            ("deepgram-streaming", "wav", UploadCodec::Wav, false),
+        ] {
+            let mut config = validatable_config(backend);
+            config.audio.upload_format = value.to_string();
+            assert_eq!(config.audio.upload_codec(), codec, "{backend} {value:?}");
+            let warnings = warnings(&config);
+            assert_eq!(warnings.len(), usize::from(warns), "{backend} {value:?}");
+            if built && warns && value == "opus" {
+                assert!(
+                    warnings[0].contains(&format!("backend = \"{backend}\""))
+                        && warnings[0].ends_with("deepgram, groq, openai, asr-sidecar."),
+                    "{}",
+                    warnings[0]
+                );
+            }
+        }
+
+        for codec in [UploadCodec::Wav, UploadCodec::Opus] {
+            assert_eq!(parse_upload_format(upload_format_name(codec)), Some(codec));
+        }
     }
 
     /// `[openai-compatible-realtime]` is checked whole: a URL that is set and
@@ -7012,6 +7181,7 @@ mod tests {
                 diarize: false,
                 vad: Default::default(),
                 soft_voices: true,
+                upload: None,
             };
             assert!(
                 request
