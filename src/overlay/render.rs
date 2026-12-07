@@ -787,8 +787,9 @@ mod tests {
 
     #[test]
     fn draw_frame_drain_still_flags_the_session() {
-        // In production the frame callback's `draw_frame` usually drains the
-        // state change, and the run loop reads the flag on its next pass.
+        // When a session starts mid-despawn, while frames still flow, the
+        // frame callback's `draw_frame` drains the state change. The run
+        // loop reads the flag on its next pass.
         let (tx, _levels, mut r) = renderer();
         tx.send(State::Recording).unwrap();
         r.draw_frame();

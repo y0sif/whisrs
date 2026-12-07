@@ -122,9 +122,8 @@ pub(super) fn layer_action(
         LayerEvent::OutputRemoved => status.closed,
         // With several outputs, a new surface follows focus. With one there
         // is nothing to follow, and a fresh map would replay the compositor's
-        // layer open animation on every session. A dead layer is no reason
-        // either: it draws no frames, so nothing wakes the loop when a
-        // session starts. It waits for the next output change.
+        // layer open animation on every session. A dead layer waits for an
+        // output event.
         LayerEvent::SessionStart => live_outputs > 1,
     };
     if recreate {
@@ -312,8 +311,6 @@ mod tests {
 
     #[test]
     fn session_start_leaves_a_dead_layer_on_one_output_alone() {
-        // A dead layer draws no frames, so in practice no session start
-        // reaches it. It waits for an output change instead.
         for status in [CLOSED, CLOSED_UNCONFIGURED, UNCONFIGURED] {
             assert_eq!(layer_action(status, SessionStart, 1), Keep);
         }

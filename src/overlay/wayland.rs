@@ -203,7 +203,8 @@ impl Overlay {
             "whisrs",
         );
         // No buffer may be attached before the new surface's first
-        // configure. That configure draws and restarts the frame callbacks.
+        // configure. That configure draws, and restarts the frame callbacks
+        // while the pill is active.
         self.first_configure = true;
         self.layer_closed = false;
         self.outputs_changed = false;
