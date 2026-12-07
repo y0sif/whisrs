@@ -7,17 +7,77 @@
 //! libevdev discards whatever is still queued after `SYN_DROPPED`, and the
 //! end of the text never arrives. XTEST has no such queue, so the per-key
 //! delay is only pacing and can be zero.
+//!
+//! # Typing in the active group
+//!
+//! An X key event carries a keycode; the app turns it into a character
+//! with the server's keymap in the *active* XKB group. Before each text,
+//! [`XtestSink::plan`] reads that group (`XkbGetState`) and the XTEST
+//! keyboard's symbol map (`XkbGetMap`), compiles the server's rule names
+//! (`_XKB_RULES_NAMES`) with xkbcommon for that group, and types each
+//! character on the key and level that gives it there. A key whose keysyms
+//! on the server differ from the compiled ones is not used, so a keymap
+//! that is not what its rule names say types no wrong character.
+//!
+//! # Spare keycodes
+//!
+//! A character the active group lacks (Latin while a Hebrew group is
+//! active, Hebrew while `us` is, `é`, `€`) is pasted, unless spare
+//! keycodes are on ([`XtestSink::set_spare_keycodes`]). Then it is typed on
+//! a keycode the keymap leaves empty, bound to exactly its keysym with one
+//! group and one level, which gives that keysym in every group and with
+//! any modifier. This is what mutter's and muffin's on-screen keyboards
+//! and enigo do. The rules:
+//!
+//! - Every keysym a stretch of text needs is bound in one `XkbSetMap` per
+//!   device before it is typed: each change wakes every client, so one per
+//!   stretch, never one per key.
+//! - Each keysym gets its own keycode. An app may translate a key event
+//!   late, with the keymap of the moment, so a keycode is rebound or
+//!   unbound only [`SPARE_REUSE_DELAY`] after its last event. With more
+//!   distinct keysyms than spare keycodes the text is typed in stretches,
+//!   rebinding the least recently used keycodes in between.
+//! - Spare keycodes are taken from the low end: mutter and muffin take
+//!   theirs from the top. Empty keycodes that Chromium gives a key code of
+//!   its own are not used: Electron terminals would type U+0000 on them
+//!   (see `chromium_names_keycode`).
+//! - The keymap is read again before each change. If the group or a key
+//!   the text uses changed, the rest of the text is planned again.
+//! - Every binding is undone after the text. The bindings are recorded in
+//!   a root window property, so a process that died with keys bound has
+//!   them undone by the next connection.
+//! - The XKB group is never locked: mutter and muffin lock their own group
+//!   again whenever a client changes it.
+//!
+//! # Caps Lock
+//!
+//! A locked Caps Lock capitalizes a letter on a key that does not use Lock
+//! to pick a level, as a spare keycode's, and apps do not agree on when it
+//! does (XKB lets a key type use up Lock, the core protocol does not). So
+//! [`XtestSink::unlock_caps`] unlocks the Lock modifier before a text,
+//! every text is planned without it, and [`XtestSink::relock_caps`] locks
+//! it again afterwards. Other locked modifiers (Num Lock) are left alone
+//! and planned with: they only change keypad keys, which a character is
+//! typed on only when no other key gives it.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{ConnectionExt as _, Window, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
+use x11rb::protocol::xproto::{
+    AtomEnum, ConnectionExt as _, ModMask, PropMode, Window, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+};
 use x11rb::protocol::xtest::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
-use xkbcommon::xkb::keysyms::{KEY_Control_L, KEY_ISO_Level3_Shift, KEY_Shift_L};
+use x11rb::wrapper::ConnectionExt as _;
+use xkbcommon::xkb::keysyms::{KEY_Control_L, KEY_Shift_L};
 
-use crate::keymap::Group1Keysyms;
+use crate::keyboard::Step;
+use crate::keymap::{compile_names, group_keysyms, KeyboardLayout};
 use crate::{Key, KeyMapping, KeyTap, XkbKeymap};
 
 /// Offset from an evdev keycode to the X11 keycode of the server's evdev
@@ -27,31 +87,33 @@ const EVDEV_TO_X11_KEYCODE: u16 = 8;
 /// Name of the slave keyboard the X server attaches XTEST key events to.
 const XTEST_KEYBOARD_NAME: &[u8] = b"Virtual core XTEST keyboard";
 
-/// The group 1 keysyms of each key in `maps`, the XKB symbol maps of the
-/// X keycodes from `first_keycode`.
-///
-/// The core-protocol mapping cannot stand in for this: it lists levels 3
-/// and up of every group after the first two levels of both, so with a
-/// two-level group 1 (`us,ru`) its fifth column is group 2 level 3.
-fn group1_keysyms(first_keycode: u8, maps: &[xkb::KeySymMap]) -> Group1Keysyms {
-    let levels = maps
-        .iter()
-        .zip(u16::from(first_keycode)..)
-        .filter_map(|(map, x11_keycode)| {
-            // `syms` holds `width` keysyms per group, group 1 first.
-            let width = usize::from(map.width);
-            let levels = [0, 1, 2, 3].map(|level| {
-                if level < width {
-                    map.syms.get(level).copied().unwrap_or(0)
-                } else {
-                    0
-                }
-            });
-            Some((x11_keycode.checked_sub(EVDEV_TO_X11_KEYCODE)?, levels))
-        })
-        .collect();
-    Group1Keysyms(levels)
+/// How long a spare keycode keeps its keysym after its last key event.
+/// Apps translate key events when they read them, with the keymap they
+/// hold then (Xlib refetches it on the change notification), so a keycode
+/// rebound sooner can be read as its new keysym. enigo uses the same
+/// value.
+pub(crate) const SPARE_REUSE_DELAY: Duration = Duration::from_millis(150);
+
+/// Root window property recording the spare keycodes bound now, as
+/// `CARDINAL` pairs of keycode and keysym.
+const SPARE_RECORD_PROPERTY: &[u8] = b"_XKB_TYPE_SPARE_KEYCODES";
+
+/// Root window property with the XKB rule names the server's keymap was
+/// built from: rules, model, layout, variant and options, NUL-separated.
+const RULES_NAMES_PROPERTY: &[u8] = b"_XKB_RULES_NAMES";
+
+/// The Lock modifier's bit in a modifier mask.
+const LOCK_MASK: u8 = 0x02;
+
+/// The locked modifiers a text is planned with: `locked` without Lock,
+/// which [`XtestSink::unlock_caps`] unlocks while typing.
+fn typing_mods(locked: u8) -> u8 {
+    locked & !LOCK_MASK
 }
+
+/// How many times a text is planned again after the keymap changed under
+/// it before typing gives up.
+pub(crate) const MAX_REPLANS: usize = 3;
 
 /// The modifiers [`Keyboard`](crate::Keyboard) presses by keycode, with the
 /// keysym each must give: Shift for shifted characters and the terminal
@@ -64,105 +126,322 @@ const MODIFIERS: [(Key, u32, &str); 2] = [
     (Key::KEY_LEFTCTRL, KEY_Control_L, "Control_L"),
 ];
 
-/// What [`layout_mismatches`] found typing differently on the server.
+/// The XKB symbol maps of one device's keys.
+#[derive(Clone)]
+struct DeviceMap {
+    /// The device's keycode range, needed to change its map.
+    min_keycode: u8,
+    max_keycode: u8,
+    /// The X keycode of `keys[0]`.
+    first: u8,
+    keys: Vec<xkb::KeySymMap>,
+}
+
+/// The group a key with `group_info` uses while `group` (0-based) is
+/// active, as XKB folds a group the key lacks into its range. `None` when
+/// the key has no group.
+fn effective_group(group_info: u8, group: u8) -> Option<u8> {
+    let groups = group_info & 0x0f;
+    if groups == 0 {
+        return None;
+    }
+    if group < groups {
+        return Some(group);
+    }
+    // XkbOutOfRangeGroupInfo: wrap (0x00), clamp (0x40), redirect (0x80).
+    Some(match group_info & 0xc0 {
+        0x40 => groups - 1,
+        0x80 => Some((group_info >> 4) & 0x03)
+            .filter(|&g| g < groups)
+            .unwrap_or(0),
+        _ => group % groups,
+    })
+}
+
+/// Whether two key symbol maps are the same.
+fn same_map(a: &xkb::KeySymMap, b: &xkb::KeySymMap) -> bool {
+    a.kt_index == b.kt_index
+        && a.group_info == b.group_info
+        && a.width == b.width
+        && a.syms == b.syms
+}
+
+/// The symbol map of a spare key bound to `keysym`: one group of the
+/// one-level type (XKB's canonical type 0, `ONE_LEVEL`), so every group and
+/// modifier state gives `keysym`.
+fn spare_map(keysym: u32) -> xkb::KeySymMap {
+    xkb::KeySymMap {
+        kt_index: [0; 4],
+        group_info: 1,
+        width: 1,
+        syms: vec![keysym],
+    }
+}
+
+impl DeviceMap {
+    fn key(&self, keycode: u8) -> Option<&xkb::KeySymMap> {
+        self.keys.get(usize::from(keycode.checked_sub(self.first)?))
+    }
+
+    /// The keysyms of `keycode`'s levels while `group` is active, trailing
+    /// empty levels left out (as [`group_keysyms`] gives them).
+    fn levels(&self, keycode: u8, group: u8) -> &[u32] {
+        let Some(map) = self.key(keycode) else {
+            return &[];
+        };
+        let Some(effective) = effective_group(map.group_info, group) else {
+            return &[];
+        };
+        let width = usize::from(map.width);
+        let start = usize::from(effective) * width;
+        let mut levels = map.syms.get(start..start + width).unwrap_or_default();
+        while let [rest @ .., 0] = levels {
+            levels = rest;
+        }
+        levels
+    }
+
+    /// Whether `keycode` gives no keysym in any group.
+    fn is_empty(&self, keycode: u8) -> bool {
+        self.key(keycode)
+            .is_some_and(|map| map.group_info & 0x0f == 0 || map.syms.iter().all(|&s| s == 0))
+    }
+
+    /// Whether `keycode` is bound to exactly `keysym` the way
+    /// [`spare_map`] binds it.
+    fn is_spare_for(&self, keycode: u8, keysym: u32) -> bool {
+        self.key(keycode)
+            .is_some_and(|map| same_map(map, &spare_map(keysym)))
+    }
+
+    /// Whether every key outside `spares` has the same map in both.
+    fn same_outside(&self, other: &DeviceMap, spares: &[u8]) -> bool {
+        self.first == other.first
+            && self.keys.len() == other.keys.len()
+            && self
+                .keys
+                .iter()
+                .zip(&other.keys)
+                .zip(usize::from(self.first)..)
+                .all(|((a, b), keycode)| {
+                    spares.iter().any(|&s| usize::from(s) == keycode) || same_map(a, b)
+                })
+    }
+}
+
+/// The empty keycodes of both maps, lowest first. Keycode 8 is left out:
+/// it is evdev's `KEY_RESERVED`, which some clients drop. So are the
+/// keycodes [`chromium_names_keycode`].
+fn empty_keycodes(xtest: &DeviceMap, master: &DeviceMap) -> Vec<u8> {
+    (9..=xtest.max_keycode)
+        .filter(|&keycode| xtest.is_empty(keycode) && master.is_empty(keycode))
+        .filter(|&keycode| !chromium_names_keycode(keycode))
+        .collect()
+}
+
+/// Whether Chromium, and so every Electron app, gives `keycode` a key code
+/// of its own when it does not know the key's keysym.
+///
+/// Chromium does not see a spare binding in its own keymap: on a spare
+/// key, its keydown event has `key` U+0000 and the key code of its
+/// fallback table for evdev keycodes (`DefaultKeyboardCodeFromHardwareKeycode`:
+/// the keys up to Menu, plus a few ChromeOS keys). The keypress event that
+/// follows has the right character. xterm.js, the terminal of VS Code and
+/// other Electron apps, types `key` on keydown when the key code is 48 or
+/// more, so on such a keycode it types U+0000 instead. On evdev `us` and
+/// `il` maps the empty keycodes it names are 93 (Zenkaku/Hankaku), 97 (Ro),
+/// 103 (keypad JP comma) and 132 (Yen). Its key code 0 for the others
+/// leaves the character to the keypress.
+fn chromium_names_keycode(keycode: u8) -> bool {
+    match keycode {
+        // Unknown or unsupported in the fallback table.
+        92 | 98 | 99 | 101 | 120 | 126 => false,
+        9..=135 | 166 | 167 | 181 | 212 | 232 | 233 => true,
+        _ => false,
+    }
+}
+
+/// One stretch of [`plan_segments`]: keycodes to bind, then keys to send.
 #[derive(Debug, Default)]
-struct Mismatches {
-    /// Modifier keys the sink presses, by the keysym they should give.
-    modifiers: Vec<&'static str>,
-    /// Characters with a key that gives another keysym.
-    chars: Vec<char>,
+pub(crate) struct Segment {
+    /// Spare X keycodes to bind before `steps`, with the keysym of each.
+    pub(crate) bind: Vec<(u8, u32)>,
+    /// The steps of the stretch, each with the byte offset of its first
+    /// character, as [`crate::keyboard::plan_steps`] gives them.
+    pub(crate) steps: Vec<(usize, Step)>,
 }
 
-impl Mismatches {
-    fn is_empty(&self) -> bool {
-        self.modifiers.is_empty() && self.chars.is_empty()
+/// Split `text[range]` into stretches that each need at most
+/// `spares.len()` spare keycodes bound at once.
+///
+/// A character `lookup` maps is a key step. Any other character with a
+/// keysym from `spare_keysym` is typed on a spare keycode bound to that
+/// keysym: a keycode already bound to it is reused, else a keycode no
+/// character of the stretch uses is rebound, an unbound one first, then
+/// the least recently used. When every keycode is in use by the stretch, a
+/// new stretch starts. Characters with neither are pasted, a run of them
+/// in one step.
+pub(crate) fn plan_segments(
+    text: &str,
+    range: Range<usize>,
+    spares: &[u8],
+    mut lookup: impl FnMut(char) -> Option<KeyMapping>,
+    mut spare_keysym: impl FnMut(char) -> Option<u32>,
+) -> Vec<Segment> {
+    let mut bound: Vec<Option<u32>> = vec![None; spares.len()];
+    // The stretch each keycode was last used in.
+    let mut last_used: Vec<Option<usize>> = vec![None; spares.len()];
+    let mut in_segment = vec![false; spares.len()];
+    let mut segments = vec![Segment::default()];
+    let mut paste_start = None;
+    for (at, ch) in text[range.clone()].char_indices() {
+        let at = range.start + at;
+        let mapping = lookup(ch).or_else(|| {
+            let keysym = spare_keysym(ch).filter(|_| !spares.is_empty())?;
+            let slot = match bound.iter().position(|&b| b == Some(keysym)) {
+                Some(slot) => slot,
+                None => {
+                    let free = (0..spares.len())
+                        .filter(|&slot| !in_segment[slot])
+                        .min_by_key(|&slot| (bound[slot].is_some(), last_used[slot]));
+                    let slot = free.unwrap_or_else(|| {
+                        segments.push(Segment::default());
+                        in_segment.fill(false);
+                        (0..spares.len())
+                            .min_by_key(|&slot| last_used[slot])
+                            .unwrap_or(0)
+                    });
+                    bound[slot] = Some(keysym);
+                    let segment = segments.last_mut().expect("never empty");
+                    segment.bind.push((spares[slot], keysym));
+                    slot
+                }
+            };
+            in_segment[slot] = true;
+            last_used[slot] = Some(segments.len() - 1);
+            Some(KeyMapping {
+                main: KeyTap {
+                    keycode: u16::from(spares[slot]) - EVDEV_TO_X11_KEYCODE,
+                    shift: false,
+                    altgr: false,
+                },
+                follow: None,
+            })
+        });
+        let steps = &mut segments.last_mut().expect("never empty").steps;
+        match mapping {
+            Some(mapping) => {
+                if let Some(start) = paste_start.take() {
+                    steps.push((start, Step::Paste(start..at)));
+                }
+                steps.push((at, Step::Key(mapping)));
+            }
+            None => {
+                paste_start.get_or_insert(at);
+            }
+        }
     }
+    if let Some(start) = paste_start {
+        let steps = &mut segments.last_mut().expect("never empty").steps;
+        steps.push((start, Step::Paste(start..range.end)));
+    }
+    segments
+}
 
-    /// Up to 12 of them, modifiers first: `[Control_L, 'y', 'z']`.
-    fn sample(&self) -> String {
-        let mut chars = self.chars.clone();
-        chars.sort_unstable();
-        let items: Vec<String> = self
-            .modifiers
-            .iter()
-            .map(|name| name.to_string())
-            .chain(chars.iter().map(|ch| format!("{ch:?}")))
-            .take(12)
+/// The keysym a spare keycode is bound to for `ch`: the legacy keysym when
+/// there is one (`hebrew_aleph`), else the Unicode one (`U1F600`). `None`
+/// for control characters, which are never bound.
+fn spare_keysym(ch: char) -> Option<u32> {
+    if ch.is_control() {
+        return None;
+    }
+    let keysym = xkbcommon::xkb::utf32_to_keysym(u32::from(ch)).raw();
+    (keysym != 0).then_some(keysym)
+}
+
+/// How the active group types, derived from the server's rule names.
+struct GroupKeymap {
+    /// The cache key: rule names, group, locked modifiers.
+    key: (Vec<u8>, u8, u8),
+    keymap: XkbKeymap,
+    /// The compiled keysyms of each key, to check against the server's.
+    levels: HashMap<u8, Vec<u32>>,
+}
+
+impl GroupKeymap {
+    /// Compile the rule names of `key` (or `fallback` when they name no
+    /// layout) for its group and locked modifiers.
+    fn compile(key: (Vec<u8>, u8, u8), fallback: &KeyboardLayout) -> Option<Self> {
+        let parts: Vec<String> = key
+            .0
+            .split(|&b| b == 0)
+            .map(|part| String::from_utf8_lossy(part).into_owned())
             .collect();
-        format!("[{}]", items.join(", "))
-    }
-}
-
-/// Every key `mapping` presses: the main one and the one after a dead key.
-fn taps(mapping: &KeyMapping) -> impl Iterator<Item = &KeyTap> {
-    std::iter::once(&mapping.main).chain(&mapping.follow)
-}
-
-/// What `keymap` would type differently on the `server` keyboard:
-/// a modifier the sink presses is not that modifier there (`ctrl:swapcaps`
-/// makes Ctrl+V a Caps Lock), or a key pressed for a character (a dead key
-/// and the key after it included) gives a different keysym at that level
-/// than in `keymap`'s group 1.
-///
-/// Control characters other than `\t`, `\n` and `\r` are not compared:
-/// whisrs strips them from dictated text, and options like
-/// `caps:swapescape` move Escape without changing what it types.
-///
-/// Group 1 against group 1 keeps a second layout group (`us,ru`) from
-/// failing a `us` XTEST keyboard: its characters are pressed with group 1
-/// keys, so both keyboards give the same group 1 keysym for them.
-fn layout_mismatches(server: &Group1Keysyms, keymap: &XkbKeymap) -> Mismatches {
-    let base = |keycode| KeyTap {
-        keycode,
-        shift: false,
-        altgr: false,
-    };
-    let typed = || {
-        keymap
-            .iter()
-            .filter(|(ch, _)| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r'))
-    };
-    let mut modifiers: Vec<&'static str> = MODIFIERS
-        .iter()
-        .filter(|(key, keysym, _)| !same_symbol(server.keysym(&base(key.code())), *keysym))
-        .map(|(_, _, name)| *name)
-        .collect();
-    if typed().any(|(_, m)| taps(m).any(|tap| tap.altgr))
-        && !same_symbol(
-            server.keysym(&base(keymap.level3_keycode())),
-            KEY_ISO_Level3_Shift,
-        )
-    {
-        modifiers.push("ISO_Level3_Shift");
-    }
-    let chars = typed()
-        .filter(|(_, m)| {
-            taps(m).any(|tap| !same_symbol(server.keysym(tap), keymap.group1().keysym(tap)))
+        let part = |i: usize| parts.get(i).map_or("", String::as_str);
+        let compiled = if part(2).is_empty() {
+            compile_names("evdev", "", &fallback.layout, &fallback.variant, "")
+        } else {
+            compile_names(part(0), part(1), part(2), part(3), part(4))
+        }?;
+        let group = u32::from(key.1).min(compiled.num_layouts().saturating_sub(1));
+        Some(Self {
+            keymap: XkbKeymap::from_compiled_group(&compiled, group, u32::from(key.2)),
+            levels: group_keysyms(&compiled, group),
+            key,
         })
-        .map(|(ch, _)| ch)
-        .collect();
-    Mismatches { modifiers, chars }
+    }
 }
 
-/// Drop from `keymap` every character with a key (the one after a dead key
-/// included) outside the X keycodes `min..=max`, such as `€` on `KEY_EURO`
-/// (X keycode 443): XTEST cannot press it, so `Keyboard::type_text` pastes
-/// it like a character the layout lacks instead of failing mid-text.
-fn drop_unsendable(keymap: &mut XkbKeymap, min: u8, max: u8) {
-    let sendable = |tap: &KeyTap| {
-        tap.keycode
+/// How to type `ch` with `compiled`, if the server keyboard `server` gives
+/// every key it presses (Shift and AltGr included) the same keysyms in
+/// `group` as `compiled` does. A key the server maps otherwise (a layout
+/// set by other means than its rule names, a keysym its keymap compiler
+/// did not know) types no character.
+fn verified_lookup(
+    compiled: &GroupKeymap,
+    server: &DeviceMap,
+    group: u8,
+    ch: char,
+) -> Option<KeyMapping> {
+    let key_ok = |evdev: u16| {
+        let Some(keycode) = evdev
             .checked_add(EVDEV_TO_X11_KEYCODE)
-            .and_then(|x11| u8::try_from(x11).ok())
-            .is_some_and(|x11| (min..=max).contains(&x11))
+            .and_then(|k| u8::try_from(k).ok())
+        else {
+            return false;
+        };
+        let levels = server.levels(keycode, group);
+        !levels.is_empty() && compiled.levels.get(&keycode).map(Vec::as_slice) == Some(levels)
     };
-    keymap.retain(|m| taps(m).all(sendable));
+    let tap_ok = |tap: &KeyTap| {
+        key_ok(tap.keycode)
+            && (!tap.shift || key_ok(Key::KEY_LEFTSHIFT.code()))
+            && (!tap.altgr || key_ok(compiled.keymap.level3_keycode()))
+    };
+    let mapping = *compiled.keymap.lookup(ch)?;
+    (tap_ok(&mapping.main) && mapping.follow.as_ref().map_or(true, tap_ok)).then_some(mapping)
 }
 
-/// Whether keysyms `a` and `b` type the same: equal, or the same character
-/// (`Cyrillic_ef` and `U0444`).
-fn same_symbol(a: u32, b: u32) -> bool {
-    let ch = xkbcommon::xkb::keysym_to_utf32(a.into());
-    a == b || (ch != 0 && ch == xkbcommon::xkb::keysym_to_utf32(b.into()))
+/// A plan for one text from [`XtestSink::plan`].
+pub(crate) struct XtestPlan {
+    pub(crate) segments: Vec<Segment>,
+    /// The evdev keycode of the AltGr key in the active group.
+    pub(crate) level3: u16,
+}
+
+/// Why [`XtestSink::bind`] did not bind.
+#[derive(Debug)]
+pub(crate) enum BindError {
+    /// The group or a key the plan relies on changed since it was made:
+    /// plan the rest of the text again.
+    KeymapChanged,
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for BindError {
+    fn from(e: anyhow::Error) -> Self {
+        BindError::Failed(e)
+    }
 }
 
 /// An X server connection that sends fake key events via XTEST.
@@ -171,15 +450,31 @@ pub(crate) struct XtestSink {
     root: Window,
     /// X keycodes this sink has pressed and not yet released.
     pressed: [bool; 256],
+    /// The XTEST keyboard and the master keyboard it is attached to.
+    xtest_id: u8,
+    master_id: u8,
+    /// Whether characters the active group lacks go on spare keycodes.
+    spare_keycodes: bool,
+    /// The layout to compile when the server names none.
+    fallback: KeyboardLayout,
+    group_keymap: Option<GroupKeymap>,
+    /// The group and XTEST map the current plan was made with.
+    planned: Option<(u8, DeviceMap)>,
+    /// Spare keycodes bound now, with their keysym and the map they had.
+    bound: HashMap<u8, (u32, xkb::KeySymMap)>,
+    /// When each keycode was last sent, as of the last [`Self::mark_sent`].
+    last_sent: HashMap<u8, Instant>,
+    /// Keycodes sent since the last [`Self::mark_sent`].
+    sent_since_mark: [bool; 256],
+    record_atom: u32,
 }
 
 impl XtestSink {
     /// Connect to `$DISPLAY`, check that it is a real X server with XTEST
-    /// whose XTEST keyboard reads keycodes the way `keymap` expects, and
-    /// release any key a previous connection left down. Characters on keys
-    /// the server has no keycode for are dropped from `keymap`, so they are
-    /// pasted.
-    pub(crate) fn connect(keymap: &mut XkbKeymap) -> anyhow::Result<Self> {
+    /// whose XTEST keyboard has Shift and Ctrl where evdev has them,
+    /// undo spare keycodes a previous connection left bound, and release
+    /// any key a previous connection left down.
+    pub(crate) fn connect(fallback: KeyboardLayout) -> anyhow::Result<Self> {
         let (conn, screen) = x11rb::connect(None).context("failed to connect to the X server")?;
         if conn
             .extension_information(xtest::X11_EXTENSION_NAME)
@@ -197,30 +492,7 @@ impl XtestSink {
         {
             anyhow::bail!("the X server is Xwayland; XTEST keys would only reach X11 clients");
         }
-        let setup = conn.setup();
-        drop_unsendable(keymap, setup.min_keycode, setup.max_keycode);
-        let root = setup.roots[screen].root;
-        let mut sink = Self {
-            conn,
-            root,
-            pressed: [false; 256],
-        };
-        sink.check_keymap(keymap)?;
-        sink.release_all_keys()?;
-        Ok(sink)
-    }
-
-    /// Fail unless every key `keymap` would press, at the level it would
-    /// press it, gives the same keysym on the XTEST keyboard.
-    ///
-    /// The XTEST keyboard has its own keymap. Layouts set only through an
-    /// xorg.conf `InputClass` (e.g. `localectl set-x11-keymap`) apply to
-    /// hotplugged devices, not to it, so it can stay `us` while the
-    /// detected layout is `de`: typing through it would swap `y` and `z`.
-    fn check_keymap(&self, keymap: &XkbKeymap) -> anyhow::Result<()> {
-        let device = self.xtest_keyboard_id()?;
-        if !self
-            .conn
+        if !conn
             .xkb_use_extension(1, 0)
             .context("failed to query the XKB extension")?
             .reply()
@@ -229,6 +501,59 @@ impl XtestSink {
         {
             anyhow::bail!("the X server does not support the XKB extension");
         }
+        let root = conn.setup().roots[screen].root;
+        let (xtest_id, master_id) = xtest_keyboard_ids(&conn)?;
+        let record_atom = conn
+            .intern_atom(false, SPARE_RECORD_PROPERTY)
+            .context("failed to intern an atom")?
+            .reply()
+            .context("failed to intern an atom")?
+            .atom;
+        let mut sink = Self {
+            conn,
+            root,
+            pressed: [false; 256],
+            xtest_id,
+            master_id,
+            spare_keycodes: false,
+            fallback,
+            group_keymap: None,
+            planned: None,
+            bound: HashMap::new(),
+            last_sent: HashMap::new(),
+            sent_since_mark: [false; 256],
+            record_atom,
+        };
+        sink.check_modifiers()?;
+        sink.undo_recorded_spares()?;
+        sink.release_all_keys()?;
+        Ok(sink)
+    }
+
+    /// Type characters the active group lacks on spare keycodes instead of
+    /// pasting them.
+    pub(crate) fn set_spare_keycodes(&mut self, enabled: bool) {
+        self.spare_keycodes = enabled;
+    }
+
+    /// Fail unless Shift and Ctrl, which the sink presses by keycode, give
+    /// Shift and Ctrl on the XTEST keyboard. `ctrl:swapcaps` would turn
+    /// the paste's Ctrl+V into Caps Lock and `v`.
+    fn check_modifiers(&self) -> anyhow::Result<()> {
+        let map = self.get_map(self.xtest_id)?;
+        let wrong = modifier_mismatches(&map);
+        if !wrong.is_empty() {
+            anyhow::bail!(
+                "the X server's XTEST keyboard has [{}] on other keys than evdev; if an XKB \
+                 option moves them (e.g. ctrl:swapcaps), use backend = \"auto\"",
+                wrong.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// The symbol maps of every key of `device`.
+    fn get_map(&self, device: u8) -> anyhow::Result<DeviceMap> {
         // The symbols of every key (`full`); the ranges below are only read
         // for `partial` parts, of which there are none.
         let reply = self
@@ -253,46 +578,350 @@ impl XtestSink {
                 0,
                 0,
             )
-            .context("failed to request the XTEST keyboard mapping")?
+            .context("failed to request the keyboard mapping")?
             .reply()
-            .context("failed to read the XTEST keyboard mapping")?;
-        let server = group1_keysyms(
-            reply.first_key_sym,
-            reply.map.syms_rtrn.as_deref().unwrap_or_default(),
-        );
-        let mismatches = layout_mismatches(&server, keymap);
-        if !mismatches.is_empty() {
-            anyhow::bail!(
-                "the X server's XTEST keyboard types differently than the detected layout \
-                 (keys for {} differ); run setxkbmap with your layout, or, if an XKB option \
-                 moves one of these keys (e.g. ctrl:swapcaps), use backend = \"auto\"",
-                mismatches.sample()
-            );
-        }
+            .context("failed to read the keyboard mapping")?;
+        Ok(DeviceMap {
+            min_keycode: reply.min_key_code,
+            max_keycode: reply.max_key_code,
+            first: reply.first_key_sym,
+            keys: reply.map.syms_rtrn.unwrap_or_default(),
+        })
+    }
+
+    /// The active group and locked modifiers of the master keyboard, which
+    /// is what apps see in key events.
+    fn get_state(&self) -> anyhow::Result<(u8, u8)> {
+        let state = self
+            .conn
+            .xkb_get_state(self.master_id.into())
+            .context("failed to request the keyboard state")?
+            .reply()
+            .context("failed to read the keyboard state")?;
+        // Only the eight real modifiers are defined.
+        let locked = u16::from(state.locked_mods) as u8;
+        Ok((u8::from(state.group), locked))
+    }
+
+    /// Lock or unlock the Lock modifier (Caps Lock) of the master keyboard;
+    /// the server passes the lock on to its keyboards.
+    fn lock_caps(&self, locked: bool) -> anyhow::Result<()> {
+        let lock = if locked {
+            ModMask::LOCK
+        } else {
+            ModMask::from(0u16)
+        };
+        self.conn
+            .xkb_latch_lock_state(
+                self.master_id.into(),
+                ModMask::LOCK,
+                lock,
+                false,
+                xkb::Group::M1,
+                ModMask::from(0u16),
+                false,
+                0,
+            )
+            .context("failed to request a Caps Lock change")?
+            .check()
+            .context("the X server refused the Caps Lock change")?;
         Ok(())
     }
 
-    /// The XInput device id of the XTEST slave keyboard.
-    fn xtest_keyboard_id(&self) -> anyhow::Result<u8> {
-        self.conn
-            .xinput_xi_query_version(2, 0)
-            .context("failed to query XInput")?
-            .reply()
-            .context("the X server does not support XInput 2")?;
-        let devices = self
+    /// Unlock Caps Lock for typing; returns whether it was locked, which
+    /// is what [`Self::relock_caps`] must be told.
+    pub(crate) fn unlock_caps(&mut self) -> anyhow::Result<bool> {
+        let (_, locked) = self.get_state()?;
+        let caps = locked & LOCK_MASK != 0;
+        if caps {
+            self.lock_caps(false)?;
+        }
+        Ok(caps)
+    }
+
+    /// Lock Caps Lock again after typing if [`Self::unlock_caps`] unlocked
+    /// it, once the server has processed every key sent.
+    pub(crate) fn relock_caps(&mut self, was_locked: bool) -> anyhow::Result<()> {
+        if !was_locked {
+            return Ok(());
+        }
+        self.sync()?;
+        self.lock_caps(true)
+    }
+
+    /// The server's XKB rule names as NUL-separated bytes, empty if unset.
+    fn rules_names(&self) -> anyhow::Result<Vec<u8>> {
+        let atom = self
             .conn
-            .xinput_xi_query_device(xinput::Device::ALL)
-            .context("failed to list input devices")?
+            .intern_atom(true, RULES_NAMES_PROPERTY)
+            .context("failed to intern an atom")?
             .reply()
-            .context("failed to list input devices")?;
-        let device = devices
-            .infos
+            .context("failed to intern an atom")?
+            .atom;
+        if atom == 0 {
+            return Ok(Vec::new());
+        }
+        let reply = self
+            .conn
+            .get_property(false, self.root, atom, AtomEnum::STRING, 0, 1024)
+            .context("failed to request the XKB rule names")?
+            .reply()
+            .context("failed to read the XKB rule names")?;
+        Ok(reply.value)
+    }
+
+    /// The keymap of `group` with `locked` modifiers, compiled from `names`
+    /// (or the fallback layout), cached.
+    fn group_keymap(&mut self, names: Vec<u8>, group: u8, locked: u8) -> anyhow::Result<()> {
+        let key = (names, group, locked);
+        if self.group_keymap.as_ref().is_some_and(|g| g.key == key) {
+            return Ok(());
+        }
+        self.group_keymap = Some(
+            GroupKeymap::compile(key, &self.fallback)
+                .context("failed to compile the X server's keymap")?,
+        );
+        Ok(())
+    }
+
+    /// Plan `text[range]` for the keymap and group active now.
+    pub(crate) fn plan(&mut self, text: &str, range: Range<usize>) -> anyhow::Result<XtestPlan> {
+        let (group, locked) = self.get_state()?;
+        let xtest = self.get_map(self.xtest_id)?;
+        let master = self.get_map(self.master_id)?;
+        let names = self.rules_names()?;
+        self.group_keymap(names, group, typing_mods(locked))?;
+        let compiled = self.group_keymap.as_ref().expect("just set");
+        let level3 = compiled.keymap.level3_keycode();
+        let lookup = |ch| verified_lookup(compiled, &xtest, group, ch);
+        let spares = if self.spare_keycodes {
+            let mut spares = empty_keycodes(&xtest, &master);
+            // Keycodes still bound from this sink count as spare too.
+            spares.extend(self.bound.keys());
+            spares.sort_unstable();
+            spares
+        } else {
+            Vec::new()
+        };
+        let segments = plan_segments(text, range, &spares, lookup, spare_keysym);
+        self.planned = Some((group, xtest));
+        Ok(XtestPlan { segments, level3 })
+    }
+
+    /// Bind each keycode of `bind` to its keysym, once its last key event
+    /// is [`SPARE_REUSE_DELAY`] old, in one map change.
+    pub(crate) fn bind(&mut self, bind: &[(u8, u32)]) -> Result<(), BindError> {
+        if bind.is_empty() {
+            return Ok(());
+        }
+        self.wait_reusable(bind.iter().map(|(keycode, _)| *keycode));
+        let (group, _) = self.get_state()?;
+        let xtest = self.get_map(self.xtest_id)?;
+        let mut ours: Vec<u8> = self.bound.keys().copied().collect();
+        ours.extend(bind.iter().map(|(keycode, _)| *keycode));
+        let unchanged = self.planned.as_ref().is_some_and(|(planned_group, map)| {
+            *planned_group == group && map.same_outside(&xtest, &ours)
+        });
+        let available = bind
             .iter()
-            .find(|d| {
-                d.type_ == xinput::DeviceType::SLAVE_KEYBOARD && d.name == XTEST_KEYBOARD_NAME
+            .all(|&(keycode, _)| match self.bound.get(&keycode) {
+                Some((keysym, _)) => xtest.is_spare_for(keycode, *keysym),
+                None => xtest.is_empty(keycode),
+            });
+        if !unchanged || !available {
+            return Err(BindError::KeymapChanged);
+        }
+        for &(keycode, keysym) in bind {
+            let original = match self.bound.remove(&keycode) {
+                Some((_, original)) => original,
+                None => xtest.key(keycode).cloned().context("no such keycode")?,
+            };
+            self.bound.insert(keycode, (keysym, original));
+        }
+        self.write_record()?;
+        let maps: Vec<(u8, xkb::KeySymMap)> = bind
+            .iter()
+            .map(|&(keycode, keysym)| (keycode, spare_map(keysym)))
+            .collect();
+        self.set_maps(&xtest, &maps)?;
+        self.sync()?;
+        Ok(())
+    }
+
+    /// Note that every key event so far has been sent now: the spare
+    /// keycodes among them may be reused [`SPARE_REUSE_DELAY`] from now.
+    pub(crate) fn mark_sent(&mut self) {
+        let now = Instant::now();
+        for detail in 0..=u8::MAX {
+            if self.bound.contains_key(&detail) && self.sent_since_mark[usize::from(detail)] {
+                self.last_sent.insert(detail, now);
+            }
+        }
+        self.sent_since_mark = [false; 256];
+    }
+
+    /// Sleep until every keycode of `keycodes` may be rebound.
+    fn wait_reusable(&self, keycodes: impl Iterator<Item = u8>) {
+        let now = Instant::now();
+        let wait = keycodes
+            .filter_map(|keycode| self.last_sent.get(&keycode))
+            .map(|&sent| (sent + SPARE_REUSE_DELAY).saturating_duration_since(now))
+            .max();
+        if let Some(wait) = wait.filter(|w| !w.is_zero()) {
+            std::thread::sleep(wait);
+        }
+    }
+
+    /// Give every bound spare keycode its map back, once it may be reused,
+    /// in one change per device, and clear the record. A keycode something
+    /// else rebound since is left alone.
+    pub(crate) fn unbind_all(&mut self) -> anyhow::Result<()> {
+        if self.bound.is_empty() {
+            return Ok(());
+        }
+        self.wait_reusable(self.bound.keys().copied().collect::<Vec<_>>().into_iter());
+        let bound = std::mem::take(&mut self.bound);
+        let map = self.get_map(self.xtest_id)?;
+        let maps: Vec<(u8, xkb::KeySymMap)> = bound
+            .iter()
+            .filter(|(&keycode, (keysym, _))| map.is_spare_for(keycode, *keysym))
+            .map(|(&keycode, (_, original))| (keycode, original.clone()))
+            .collect();
+        self.set_maps(&map, &maps)?;
+        self.conn
+            .delete_property(self.root, self.record_atom)
+            .context("failed to clear the spare keycode record")?;
+        self.sync()
+    }
+
+    /// Record the bound spare keycodes on the root window.
+    fn write_record(&mut self) -> anyhow::Result<()> {
+        let record: Vec<u32> = self
+            .bound
+            .iter()
+            .flat_map(|(&keycode, (keysym, _))| [u32::from(keycode), *keysym])
+            .collect();
+        self.conn
+            .change_property32(
+                PropMode::REPLACE,
+                self.root,
+                self.record_atom,
+                AtomEnum::CARDINAL,
+                &record,
+            )
+            .context("failed to record the spare keycodes")?;
+        Ok(())
+    }
+
+    /// Unbind the spare keycodes a previous connection recorded and left
+    /// bound (it died while typing), and clear the record.
+    fn undo_recorded_spares(&mut self) -> anyhow::Result<()> {
+        let reply = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.record_atom,
+                AtomEnum::CARDINAL,
+                0,
+                1024,
+            )
+            .context("failed to read the spare keycode record")?
+            .reply()
+            .context("failed to read the spare keycode record")?;
+        let Some(values) = reply.value32() else {
+            return Ok(());
+        };
+        let recorded: Vec<(u8, u32)> = values
+            .collect::<Vec<u32>>()
+            .chunks_exact(2)
+            .filter_map(|pair| Some((u8::try_from(pair[0]).ok()?, pair[1])))
+            .collect();
+        let map = self.get_map(self.xtest_id)?;
+        let empty = xkb::KeySymMap {
+            kt_index: [0; 4],
+            group_info: 0,
+            width: 0,
+            syms: Vec::new(),
+        };
+        let maps: Vec<(u8, xkb::KeySymMap)> = recorded
+            .iter()
+            .filter(|&&(keycode, keysym)| map.is_spare_for(keycode, keysym))
+            .map(|&(keycode, _)| (keycode, empty.clone()))
+            .collect();
+        self.set_maps(&map, &maps)?;
+        self.conn
+            .delete_property(self.root, self.record_atom)
+            .context("failed to clear the spare keycode record")?;
+        self.sync()
+    }
+
+    /// Give each keycode of `maps` its map on the XTEST keyboard, in one
+    /// `XkbSetMap` over the keycodes from the lowest to the highest of them.
+    /// The keys in between get their map from `current` back unchanged.
+    ///
+    /// Only the XTEST keyboard is changed. The server gives its master
+    /// keyboard, whose map apps read, the XTEST keyboard's map when the
+    /// XTEST keyboard sends its next key, or at once when it sent the last
+    /// one. Changing the master too would only wake every app twice.
+    fn set_maps(
+        &mut self,
+        current: &DeviceMap,
+        maps: &[(u8, xkb::KeySymMap)],
+    ) -> anyhow::Result<()> {
+        let (Some(low), Some(high)) = (
+            maps.iter().map(|(k, _)| *k).min(),
+            maps.iter().map(|(k, _)| *k).max(),
+        ) else {
+            return Ok(());
+        };
+        let syms: Vec<xkb::KeySymMap> = (low..=high)
+            .map(|keycode| {
+                maps.iter()
+                    .find(|(k, _)| *k == keycode)
+                    .map(|(_, map)| map.clone())
+                    .or_else(|| current.key(keycode).cloned())
+                    .context("keycode outside the keyboard's map")
             })
-            .context("the X server has no XTEST keyboard")?;
-        u8::try_from(device.deviceid).context("XTEST keyboard device id out of range")
+            .collect::<anyhow::Result<_>>()?;
+        let total_syms = syms.iter().map(|m| m.syms.len()).sum::<usize>();
+        let values = xkb::SetMapAux {
+            syms: Some(syms),
+            ..Default::default()
+        };
+        self.conn
+            .xkb_set_map(
+                self.xtest_id.into(),
+                xkb::SetMapFlags::default(),
+                current.min_keycode,
+                current.max_keycode,
+                0,
+                0,
+                low,
+                high - low + 1,
+                u16::try_from(total_syms).context("too many keysyms")?,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                xkb::VMod::default(),
+                &values,
+            )
+            .context("failed to change the keyboard mapping")?
+            .check()
+            .context("the X server refused the keyboard mapping")?;
+        Ok(())
     }
 
     /// Release every keycode, so nothing a previous connection left down
@@ -317,6 +946,7 @@ impl XtestSink {
             .xtest_fake_input(kind, detail, 0, self.root, 0, 0, 0)
             .context("failed to send XTEST key event")?;
         self.pressed[usize::from(detail)] = pressed;
+        self.sent_since_mark[usize::from(detail)] = true;
         Ok(())
     }
 
@@ -352,9 +982,45 @@ impl XtestSink {
     }
 }
 
+/// The XInput ids of the XTEST slave keyboard and its master keyboard.
+fn xtest_keyboard_ids(conn: &RustConnection) -> anyhow::Result<(u8, u8)> {
+    conn.xinput_xi_query_version(2, 0)
+        .context("failed to query XInput")?
+        .reply()
+        .context("the X server does not support XInput 2")?;
+    let devices = conn
+        .xinput_xi_query_device(xinput::Device::ALL)
+        .context("failed to list input devices")?
+        .reply()
+        .context("failed to list input devices")?;
+    let device = devices
+        .infos
+        .iter()
+        .find(|d| d.type_ == xinput::DeviceType::SLAVE_KEYBOARD && d.name == XTEST_KEYBOARD_NAME)
+        .context("the X server has no XTEST keyboard")?;
+    Ok((
+        u8::try_from(device.deviceid).context("XTEST keyboard device id out of range")?,
+        u8::try_from(device.attachment).context("master keyboard device id out of range")?,
+    ))
+}
+
+/// The modifiers of [`MODIFIERS`] whose key gives another keysym in group 1
+/// of `map`.
+fn modifier_mismatches(map: &DeviceMap) -> Vec<&'static str> {
+    MODIFIERS
+        .iter()
+        .filter(|(key, keysym, _)| {
+            let keycode = u8::try_from(key.code() + EVDEV_TO_X11_KEYCODE).unwrap_or(0);
+            map.levels(keycode, 0).first() != Some(keysym)
+        })
+        .map(|(_, _, name)| *name)
+        .collect()
+}
+
 impl Drop for XtestSink {
     /// XTEST keys stay down when the client disconnects, unlike a uinput
-    /// device whose keys go up when it is destroyed.
+    /// device whose keys go up when it is destroyed. Spare keycodes would
+    /// stay bound.
     fn drop(&mut self) {
         for detail in 0..=u8::MAX {
             if self.pressed[usize::from(detail)] {
@@ -362,176 +1028,302 @@ impl Drop for XtestSink {
             }
         }
         let _ = self.conn.flush();
+        let _ = self.unbind_all();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::KeyboardLayout;
 
-    fn detected(layout: &str, variant: &str) -> XkbKeymap {
-        XkbKeymap::from_layout(&KeyboardLayout {
-            layout: layout.to_string(),
-            variant: variant.to_string(),
-        })
-        .unwrap()
+    /// Rule names as the server stores them.
+    fn names(layouts: &str, options: &str) -> Vec<u8> {
+        format!("evdev\0pc105\0{layouts}\0\0{options}\0").into_bytes()
     }
 
-    fn server(layout: &str, variant: &str) -> Group1Keysyms {
-        server_with_options(layout, variant, "")
+    fn compiled(layouts: &str, group: u8, locked: u8) -> GroupKeymap {
+        let fallback = KeyboardLayout {
+            layout: String::new(),
+            variant: String::new(),
+        };
+        GroupKeymap::compile((names(layouts, ""), group, locked), &fallback).unwrap()
     }
 
-    /// The group 1 keysyms of an XTEST keyboard with this layout and XKB
-    /// options, compiled by xkbcommon so no X server is needed, without the
-    /// keys past the X keycode range that a server cannot have.
-    fn server_with_options(layout: &str, variant: &str, options: &str) -> Group1Keysyms {
-        let context = xkbcommon::xkb::Context::new(xkbcommon::xkb::CONTEXT_NO_FLAGS);
-        let keymap = xkbcommon::xkb::Keymap::new_from_names(
-            &context,
-            "",
-            "",
-            layout,
-            variant,
-            Some(options.to_string()),
-            xkbcommon::xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .unwrap();
-        let mut keysyms = Group1Keysyms::from_keymap(&keymap);
-        keysyms
-            .0
-            .retain(|&keycode, _| keycode + EVDEV_TO_X11_KEYCODE <= u16::from(u8::MAX));
-        keysyms
+    /// The symbol maps a server with this keymap would report, built with
+    /// xkbcommon so no X server is needed.
+    fn server(layouts: &str, options: &str) -> DeviceMap {
+        let keymap = compile_names("evdev", "pc105", layouts, "", options).unwrap();
+        let keys = (8..=255u32)
+            .map(|raw| {
+                let keycode = xkbcommon::xkb::Keycode::new(raw);
+                let groups = keymap.num_layouts_for_key(keycode);
+                let width = (0..groups)
+                    .map(|g| keymap.num_levels_for_key(keycode, g))
+                    .max()
+                    .unwrap_or(0);
+                let mut syms = Vec::new();
+                for g in 0..groups {
+                    for level in 0..width {
+                        let sym = keymap.key_get_syms_by_level(keycode, g, level);
+                        syms.push(sym.first().map_or(0, |s| s.raw()));
+                    }
+                }
+                xkb::KeySymMap {
+                    kt_index: [0; 4],
+                    group_info: groups as u8,
+                    width: width as u8,
+                    syms,
+                }
+            })
+            .collect();
+        DeviceMap {
+            min_keycode: 8,
+            max_keycode: 255,
+            first: 8,
+            keys,
+        }
     }
 
-    /// What a `detected` keymap, filtered as `connect` does, would type
-    /// differently on `server`.
-    fn mismatches_on(detected_layout: (&str, &str), server: &Group1Keysyms) -> Mismatches {
-        let mut keymap = detected(detected_layout.0, detected_layout.1);
-        drop_unsendable(&mut keymap, 8, 255);
-        layout_mismatches(server, &keymap)
-    }
-
-    fn mismatches(detected_layout: (&str, &str), server_layout: (&str, &str)) -> Mismatches {
-        mismatches_on(detected_layout, &server(server_layout.0, server_layout.1))
-    }
-
-    #[test]
-    fn de_on_us_xtest_keyboard_fails() {
-        let m = mismatches(("de", ""), ("us", ""));
-        assert!(m.chars.contains(&'y') && m.chars.contains(&'z'), "{m:?}");
-    }
-
-    #[test]
-    fn altgr_level_differences_fail() {
-        // `é` is AltGr+e on us(altgr-intl); plain `us` has no third level.
-        let m = mismatches(("us", "altgr-intl"), ("us", ""));
-        assert!(m.chars.contains(&'é'), "{m:?}");
+    fn evdev(key: Key) -> u16 {
+        key.code()
     }
 
     #[test]
-    fn dead_key_layout_on_us_xtest_keyboard_fails() {
-        // us(intl) turns `'` into dead_acute and moves `'` to AltGr.
-        let m = mismatches(("us", "intl"), ("us", ""));
-        assert!(m.chars.contains(&'\''), "{m:?}");
-    }
-
-    #[test]
-    fn matching_layouts_pass() {
-        for (layout, variant) in [("us", ""), ("us", "altgr-intl"), ("us", "intl"), ("de", "")] {
-            let m = mismatches((layout, variant), (layout, variant));
-            assert!(m.is_empty(), "{layout}({variant}): {m:?}");
+    fn effective_group_folds_like_xkb() {
+        for (group_info, group, want) in [
+            (0x00, 0, None),
+            (0x01, 0, Some(0)),
+            (0x01, 1, Some(0)),
+            (0x02, 1, Some(1)),
+            (0x02, 3, Some(1)),
+            (0x03, 3, Some(0)),
+            (0x42, 3, Some(1)),
+            (0x82, 3, Some(0)),
+            (0x92, 3, Some(1)),
+        ] {
+            assert_eq!(
+                effective_group(group_info, group),
+                want,
+                "{group_info:#x} {group}"
+            );
         }
     }
 
     #[test]
-    fn second_group_passes_on_its_first_group() {
-        // `ф` comes from group 2 and is typed with group 1's `a` key, the
-        // same on a `us` XTEST keyboard as on a `us,ru` one.
-        assert!(detected("us,ru", "").lookup('ф').is_some());
-        let m = mismatches(("us,ru", ""), ("us", ""));
-        assert!(m.is_empty(), "{m:?}");
-        let m = mismatches(("us,ru", ""), ("us,ru", ""));
-        assert!(m.is_empty(), "{m:?}");
+    fn characters_are_typed_on_their_key_in_the_active_group() {
+        let server = server("us,il", "");
+        let us = compiled("us,il", 0, 0);
+        let il = compiled("us,il", 1, 0);
+        // Caps Lock is unlocked while a text is typed, so it is planned without.
+        let us_caps = compiled("us,il", 0, typing_mods(LOCK_MASK));
+        let il_caps = compiled("us,il", 1, typing_mods(LOCK_MASK));
+        let tap =
+            |m: Option<KeyMapping>| m.map(|m| (m.main.keycode, m.main.shift, m.follow.is_some()));
+        for (keymap, group, ch, want) in [
+            (&us, 0, 'a', Some((evdev(Key::KEY_A), false, false))),
+            (&us, 0, ',', Some((evdev(Key::KEY_COMMA), false, false))),
+            (
+                &us,
+                0,
+                '\'',
+                Some((evdev(Key::KEY_APOSTROPHE), false, false)),
+            ),
+            (&us, 0, 'ש', None),
+            (&il, 1, 'ש', Some((evdev(Key::KEY_A), false, false))),
+            (&il, 1, 'A', Some((evdev(Key::KEY_A), true, false))),
+            (&il, 1, 'a', None),
+            // `,` is on the `'` key in `il`; the `,` key gives `ת`.
+            (
+                &il,
+                1,
+                ',',
+                Some((evdev(Key::KEY_APOSTROPHE), false, false)),
+            ),
+            (&il, 1, '\n', Some((evdev(Key::KEY_ENTER), false, false))),
+            (&us, 0, '😀', None),
+            (&us_caps, 0, 'a', Some((evdev(Key::KEY_A), false, false))),
+            (&us_caps, 0, 'A', Some((evdev(Key::KEY_A), true, false))),
+            (&il_caps, 1, 'ש', Some((evdev(Key::KEY_A), false, false))),
+            (&il_caps, 1, 'A', Some((evdev(Key::KEY_A), true, false))),
+        ] {
+            assert_eq!(
+                tap(verified_lookup(keymap, &server, group, ch)),
+                want,
+                "{ch:?} in group {group}, locked {:#x}",
+                keymap.key.2
+            );
+        }
     }
 
     #[test]
-    fn altgr_characters_fail_without_level3_shift() {
-        let keymap = detected("us", "altgr-intl");
-        let mut server = server("us", "altgr-intl");
-        server.0.get_mut(&keymap.level3_keycode()).unwrap()[0] = xkbcommon::xkb::keysyms::KEY_Alt_R;
-        let m = mismatches_on(("us", "altgr-intl"), &server);
-        assert_eq!(m.modifiers, ["ISO_Level3_Shift"], "{m:?}");
-        assert_eq!(m.sample(), "[ISO_Level3_Shift]");
+    fn keys_the_server_maps_otherwise_type_nothing() {
+        // The server's XTEST keyboard is `us` while its rule names say `de`
+        // (a layout set only for hotplugged devices): `z` and `y` swap.
+        let de = compiled("de", 0, 0);
+        assert!(verified_lookup(&de, &server("us", ""), 0, 'z').is_none());
+        assert!(verified_lookup(&de, &server("us", ""), 0, 'y').is_none());
+        // Only the keys that differ are left out.
+        let us = compiled("us", 0, 0);
+        let x11 = |key: Key| usize::from(evdev(key) + EVDEV_TO_X11_KEYCODE - 8);
+        let mut z_is_y = server("us", "");
+        z_is_y.keys[x11(Key::KEY_Z)] = z_is_y.keys[x11(Key::KEY_Y)].clone();
+        assert!(verified_lookup(&us, &z_is_y, 0, 'z').is_none());
+        assert!(verified_lookup(&us, &z_is_y, 0, 'a').is_some());
+        // Shifted characters need the server's Shift key to match too.
+        let mut moved_shift = server("us", "");
+        moved_shift.keys[x11(Key::KEY_LEFTSHIFT)].syms = vec![KEY_Control_L];
+        assert!(verified_lookup(&us, &moved_shift, 0, 'A').is_none());
+        assert!(verified_lookup(&us, &moved_shift, 0, 'a').is_some());
+        // AltGr characters need its AltGr key too (`@` is AltGr+Q on `de`).
+        let mut moved_altgr = server("de", "");
+        moved_altgr.keys[x11(Key::new(de.keymap.level3_keycode()))].syms =
+            vec![xkbcommon::xkb::keysyms::KEY_Alt_R];
+        assert!(verified_lookup(&de, &moved_altgr, 0, '@').is_none());
     }
 
     #[test]
-    fn moved_escape_passes() {
-        // caps:swapescape puts Caps_Lock on Escape's key; Escape is never
-        // typed from dictated text.
-        let server = server_with_options("us", "", "caps:swapescape");
-        let esc = KeyTap {
-            keycode: Key::KEY_ESC.code(),
-            shift: false,
-            altgr: false,
-        };
-        assert_eq!(server.keysym(&esc), xkbcommon::xkb::keysyms::KEY_Caps_Lock);
-        let m = mismatches_on(("us", ""), &server);
-        assert!(m.is_empty(), "{m:?}");
-    }
-
-    #[test]
-    fn moved_ctrl_fails() {
-        // ctrl:swapcaps makes the paste's Ctrl+V a Caps Lock and a `V`.
-        let m = mismatches_on(("us", ""), &server_with_options("us", "", "ctrl:swapcaps"));
-        assert_eq!(m.modifiers, ["Control_L"], "{m:?}");
-        assert_eq!(m.sample(), "[Control_L]");
-    }
-
-    #[test]
-    fn keys_past_the_x_keycode_range_are_pasted() {
-        let mut keymap = detected("us", "");
-        assert!(keymap.lookup('€').is_some(), "`€` is on KEY_EURO");
-        drop_unsendable(&mut keymap, 8, 255);
-        assert!(keymap.lookup('€').is_none());
-        assert!(keymap.lookup('a').is_some());
-    }
-
-    #[test]
-    fn keys_outside_the_server_keycodes_are_pasted() {
-        // A server whose keycodes stop at 25 has `q` (24) but not `u` (30),
-        // so `ú` goes although its dead acute (21) fits.
-        let mut keymap = detected("de", "");
-        let acute_u = *keymap.lookup('ú').unwrap();
-        assert_eq!(acute_u.main.keycode + EVDEV_TO_X11_KEYCODE, 21);
-        assert_eq!(acute_u.follow.unwrap().keycode + EVDEV_TO_X11_KEYCODE, 30);
-        drop_unsendable(&mut keymap, 8, 25);
-        assert!(keymap.lookup('q').is_some());
-        assert!(keymap.lookup('w').is_some(), "`w` (25) is the last keycode");
-        assert!(keymap.lookup('ú').is_none());
-        assert!(keymap.lookup('u').is_none());
-        // And keycodes below the server's minimum.
-        let mut keymap = detected("us", "");
-        drop_unsendable(&mut keymap, 25, 255);
-        assert!(keymap.lookup('q').is_none());
-        assert!(
-            keymap.lookup('w').is_some(),
-            "`w` (25) is the first keycode"
+    fn moved_modifiers_are_reported() {
+        assert!(modifier_mismatches(&server("us,il", "grp:alt_shift_toggle")).is_empty());
+        assert_eq!(
+            modifier_mismatches(&server("us", "ctrl:swapcaps")),
+            ["Control_L"]
         );
-        assert!(keymap.lookup('a').is_some());
+    }
+
+    /// A map up to keycode 255, as X servers have, compares without
+    /// overflowing the keycode.
+    #[test]
+    fn maps_up_to_the_last_keycode_compare() {
+        let map = server("us", "");
+        assert!(map.same_outside(&map.clone(), &[100]));
+        let mut other = map.clone();
+        other.keys[usize::from(255 - map.first)] = spare_map(0x61);
+        assert!(!map.same_outside(&other, &[100]));
+        assert!(map.same_outside(&other, &[255]));
     }
 
     #[test]
-    fn group1_keysyms_skips_later_groups() {
-        // X keycode 17 (`8`) on `us,ru`: two groups of width 4, group 1
-        // with only two levels. Group 2 level 3 is `₽`.
-        let maps = [xkb::KeySymMap {
-            kt_index: [0; 4],
-            group_info: 2,
-            width: 4,
-            syms: vec![0x38, 0x2a, 0, 0, 0x38, 0x2a, 0x10020bd, 0],
-        }];
-        let server = group1_keysyms(17, &maps);
-        assert_eq!(server.0.get(&9), Some(&[0x38, 0x2a, 0, 0]));
+    fn spare_keycodes_are_the_empty_ones_from_the_bottom() {
+        let mut xtest = server("us", "");
+        // Empty on evdev `us` in older xkeyboard-config; newer releases
+        // bind some of them, so empty them here.
+        for keycode in [93, 97, 103, 120, 132] {
+            xtest.keys[usize::from(keycode - xtest.first)] = spare_map(0);
+        }
+        let master = xtest.clone();
+        let spares = empty_keycodes(&xtest, &master);
+        assert!(!spares.contains(&8), "keycode 8 is never used");
+        for keycode in [93, 97, 103, 132] {
+            assert!(
+                !spares.contains(&keycode),
+                "Chromium names keycode {keycode}, so xterm.js would type U+0000"
+            );
+        }
+        assert!(spares.contains(&120), "Chromium leaves keycode 120 unknown");
+        assert!(spares.windows(2).all(|w| w[0] < w[1]));
+        assert!(spares.iter().all(|&k| xtest.is_empty(k)));
+        let first = spares[0];
+        xtest.keys[usize::from(first - 8)] = spare_map(0x61);
+        assert!(xtest.is_spare_for(first, 0x61));
+        // Another keysym, or the same one on another map (the `a` key), is
+        // not ours to undo.
+        assert!(!xtest.is_spare_for(first, 0x62));
+        assert!(!xtest.is_spare_for(38, 0x61));
+        assert!(!empty_keycodes(&xtest, &master).contains(&first));
+    }
+
+    /// A stand-in keymap: ASCII lowercase and space are keys (keycode =
+    /// the byte); everything else needs a spare keycode or a paste.
+    fn lookup(ch: char) -> Option<KeyMapping> {
+        matches!(ch, 'a'..='z' | ' ').then_some(KeyMapping {
+            main: KeyTap {
+                keycode: ch as u16,
+                shift: false,
+                altgr: false,
+            },
+            follow: None,
+        })
+    }
+
+    /// Plan `text` with `spares` and check what an app would read: replay
+    /// each stretch's bindings, then every key step on a spare keycode must
+    /// give its character's keysym. Returns the plan.
+    fn plan_and_replay(text: &str, spares: &[u8]) -> Vec<Segment> {
+        let segments = plan_segments(text, 0..text.len(), spares, lookup, spare_keysym);
+        let mut bound: HashMap<u8, u32> = HashMap::new();
+        let mut covered = String::new();
+        for segment in &segments {
+            let used: Vec<u8> = segment
+                .steps
+                .iter()
+                .filter_map(|(_, step)| match step {
+                    Step::Key(m) => u8::try_from(m.main.keycode + EVDEV_TO_X11_KEYCODE).ok(),
+                    Step::Paste(_) => None,
+                })
+                .filter(|k| spares.contains(k))
+                .collect();
+            for &(keycode, keysym) in &segment.bind {
+                assert!(spares.contains(&keycode));
+                bound.insert(keycode, keysym);
+            }
+            let mut distinct = used.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            assert!(distinct.len() <= spares.len());
+            for (at, step) in &segment.steps {
+                match step {
+                    Step::Key(m) => {
+                        let ch = text[*at..].chars().next().unwrap();
+                        covered.push(ch);
+                        let x11 = u8::try_from(m.main.keycode + EVDEV_TO_X11_KEYCODE).unwrap();
+                        if spares.contains(&x11) {
+                            assert_eq!(bound.get(&x11).copied(), spare_keysym(ch), "{ch:?}");
+                        }
+                    }
+                    Step::Paste(range) => covered.push_str(&text[range.clone()]),
+                }
+            }
+        }
+        assert_eq!(covered, text, "the steps cover the text in order");
+        segments
+    }
+
+    /// The (bind count, step count) of each stretch.
+    fn shape(segments: &[Segment]) -> Vec<(usize, usize)> {
+        segments
+            .iter()
+            .map(|s| (s.bind.len(), s.steps.len()))
+            .collect()
+    }
+
+    #[test]
+    fn characters_without_a_key_go_on_spare_keycodes() {
+        // (text, spare keycodes, (binds, steps) per stretch)
+        for (text, spares, want) in [
+            ("ab c", &[][..], vec![(0, 4)]),
+            // Without spares, a run of missing characters is one paste.
+            ("aБВb", &[], vec![(0, 3)]),
+            // Each keysym is bound once, a repeat reuses its keycode.
+            ("aБВБb", &[100, 101], vec![(2, 5)]),
+            // A third keysym with two keycodes starts a stretch that
+            // rebinds the least recently used one.
+            ("БВГБ", &[100, 101], vec![(2, 2), (2, 2)]),
+            ("БВВГ", &[100, 101], vec![(2, 3), (1, 1)]),
+            // Control characters are never bound; they are pasted.
+            ("a\u{7}b", &[100], vec![(0, 3)]),
+        ] {
+            let segments = plan_and_replay(text, spares);
+            assert_eq!(shape(&segments), want, "{text:?} with {spares:?}");
+        }
+    }
+
+    #[test]
+    fn long_texts_fit_any_number_of_spare_keycodes() {
+        let text = "Шалом, мир! Съешь же ещё этих мягких французских булок, да выпей чаю. \
+                    ÀÉÎÕÜ àéîõü 😀😃😄😁 ½¾ שלום עולם";
+        for spares in [1, 2, 5, 18] {
+            let spares: Vec<u8> = (100..100 + spares).collect();
+            plan_and_replay(text, &spares);
+        }
     }
 }

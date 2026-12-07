@@ -116,6 +116,7 @@ Guide: [Terminal detection](configuration.md#terminal-detection).
 | `paste` | bool | `false` | `true`, `false` | Paste with Ctrl+V instead of typing (batch backends, command mode and LLM commands). |
 | `clipboard_fallback` | bool | `false` | `true`, `false` | Also leave the text in the clipboard, to paste if typing went wrong. |
 | `clipboard_only` | bool | `false` | `true`, `false` | Only copy the text to the clipboard, never type it. |
+| `xtest_spare_keycodes` | bool | `false` | `true`, `false` | With the xtest backend, type characters the active layout lacks on a spare key instead of pasting them. |
 | `terminal_classes` | list | none | strings | Window classes to treat as terminals, beside the built-in list. Matched whole, any case. |
 
 ## [hotkeys]
