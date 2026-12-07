@@ -371,8 +371,8 @@ summaries and the MCP server are in [recording.md](recording.md).
 `[general] vocabulary` lists names and terms the backend should expect, and `prompt` gives
 it free-form context, such as `"Speech is in English or Spanish. Transcribe in the language
 spoken; never translate."`, which helps keep whisper from translating mixed-language speech.
-With `language = "auto"`, a prompt written in the language you dictate also helps detection:
-without it, a short clip is sometimes heard as another language.
+With `language = "auto"`, a short clip can come back in another language: set `language`
+when you know it.
 Groq, OpenAI, local whisper, `asr-sidecar` and `openai-realtime` (with every model but
 `gpt-realtime-whisper`) get both as one prompt. Deepgram takes the vocabulary as keyterms
 (Nova-3 and Flux models only) and no prompt, and `openai-compatible-realtime` sends neither;
