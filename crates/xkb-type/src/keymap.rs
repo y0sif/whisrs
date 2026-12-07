@@ -272,9 +272,26 @@ fn parse_localectl_status(output: &str) -> Option<KeyboardLayout> {
 pub struct XkbKeymap {
     map: HashMap<char, KeyMapping>,
     level3_keycode: u16,
-    /// What each tap in `map` produces on a keyboard with this layout.
-    #[cfg(feature = "xtest")]
-    group1: Group1Keysyms,
+}
+
+/// Compile a keymap from XKB rule names (RMLVO).
+pub(crate) fn compile_names(
+    rules: &str,
+    model: &str,
+    layouts: &str,
+    variants: &str,
+    options: &str,
+) -> Option<xkbcommon::xkb::Keymap> {
+    let context = xkbcommon::xkb::Context::new(xkbcommon::xkb::CONTEXT_NO_FLAGS);
+    xkbcommon::xkb::Keymap::new_from_names(
+        &context,
+        rules,
+        model,
+        layouts,
+        variants,
+        Some(options.to_owned()),
+        xkbcommon::xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
 }
 
 impl XkbKeymap {
@@ -286,27 +303,27 @@ impl XkbKeymap {
         options: &str,
         group: u32,
     ) -> anyhow::Result<Self> {
-        let context = xkbcommon::xkb::Context::new(xkbcommon::xkb::CONTEXT_NO_FLAGS);
-        let keymap = xkbcommon::xkb::Keymap::new_from_names(
-            &context,
-            "evdev",
-            model,
-            layouts,
-            variants,
-            Some(options.to_owned()),
-            xkbcommon::xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .ok_or_else(|| anyhow::anyhow!("cannot compile compositor keymap"))?;
+        let keymap = compile_names("evdev", model, layouts, variants, options)
+            .ok_or_else(|| anyhow::anyhow!("cannot compile compositor keymap"))?;
         anyhow::ensure!(
             group < keymap.num_layouts(),
             "invalid compositor layout group"
         );
-        Ok(Self {
-            map: build_group_reverse_map(&keymap, group),
-            level3_keycode: find_level3_keycode(&keymap).unwrap_or(evdev::Key::KEY_RIGHTALT.code()),
-            #[cfg(feature = "xtest")]
-            group1: Group1Keysyms::from_keymap(&keymap),
-        })
+        Ok(Self::from_compiled_group(&keymap, group, 0))
+    }
+
+    /// The characters `keymap` types while `group` is active and the real
+    /// modifiers `locked_mods` are locked (Caps Lock), each on the key and
+    /// level that gives it in that group.
+    pub(crate) fn from_compiled_group(
+        keymap: &xkbcommon::xkb::Keymap,
+        group: u32,
+        locked_mods: u32,
+    ) -> Self {
+        Self {
+            map: build_group_reverse_map(keymap, group, locked_mods),
+            level3_keycode: find_level3_keycode(keymap).unwrap_or(evdev::Key::KEY_RIGHTALT.code()),
+        }
     }
 
     pub fn from_layout(detected: &KeyboardLayout) -> anyhow::Result<Self> {
@@ -337,33 +354,11 @@ impl XkbKeymap {
         Ok(Self {
             map,
             level3_keycode,
-            #[cfg(feature = "xtest")]
-            group1: Group1Keysyms::from_keymap(&keymap),
         })
     }
 
     pub fn lookup(&self, ch: char) -> Option<&KeyMapping> {
         self.map.get(&ch)
-    }
-    /// Every character the keymap can type, with how to type it.
-    #[cfg(feature = "xtest")]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (char, &KeyMapping)> {
-        self.map.iter().map(|(ch, m)| (*ch, m))
-    }
-    /// The group 1 keysyms of this layout's keys.
-    ///
-    /// A character [`build_reverse_map`] found in a later group (`ф` on
-    /// `us,ru`) is typed with a tap that means another keysym in group 1
-    /// (`a`): that keysym is what typing it gives while group 1 is active.
-    #[cfg(feature = "xtest")]
-    pub(crate) fn group1(&self) -> &Group1Keysyms {
-        &self.group1
-    }
-    /// Keep only the characters whose mapping `keep` accepts; the rest are
-    /// typed like characters the layout lacks (pasted).
-    #[cfg(feature = "xtest")]
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&KeyMapping) -> bool) {
-        self.map.retain(|_, m| keep(m));
     }
     pub fn level3_keycode(&self) -> u16 {
         self.level3_keycode
@@ -457,38 +452,33 @@ fn find_level3_keycode(keymap: &xkbcommon::xkb::Keymap) -> Option<u16> {
     None
 }
 
-/// The group 1 keysym at each of the four levels [`build_reverse_map`]
-/// uses (Shift, AltGr), of each key by evdev keycode: what a [`KeyTap`]
-/// produces while group 1 is active. A level a key lacks is `NoSymbol` (0).
+/// The keysyms of each key, by X keycode, in the group it uses while
+/// `group` is active: one per level, `NoSymbol` (0) for an empty level,
+/// trailing empty levels left out. Keys with no keysym in that group are
+/// left out.
 #[cfg(feature = "xtest")]
-pub(crate) struct Group1Keysyms(pub(crate) HashMap<u16, [u32; 4]>);
-
-#[cfg(feature = "xtest")]
-impl Group1Keysyms {
-    /// Read the first keysym of each level from a compiled keymap.
-    pub(crate) fn from_keymap(keymap: &xkbcommon::xkb::Keymap) -> Self {
-        let levels = (keymap.min_keycode().raw()..=keymap.max_keycode().raw())
-            .filter_map(|raw_keycode| {
-                let keycode = xkbcommon::xkb::Keycode::new(raw_keycode);
-                let evdev_keycode = u16::try_from(raw_keycode.checked_sub(8)?).ok()?;
-                let levels = [0, 1, 2, 3].map(|level| {
+pub(crate) fn group_keysyms(keymap: &xkbcommon::xkb::Keymap, group: u32) -> HashMap<u8, Vec<u32>> {
+    let mut state = xkbcommon::xkb::State::new(keymap);
+    state.update_mask(0, 0, 0, 0, 0, group);
+    (keymap.min_keycode().raw()..=keymap.max_keycode().raw())
+        .filter_map(|raw_keycode| {
+            let x11_keycode = u8::try_from(raw_keycode).ok()?;
+            let keycode = xkbcommon::xkb::Keycode::new(raw_keycode);
+            let layout = state.key_get_layout(keycode);
+            let mut levels: Vec<u32> = (0..keymap.num_levels_for_key(keycode, layout))
+                .map(|level| {
                     keymap
-                        .key_get_syms_by_level(keycode, 0, level)
+                        .key_get_syms_by_level(keycode, layout, level)
                         .first()
                         .map_or(0, |sym| sym.raw())
-                });
-                Some((evdev_keycode, levels))
-            })
-            .collect();
-        Self(levels)
-    }
-
-    /// The keysym `tap` produces, `NoSymbol` (0) if none.
-    pub(crate) fn keysym(&self, tap: &KeyTap) -> u32 {
-        // Level 1 (Shift), 2 (AltGr) and 3 (both), as in `build_reverse_map`.
-        let level = usize::from(tap.shift) | usize::from(tap.altgr) << 1;
-        self.0.get(&tap.keycode).map_or(0, |levels| levels[level])
-    }
+                })
+                .collect();
+            while levels.last() == Some(&0) {
+                levels.pop();
+            }
+            (!levels.is_empty()).then_some((x11_keycode, levels))
+        })
+        .collect()
 }
 
 #[allow(non_upper_case_globals)]
@@ -559,6 +549,7 @@ pub(crate) fn build_reverse_map(keymap: &xkbcommon::xkb::Keymap) -> HashMap<char
 fn build_group_reverse_map(
     keymap: &xkbcommon::xkb::Keymap,
     group: u32,
+    locked_mods: u32,
 ) -> HashMap<char, KeyMapping> {
     let mut map: HashMap<char, KeyMapping> = HashMap::new();
     let mut dead_keys: HashMap<u32, KeyTap> = HashMap::new();
@@ -575,7 +566,7 @@ fn build_group_reverse_map(
         let keycode = xkbcommon::xkb::Keycode::new(raw_keycode);
         for (shift, altgr) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut state = xkbcommon::xkb::State::new(keymap);
-            state.update_mask(0, 0, 0, 0, 0, group);
+            state.update_mask(0, 0, locked_mods, 0, 0, group);
             if shift {
                 state.update_key(
                     xkbcommon::xkb::Keycode::new(u32::from(evdev::Key::KEY_LEFTSHIFT.code()) + 8),
