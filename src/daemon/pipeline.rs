@@ -1731,7 +1731,8 @@ pub(crate) mod tests {
         use Ask::{Fold, Paste};
         // (asks, each with whether the focused window is a terminal when
         // asked; the answers; how many class reads)
-        let rows: [(&[(Ask, bool)], &[bool], usize); 5] = [
+        type Row<'a> = (&'a [(Ask, bool)], &'a [bool], usize);
+        let rows: [Row; 5] = [
             (&[(Paste, false), (Fold, true)], &[false, true], 2),
             (&[(Fold, true), (Paste, false)], &[true, true], 1),
             (&[(Fold, false), (Fold, true)], &[false, false], 1),

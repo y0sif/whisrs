@@ -892,7 +892,8 @@ mod tests {
         const CTRL_SHIFT_V: &[Key] = &[Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT, Key::KEY_V];
         // (text, whether paste keys are set, the offset the gate stops at,
         // the keys of each paste, how often the source is asked)
-        let rows: [(&str, bool, Option<usize>, &[&[Key]], usize); 4] = [
+        type Row<'a> = (&'a str, bool, Option<usize>, &'a [&'a [Key]], usize);
+        let rows: [Row; 4] = [
             ("a✓", false, None, &[CTRL_V], 0),
             ("✓a✓", true, None, &[CTRL_SHIFT_V, CTRL_SHIFT_V], 1),
             ("ab", true, None, &[], 0),
