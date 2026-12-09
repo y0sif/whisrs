@@ -1,5 +1,14 @@
 //! Wayland layer-shell overlay backend.
+//!
+//! Idle costs nothing. While the pill is shown or animating it draws on
+//! frame callbacks. Once it is idle it commits one transparent frame,
+//! requests no further callback and sleeps in `poll` on the Wayland socket
+//! and on a wake socket the state forwarder writes a byte to per change.
+//! The transparent buffer stays attached, so the surface stays mapped.
 
+use std::io::ErrorKind;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -17,6 +26,7 @@ use smithay_client_toolkit::{
 };
 use tracing::{debug, info, warn};
 use wayland_client::{
+    backend::WaylandError,
     globals::registry_queue_init,
     protocol::{wl_output, wl_region, wl_shm, wl_surface},
     Connection as WaylandConnection, Dispatch, QueueHandle,
@@ -24,6 +34,7 @@ use wayland_client::{
 
 use crate::{OverlayConfig, OverlayHAlign, OverlayPosition, State};
 
+use super::agent_wayland::{drain, wait};
 use super::layer::{
     copy_pixmap_to_argb8888, create_layer, layer_action, LayerAction, LayerEvent, LayerStatus,
 };
@@ -34,8 +45,10 @@ use super::service::OverlayError;
 pub(super) fn run_overlay(
     state_rx: mpsc::Receiver<State>,
     level_rx: mpsc::Receiver<f32>,
+    wake: UnixStream,
     config: OverlayConfig,
 ) -> Result<(), OverlayError> {
+    wake.set_nonblocking(true)?;
     let width = config.clamped_width();
     let height = config.clamped_height();
     let theme = Palette::from_config(&config);
@@ -82,10 +95,12 @@ pub(super) fn run_overlay(
         first_configure: true,
         layer_closed: false,
         outputs_changed: false,
+        frame_pending: false,
     };
 
     info!("recording overlay started");
     loop {
+        event_queue.dispatch_pending(&mut overlay)?;
         overlay.renderer.apply_state_updates();
         if overlay.renderer.disconnected {
             break;
@@ -94,7 +109,39 @@ pub(super) fn run_overlay(
         if overlay.renderer.take_session_started() {
             overlay.on_layer_event(&qh, LayerEvent::SessionStart, None);
         }
-        event_queue.blocking_dispatch(&mut overlay)?;
+        // The frame chain stops while idle. Restart it once the pill has
+        // something to show; an unconfigured surface starts it on its first
+        // configure instead.
+        if !overlay.frame_pending
+            && !overlay.first_configure
+            && !overlay.layer_closed
+            && overlay.renderer.is_active()
+        {
+            overlay.draw(&qh);
+        }
+        match event_queue.flush() {
+            Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+            other => other?,
+        }
+        // Events queued meanwhile are dispatched first.
+        let Some(guard) = event_queue.prepare_read() else {
+            continue;
+        };
+        let (wayland_ready, wake_ready) = wait(guard.connection_fd(), wake.as_fd(), None)?;
+        if wayland_ready {
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            drop(guard);
+        }
+        // The state is taken by the next pass; the bytes only woke the
+        // loop. End of file: the forwarder is gone.
+        if wake_ready && !drain(&wake)? {
+            break;
+        }
     }
 
     Ok(())
@@ -136,6 +183,9 @@ struct Overlay {
     layer_closed: bool,
     /// An output appeared or went away since the current layer was created.
     outputs_changed: bool,
+    /// A frame callback was requested on the current surface and has not
+    /// arrived. `false` while idle: the frame chain is stopped.
+    frame_pending: bool,
 }
 
 impl Overlay {
@@ -153,10 +203,12 @@ impl Overlay {
             "whisrs",
         );
         // No buffer may be attached before the new surface's first
-        // configure. That configure draws and restarts the frame callbacks.
+        // configure. That configure draws, and restarts the frame callbacks
+        // while the pill is active.
         self.first_configure = true;
         self.layer_closed = false;
         self.outputs_changed = false;
+        self.frame_pending = false;
     }
 
     /// Outputs still advertised, minus `leaving`: sctk calls
@@ -199,6 +251,7 @@ impl Overlay {
     }
 
     fn draw(&mut self, qh: &QueueHandle<Self>) {
+        self.frame_pending = false;
         // A closed layer takes no more buffers. The chain resumes on the
         // replacement's first configure.
         if self.layer_closed {
@@ -224,13 +277,20 @@ impl Overlay {
         self.layer
             .wl_surface()
             .damage_buffer(0, 0, width as i32, height as i32);
-        self.layer
-            .wl_surface()
-            .frame(qh, self.layer.wl_surface().clone());
+        // Idle, with the despawn finished: this transparent frame is the
+        // last until the state changes, so no callback is requested and the
+        // compositor has nothing to redraw.
+        let active = self.renderer.is_active();
+        if active {
+            self.layer
+                .wl_surface()
+                .frame(qh, self.layer.wl_surface().clone());
+        }
         if let Err(e) = buffer.attach_to(self.layer.wl_surface()) {
             warn!("failed to attach overlay buffer: {e}");
             return;
         }
+        self.frame_pending = active;
         self.layer.commit();
 
         std::thread::sleep(Duration::from_millis(FRAME_MS));

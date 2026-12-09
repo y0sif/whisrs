@@ -218,6 +218,13 @@ impl OverlayRenderer {
         }
     }
 
+    /// Whether the pill is shown or still animating out. `false` once it is
+    /// idle and its despawn has finished: the frame is transparent and stays
+    /// so until the next state change.
+    pub(super) fn is_active(&self) -> bool {
+        self.target_state != State::Idle || self.visible_state != State::Idle
+    }
+
     /// Whether a session started (idle to visible) since the last call.
     /// Reading it clears it.
     pub(super) fn take_session_started(&mut self) -> bool {
@@ -780,13 +787,31 @@ mod tests {
 
     #[test]
     fn draw_frame_drain_still_flags_the_session() {
-        // In production the frame callback's `draw_frame` usually drains the
-        // state change, and the run loop reads the flag on its next pass.
+        // When a session starts mid-despawn, while frames still flow, the
+        // frame callback's `draw_frame` drains the state change. The run
+        // loop reads the flag on its next pass.
         let (tx, _levels, mut r) = renderer();
         tx.send(State::Recording).unwrap();
         r.draw_frame();
         assert!(r.take_session_started());
         assert!(!r.take_session_started());
+    }
+
+    #[test]
+    fn stays_active_until_the_despawn_finishes() {
+        let (tx, _levels, mut r) = renderer();
+        assert!(!r.is_active());
+        tx.send(State::Recording).unwrap();
+        r.apply_state_updates();
+        assert!(r.is_active());
+        tx.send(State::Idle).unwrap();
+        r.apply_state_updates();
+        assert!(r.is_active(), "the despawn is still animating");
+        r.spawn_started = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap();
+        r.apply_state_updates();
+        assert!(!r.is_active());
     }
 
     #[test]

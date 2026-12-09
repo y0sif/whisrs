@@ -16,9 +16,9 @@ pub enum HookEvent {
 
 /// Map a state change to the hook that fires; `None` for no-op transitions.
 ///
-/// `RecordStop` fires at the first non-`Recording` state. For dictation that
-/// is `Transcribing` (MPRIS resumes while transcription runs); for command
-/// mode it is `Idle` (finalize broadcasts after the full pipeline completes).
+/// `RecordStop` fires at the first non-`Recording` state: `Transcribing` for
+/// dictation, command mode, `[[llm_commands]]` and agent voice turns (MPRIS
+/// resumes while transcription runs), `Idle` after a cancel.
 pub fn hook_event_for(prev: State, new: State) -> Option<HookEvent> {
     match (prev, new) {
         (prev, State::Recording) if prev != State::Recording => Some(HookEvent::RecordStart),

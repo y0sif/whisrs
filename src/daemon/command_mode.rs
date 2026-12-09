@@ -144,13 +144,20 @@ pub(crate) async fn collect_instruction_audio(
 /// The gating is the point: a stale background task can reach this after
 /// `handle_cancel` discarded its session AND a new session has already
 /// started. Taking `audio_capture` before knowing the claim succeeded would
-/// strip the new session's live capture. On bail this mutates nothing.
+/// strip the new session's live capture. On bail this mutates and publishes
+/// nothing. A claim broadcasts Transcribing, so the pill and the tray switch
+/// at the stop, as dictation does.
 fn claim_command_mode_session(
     ds: &mut DaemonState,
+    context: &DaemonContext,
 ) -> Option<(CommandModeContext, Option<std::time::Instant>)> {
     let ctx = claim_session(&mut ds.state_machine, &mut ds.command_mode)?;
     ds.audio_capture.take(); // ensure capture is dropped
     let started_at = ds.recording_started_at.take();
+    context.state_tx.publish(ds);
+    if let Some(level_tx) = &context.overlay_level_tx {
+        let _ = level_tx.send(0.0);
+    }
     Some((ctx, started_at))
 }
 
@@ -161,9 +168,12 @@ fn claim_command_mode_session(
 ///
 /// Same gating as [`claim_command_mode_session`]: a stale background that
 /// bails must not strip `audio_capture` / `recording_window_id` /
-/// `recording_started_at` from a just-started new session.
+/// `recording_started_at` from a just-started new session. A claim
+/// broadcasts Transcribing, so the pill and the tray switch at the stop, as
+/// dictation does.
 fn claim_llm_command_session(
     ds: &mut DaemonState,
+    context: &DaemonContext,
 ) -> Option<(
     LlmCommandContext,
     Option<String>,
@@ -173,6 +183,10 @@ fn claim_llm_command_session(
     ds.audio_capture.take(); // ensure capture is dropped
     let window_id = ds.recording_window_id.take();
     let started_at = ds.recording_started_at.take();
+    context.state_tx.publish(ds);
+    if let Some(level_tx) = &context.overlay_level_tx {
+        let _ = level_tx.send(0.0);
+    }
     Some((ctx, window_id, started_at))
 }
 
@@ -368,7 +382,7 @@ async fn command_mode_background(
     // awaits in the inner fn.
     let claimed = {
         let mut ds = daemon_state.lock().await;
-        claim_command_mode_session(&mut ds)
+        claim_command_mode_session(&mut ds, &context)
     };
 
     let Some((cmd_ctx, recording_started_at)) = claimed else {
@@ -877,7 +891,7 @@ async fn llm_command_background(
     // before the slow transcribe/LLM awaits in the inner fn.
     let claimed = {
         let mut ds = daemon_state.lock().await;
-        claim_llm_command_session(&mut ds)
+        claim_llm_command_session(&mut ds, &context)
     };
 
     let Some((cmd_ctx, window_id, recording_started_at)) = claimed else {
@@ -1172,25 +1186,29 @@ mod tests {
 
     /// A stale background bails (its context is gone) while a new session's
     /// fields are already populated. Each claim helper checks the claim
-    /// before it takes anything, so the bail leaves every field untouched
-    /// and the machine in Recording: an `audio_capture` taken first would
-    /// drop the new session's live capture.
+    /// before it takes anything, so the bail leaves every field untouched,
+    /// the machine in Recording and nothing published: an `audio_capture`
+    /// taken first would drop the new session's live capture.
     #[test]
     fn a_stale_claim_bail_leaves_the_new_session_untouched() {
-        type Claim = fn(&mut DaemonState) -> bool;
+        type Claim = fn(&mut DaemonState, &DaemonContext) -> bool;
         let cases: [(&str, Claim); 2] = [
-            ("llm-command", |ds| claim_llm_command_session(ds).is_some()),
-            ("command mode", |ds| {
-                claim_command_mode_session(ds).is_some()
+            ("llm-command", |ds, cx| {
+                claim_llm_command_session(ds, cx).is_some()
+            }),
+            ("command mode", |ds, cx| {
+                claim_command_mode_session(ds, cx).is_some()
             }),
         ];
         for (name, claim) in cases {
+            let context = instruction_context("");
             let mut ds = state_with_new_dictation_after_cancel();
             let started_at = ds.recording_started_at;
 
-            assert!(!claim(&mut ds), "{name}");
+            assert!(!claim(&mut ds, &context), "{name}");
 
             assert_eq!(ds.state_machine.state(), State::Recording, "{name}");
+            assert_eq!(context.state_tx.raw(), State::Idle, "{name}");
             assert_eq!(ds.recording_window_id.as_deref(), Some("0xnew"), "{name}");
             assert_eq!(ds.recording_started_at, started_at, "{name}");
             assert_eq!(ds.session_language.as_deref(), Some("pl"), "{name}");
@@ -1200,9 +1218,10 @@ mod tests {
 
     /// The success half of the llm-command claim helper: an uncancelled
     /// stop claims the context, hands back this session's window id and
-    /// start time, clears those fields, and enters Transcribing.
+    /// start time, clears those fields, enters Transcribing and publishes it.
     #[test]
     fn llm_command_claim_takes_own_session_state_on_success() {
+        let context = instruction_context("");
         let mut ds = DaemonState::new();
         ds.state_machine.transition(Action::Toggle).unwrap();
         ds.llm_command = Some(LlmCommandContext {
@@ -1214,12 +1233,13 @@ mod tests {
         ds.recording_started_at = Some(std::time::Instant::now());
 
         let (ctx, window_id, started_at) =
-            claim_llm_command_session(&mut ds).expect("live session must be claimed");
+            claim_llm_command_session(&mut ds, &context).expect("live session must be claimed");
 
         assert_eq!(ctx.name, "german");
         assert_eq!(window_id.as_deref(), Some("0xmine"));
         assert!(started_at.is_some());
         assert_eq!(ds.state_machine.state(), State::Transcribing);
+        assert_eq!(context.state_tx.raw(), State::Transcribing);
         assert!(ds.llm_command.is_none());
         assert!(ds.recording_window_id.is_none());
         assert!(ds.recording_started_at.is_none());
@@ -1228,10 +1248,11 @@ mod tests {
     /// The success half of the command-mode claim helper: an uncancelled stop
     /// claims the context (consuming the slot), hands back this session's
     /// start time — the history entry a terminal-refused multi-line result
-    /// falls back to needs the duration — clears that field, and enters
-    /// Transcribing.
+    /// falls back to needs the duration — clears that field, enters
+    /// Transcribing and publishes it.
     #[test]
     fn command_mode_claim_takes_own_session_state_on_success() {
+        let context = instruction_context("");
         let mut ds = DaemonState::new();
         ds.state_machine.transition(Action::Toggle).unwrap();
         ds.command_mode = Some(CommandModeContext {
@@ -1241,11 +1262,12 @@ mod tests {
         ds.recording_started_at = Some(std::time::Instant::now());
 
         let (ctx, started_at) =
-            claim_command_mode_session(&mut ds).expect("live session must be claimed");
+            claim_command_mode_session(&mut ds, &context).expect("live session must be claimed");
 
         assert_eq!(ctx.selected_text, "selected");
         assert!(started_at.is_some());
         assert_eq!(ds.state_machine.state(), State::Transcribing);
+        assert_eq!(context.state_tx.raw(), State::Transcribing);
         assert!(ds.command_mode.is_none());
         assert!(ds.recording_started_at.is_none());
     }
@@ -1378,8 +1400,9 @@ mod tests {
         // The command background wakes later (its audio channel closed on
         // the toggle-stop's capture take) and must bail cleanly: slot gone,
         // machine no longer in Recording, nothing mutated.
-        assert!(claim_command_mode_session(&mut ds).is_none());
-        assert!(claim_llm_command_session(&mut ds).is_none());
+        let context = instruction_context("");
+        assert!(claim_command_mode_session(&mut ds, &context).is_none());
+        assert!(claim_llm_command_session(&mut ds, &context).is_none());
         assert_eq!(ds.state_machine.state(), State::Transcribing);
     }
 

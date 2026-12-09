@@ -1,5 +1,12 @@
 //! X11 override-redirect overlay backend.
+//!
+//! Idle costs nothing. While the pill is shown or animating it redraws every
+//! [`FRAME_MS`]. Once it is idle the window is unmapped and the thread sleeps
+//! in `poll` on the X socket and on a wake socket the state forwarder writes
+//! a byte to per change.
 
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -21,6 +28,7 @@ use x11rb::wrapper::ConnectionExt as X11WrapperConnectionExt;
 
 use crate::{OverlayConfig, OverlayHAlign, OverlayPosition, State};
 
+use super::agent_wayland::{drain, wait};
 use super::palette::Palette;
 use super::render::{OverlayRenderer, EDGE_MARGIN, FRAME_MS};
 use super::service::OverlayError;
@@ -28,8 +36,10 @@ use super::service::OverlayError;
 pub(super) fn run_x11_overlay(
     state_rx: mpsc::Receiver<State>,
     level_rx: mpsc::Receiver<f32>,
+    wake: UnixStream,
     config: OverlayConfig,
 ) -> Result<(), OverlayError> {
+    wake.set_nonblocking(true)?;
     let width = config.clamped_width() as u16;
     let height = config.clamped_height() as u16;
     let theme = Palette::from_config(&config);
@@ -89,9 +99,10 @@ pub(super) fn run_x11_overlay(
     info!("recording X11 overlay started");
     loop {
         // Drain the event queue. Redraws are time-driven (the loop below
-        // pushes a frame every `FRAME_MS`), so we don't react to `Expose`
-        // explicitly — we just consume events so the protocol stream
-        // stays well-formed.
+        // pushes a frame every `FRAME_MS` while the pill is shown), so we
+        // don't react to `Expose` explicitly — we just consume events so the
+        // protocol stream stays well-formed. An idle pill is unmapped and
+        // gets no `Expose`.
         while conn.poll_for_event()?.is_some() {}
 
         renderer.draw_frame();
@@ -106,7 +117,14 @@ pub(super) fn run_x11_overlay(
                 mapped = false;
                 last_shape.clear();
             }
-            std::thread::sleep(Duration::from_millis(FRAME_MS));
+            // Still animating (the start of a spawn, the end of a despawn):
+            // keep the pace.
+            // Idle, with the despawn finished: sleep until the state changes.
+            if renderer.is_active() {
+                std::thread::sleep(Duration::from_millis(FRAME_MS));
+            } else if !wait_for_wake(&conn, &wake)? {
+                break;
+            }
             continue;
         }
 
@@ -156,6 +174,17 @@ pub(super) fn run_x11_overlay(
         let _ = conn.flush();
     }
     Ok(())
+}
+
+/// Block until the wake socket or the X socket can be read. `false` once the
+/// state forwarder is gone. Events the X library already buffered would not
+/// wake `poll`, so they are drained first; the next pass drains the rest,
+/// and a lost server surfaces there as an error.
+fn wait_for_wake(conn: &RustConnection, wake: &UnixStream) -> Result<bool, OverlayError> {
+    while conn.poll_for_event()?.is_some() {}
+    let (_, wake_ready) = wait(conn.stream().as_fd(), wake.as_fd(), None)?;
+    // The state is taken by the next pass; the bytes only woke the loop.
+    Ok(!wake_ready || drain(wake)?)
 }
 
 #[derive(Clone, Copy)]
