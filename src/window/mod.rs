@@ -57,19 +57,14 @@ impl WindowTracker for NoopTracker {
 /// Auto-detect the compositor and return the appropriate `WindowTracker`.
 ///
 /// Detection order:
-/// 1. `$UMBRIEL_SOCKET` → Umbriel
-/// 2. `$HYPRLAND_INSTANCE_SIGNATURE` → Hyprland
-/// 3. `$NIRI_SOCKET` → Niri
-/// 4. `$SWAYSOCK` → Sway
+/// 1. `$HYPRLAND_INSTANCE_SIGNATURE` → Hyprland
+/// 2. `$NIRI_SOCKET` → Niri
+/// 3. `$SWAYSOCK` → Sway
+/// 4. `$UMBRIEL_SOCKET` → Umbriel
 /// 5. `$XDG_SESSION_TYPE == x11` → X11
 /// 6. `$XDG_CURRENT_DESKTOP` contains gnome or kde → DbusTracker
 /// 7. Fallback → NoopTracker
 pub fn detect_tracker() -> Box<dyn WindowTracker> {
-    if std::env::var_os("UMBRIEL_SOCKET").is_some_and(|path| !path.is_empty()) {
-        info!("detected Umbriel compositor for window tracking");
-        return Box::new(umbriel::UmbrielTracker);
-    }
-
     if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() {
         info!("detected Hyprland compositor for window tracking");
         return Box::new(hyprland::HyprlandTracker::new());
@@ -83,6 +78,11 @@ pub fn detect_tracker() -> Box<dyn WindowTracker> {
     if std::env::var("SWAYSOCK").is_ok() {
         info!("detected Sway compositor for window tracking");
         return Box::new(sway::SwayTracker::new());
+    }
+
+    if std::env::var_os("UMBRIEL_SOCKET").is_some_and(|path| !path.is_empty()) {
+        info!("detected Umbriel compositor for window tracking");
+        return Box::new(umbriel::UmbrielTracker);
     }
 
     if std::env::var("XDG_SESSION_TYPE")
