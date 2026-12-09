@@ -723,6 +723,20 @@ mod tests {
                 r#"{"cmd":"hold","action":"start"}"#,
             ),
             (
+                "hold stop",
+                Command::Hold {
+                    action: HoldAction::Stop,
+                },
+                r#"{"cmd":"hold","action":"stop"}"#,
+            ),
+            (
+                "hold cancel",
+                Command::Hold {
+                    action: HoldAction::Cancel,
+                },
+                r#"{"cmd":"hold","action":"cancel"}"#,
+            ),
+            (
                 "toggle",
                 Command::Toggle { language: None },
                 r#"{"cmd":"toggle"}"#,
