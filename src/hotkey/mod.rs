@@ -155,10 +155,10 @@ pub async fn start_hotkey_listener(
     }
 }
 
-/// Build the dispatch table: every set `[hotkeys]` field, every
-/// `[[llm_commands]]` entry's `hotkey` and optional `set_hotkey`, and every
-/// usable `[[agents]]` entry's `hotkey` (a voice turn) and
-/// `new_session_hotkey` (one in a fresh session). Invalid specs are
+/// Build the dispatch table: every set `[hotkeys]` field but `hold`
+/// ([`build_hold`]), every `[[llm_commands]]` entry's `hotkey` and optional
+/// `set_hotkey`, and every usable `[[agents]]` entry's `hotkey` (a voice
+/// turn) and `new_session_hotkey` (one in a fresh session). Invalid specs are
 /// warned about and skipped, so one bad combo never disables the rest.
 ///
 /// Split out of [`start_hotkey_listener`] — which needs real input devices and
@@ -173,7 +173,7 @@ fn build_actions(
 ) -> Vec<HotkeyAction> {
     let mut actions = Vec::new();
 
-    // Every field of `HotkeyConfig` must appear in this table.
+    // Every field of `HotkeyConfig` but `hold` must appear in this table.
     let fixed = [
         ("toggle", &config.toggle, Command::Toggle { language: None }),
         ("cancel", &config.cancel, Command::Cancel),
