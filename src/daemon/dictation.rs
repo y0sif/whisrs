@@ -180,7 +180,12 @@ async fn toggle(
                     language: session_language.clone(),
                     notify: context.notify,
                     overlay_enabled: context.overlay_enabled,
-                    silence_timeout_ms: context.config.general.silence_timeout_ms,
+                    // A hold ends on its release, not on a pause.
+                    silence_timeout_ms: if hold == Some(HoldAction::Start) {
+                        0
+                    } else {
+                        context.config.general.silence_timeout_ms
+                    },
                     filler_enabled: context.config.general.remove_filler_words,
                     filler_words: context.config.general.filler_words.clone(),
                     replacements: context.config.replacements.clone(),
@@ -844,6 +849,8 @@ mod tests {
         let context = hold_context();
         for (what, steps, expected) in rows {
             let ds = Arc::new(Mutex::new(DaemonState::new()));
+            // The recording's cancel flag: set by a cancel, never by a stop.
+            let mut cancel_flag = Arc::new(AtomicBool::new(false));
             for &step in steps {
                 match step {
                     Recording { hold } => {
@@ -853,14 +860,37 @@ mod tests {
                         if hold {
                             ds.hold_session = ds.recording_started_at;
                         }
+                        cancel_flag = Arc::new(AtomicBool::new(false));
+                        ds.streaming_cancel = Some(Arc::clone(&cancel_flag));
                     }
                     Hold(action) => {
+                        let before = ds.lock().await.state_machine.state();
+                        let idle = before == State::Idle;
                         let response =
                             handle_hold(Arc::clone(&ds), Arc::clone(&context), action).await;
                         if action == Start {
                             assert!(
                                 matches!(response, Response::Error { .. }),
                                 "{what}: a start while recording is refused, got {response:?}"
+                            );
+                        } else if idle {
+                            // Not only the state: with no mic a start would
+                            // fail back to idle too.
+                            assert!(
+                                matches!(response, Response::Ok { state: State::Idle }),
+                                "{what}: {action:?} with nothing recording starts nothing, \
+                                 got {response:?}"
+                            );
+                        }
+                        if action != Start {
+                            let ds = ds.lock().await;
+                            assert_eq!(ds.hold_session, None, "{what}: {action:?} ends the claim");
+                            let ended = before == State::Recording
+                                && ds.state_machine.state() != State::Recording;
+                            assert_eq!(
+                                cancel_flag.load(Ordering::SeqCst),
+                                ended && action == Cancel,
+                                "{what}: {action:?} transcribes or discards"
                             );
                         }
                     }

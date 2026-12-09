@@ -130,7 +130,9 @@ pub async fn start_hotkey_listener(
                             )
                         })
                         .collect();
-                    let hold = hold.clone().map(HoldMachine::new);
+                    let hold = hold
+                        .clone()
+                        .map(|binding| HoldMachine::new(binding, &hold::HOLD_KEY_DOWN));
                     let tx = cmd_tx.clone();
                     listeners.insert(
                         node,
@@ -191,10 +193,10 @@ pub async fn start_hotkey_listener(
     }
 }
 
-/// Build the dispatch table: every set `[hotkeys]` field, every
-/// `[[llm_commands]]` entry's `hotkey` and optional `set_hotkey`, and every
-/// usable `[[agents]]` entry's `hotkey` (a voice turn) and
-/// `new_session_hotkey` (one in a fresh session). Invalid specs are
+/// Build the dispatch table: every set `[hotkeys]` field but `hold`
+/// ([`build_hold`]), every `[[llm_commands]]` entry's `hotkey` and optional
+/// `set_hotkey`, and every usable `[[agents]]` entry's `hotkey` (a voice
+/// turn) and `new_session_hotkey` (one in a fresh session). Invalid specs are
 /// warned about and skipped, so one bad combo never disables the rest.
 ///
 /// Split out of [`start_hotkey_listener`] — which needs real input devices and
@@ -209,7 +211,7 @@ fn build_actions(
 ) -> Vec<HotkeyAction> {
     let mut actions = Vec::new();
 
-    // Every field of `HotkeyConfig` must appear in this table.
+    // Every field of `HotkeyConfig` but `hold` must appear in this table.
     let fixed = [
         ("toggle", &config.toggle, Command::Toggle { language: None }),
         ("cancel", &config.cancel, Command::Cancel),
@@ -309,6 +311,12 @@ fn build_actions(
     }
 
     actions
+}
+
+/// Whether a `[hotkeys] hold` trigger is down on some device now. The
+/// daemon drops a hold start that waited in its queue past this.
+pub fn hold_key_down() -> bool {
+    hold::HOLD_KEY_DOWN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// `[hotkeys] hold`, the push-to-talk binding. An invalid one is warned
@@ -1003,5 +1011,54 @@ mod tests {
         assert!(is_event_node(Path::new("/dev/input/event12")));
         assert!(!is_event_node(Path::new("/dev/input/mice")));
         assert!(!is_event_node(Path::new("/dev/input/by-id")));
+    }
+
+    /// A listener dropped mid-hold (the rescan aborts it when its device
+    /// goes away) ends the hold, so no dictation waits for a release that
+    /// never comes.
+    #[tokio::test]
+    async fn a_listener_dropped_mid_hold_ends_the_hold() {
+        let rows = [
+            (
+                "held 1 s: stop",
+                Some(Duration::from_secs(1)),
+                Some(HoldAction::Stop),
+            ),
+            (
+                "just pressed: cancel",
+                Some(Duration::ZERO),
+                Some(HoldAction::Cancel),
+            ),
+            ("nothing held: nothing sent", None, None),
+        ];
+        for (what, held_for, expected) in rows {
+            let binding = parse_hotkey("ScrollLock").unwrap();
+            let trigger = binding.trigger;
+            let key_down = Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+            let mut machine = HoldMachine::new(binding, key_down);
+            if let Some(held_for) = held_for {
+                machine.press(
+                    trigger,
+                    &HashSet::from([trigger]),
+                    Instant::now() - held_for,
+                );
+            }
+            let (tx, mut rx) = mpsc::channel(1);
+            let hold = EndHoldOnDrop { machine, tx };
+            let listener = tokio::spawn(async move {
+                let _hold = hold;
+                std::future::pending::<()>().await;
+            });
+            listener.abort();
+            let _ = listener.await;
+            // Every sender is gone once the guard's send is done, so this
+            // returns `None` when nothing was sent.
+            let sent = match rx.recv().await {
+                Some(Command::Hold { action }) => Some(action),
+                Some(other) => panic!("{what}: sent {other:?}"),
+                None => None,
+            };
+            assert_eq!(sent, expected, "{what}");
+        }
     }
 }

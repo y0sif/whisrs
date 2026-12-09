@@ -123,7 +123,7 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         language: Option<String>,
     },
-    /// Push-to-talk (`[hotkeys] hold`, `caps_lock_hold`): `start` begins a
+    /// Push-to-talk (`[hotkeys] hold`, `whisrs hold`): `start` begins a
     /// dictation from idle, as `toggle` does; `stop` (transcribe) and
     /// `cancel` end only a dictation a `start` began, so a release never
     /// starts a recording, and never ends one another command began.
@@ -144,7 +144,7 @@ pub enum Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HoldAction {
-    /// The hold key went down (or was held long enough): start dictating.
+    /// The hold key went down: start dictating.
     Start,
     /// The hold key was released: stop and transcribe.
     Stop,
@@ -721,6 +721,20 @@ mod tests {
                     action: HoldAction::Start,
                 },
                 r#"{"cmd":"hold","action":"start"}"#,
+            ),
+            (
+                "hold stop",
+                Command::Hold {
+                    action: HoldAction::Stop,
+                },
+                r#"{"cmd":"hold","action":"stop"}"#,
+            ),
+            (
+                "hold cancel",
+                Command::Hold {
+                    action: HoldAction::Cancel,
+                },
+                r#"{"cmd":"hold","action":"cancel"}"#,
             ),
             (
                 "toggle",

@@ -202,6 +202,19 @@ async fn main() -> Result<()> {
                     }
                     continue;
                 }
+                // A hold start waits here while an earlier dictation is
+                // transcribing; once its key is up it would only open the
+                // mic after the release.
+                if matches!(
+                    cmd,
+                    Command::Hold {
+                        action: whisrs::HoldAction::Start
+                    }
+                ) && !whisrs::hotkey::hold_key_down()
+                {
+                    info!("hold: start dropped, its key was released while it waited");
+                    continue;
+                }
                 // A recording start can spend seconds opening devices; run it
                 // aside so a dictation hotkey pressed meanwhile is not held
                 // behind it. Recordings never touch the dictation state, so
