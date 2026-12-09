@@ -916,4 +916,52 @@ mod tests {
         assert!(!is_event_node(Path::new("/dev/input/mice")));
         assert!(!is_event_node(Path::new("/dev/input/by-id")));
     }
+
+    /// A listener dropped mid-hold (the rescan aborts it when its device
+    /// goes away) ends the hold, so no dictation waits for a release that
+    /// never comes.
+    #[tokio::test]
+    async fn a_listener_dropped_mid_hold_ends_the_hold() {
+        let rows = [
+            (
+                "held 1 s: stop",
+                Some(Duration::from_secs(1)),
+                Some(HoldAction::Stop),
+            ),
+            (
+                "just pressed: cancel",
+                Some(Duration::ZERO),
+                Some(HoldAction::Cancel),
+            ),
+            ("nothing held: nothing sent", None, None),
+        ];
+        for (what, held_for, expected) in rows {
+            let binding = parse_hotkey("ScrollLock").unwrap();
+            let trigger = binding.trigger;
+            let mut machine = HoldMachine::new(binding);
+            if let Some(held_for) = held_for {
+                machine.press(
+                    trigger,
+                    &HashSet::from([trigger]),
+                    Instant::now() - held_for,
+                );
+            }
+            let (tx, mut rx) = mpsc::channel(1);
+            let hold = EndHoldOnDrop { machine, tx };
+            let listener = tokio::spawn(async move {
+                let _hold = hold;
+                std::future::pending::<()>().await;
+            });
+            listener.abort();
+            let _ = listener.await;
+            // Every sender is gone once the guard's send is done, so this
+            // returns `None` when nothing was sent.
+            let sent = match rx.recv().await {
+                Some(Command::Hold { action }) => Some(action),
+                Some(other) => panic!("{what}: sent {other:?}"),
+                None => None,
+            };
+            assert_eq!(sent, expected, "{what}");
+        }
+    }
 }

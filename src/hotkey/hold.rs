@@ -177,6 +177,16 @@ mod tests {
                 vec![Start, Cancel],
             ),
             (
+                "the first key past the button codes (KEY_OK) is a shortcut",
+                "ScrollLock",
+                vec![
+                    Press(SCROLL, 0),
+                    Press(Key::KEY_OK, 500),
+                    Release(SCROLL, 900),
+                ],
+                vec![Start, Cancel],
+            ),
+            (
                 "a click while held is not",
                 "ScrollLock",
                 vec![
