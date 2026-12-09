@@ -196,11 +196,9 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         // Sequenced by the batcher awaiting each sink call, so a plain
         // atomic is enough to carry the flag into the 'static sink futures.
         let focused = Arc::new(AtomicBool::new(false));
-        // Whether the target is a terminal, resolved at most once per session
-        // and only when a delta first holds a line break to fold or pastes,
-        // so a session with neither never reads the window class (see
-        // `fold_line_breaks_at_terminal`).
-        let at_terminal = Arc::new(std::sync::OnceLock::<bool>::new());
+        // Whether the target is a terminal, for the fold and for the typing's
+        // paste keys (see `StreamingTerminal`).
+        let at_terminal = Arc::new(StreamingTerminal::default());
         let terminal_classes = Arc::new(terminal_classes);
         let full_text = run_typing_batcher(
             text_rx,
@@ -235,18 +233,19 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                         // Asked by the fold for a delta with a line break, and
                         // by the typing at its first paste of a character the
                         // layout lacks, so a delta with neither reads nothing.
-                        let at_terminal = move || {
-                            *at_terminal.get_or_init(|| {
-                                is_terminal_window(
-                                    tracker.get_focused_window_class().as_deref(),
-                                    &terminal_classes,
-                                )
-                            })
+                        let read_class = move || {
+                            is_terminal_window(
+                                tracker.get_focused_window_class().as_deref(),
+                                &terminal_classes,
+                            )
                         };
-                        if let Some(folded) = owned(fold_line_breaks_at_terminal(
-                            &text_to_type,
-                            at_terminal.clone(),
-                        )) {
+                        let fold_read = read_class.clone();
+                        let fold_terminal = Arc::clone(&at_terminal);
+                        if let Some(folded) =
+                            owned(fold_line_breaks_at_terminal(&text_to_type, move || {
+                                fold_terminal.for_fold(fold_read)
+                            }))
+                        {
                             warn!(
                                 "folded line breaks in dictation: the focused window is a terminal"
                             );
@@ -262,7 +261,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                         match tokio::task::spawn_blocking(move || {
                             deliver_streaming_delta(
                                 &delta,
-                                at_terminal,
+                                move || at_terminal.for_paste(read_class),
                                 keys,
                                 &cancel,
                                 &modifier_waits,
@@ -1477,6 +1476,31 @@ pub(crate) async fn process_recording_batch(
     Ok(outcome)
 }
 
+/// Whether a streaming session's target is a terminal. The line-break fold
+/// reads the window class at the first delta with a line break and keeps that
+/// answer for the session. The typing's paste keys reuse the fold's answer
+/// when there is one, else read the class once for themselves; that read never
+/// decides a later fold, so a paste before the first line break cannot carry
+/// an earlier window's answer into it.
+#[derive(Default)]
+struct StreamingTerminal {
+    fold: std::sync::OnceLock<bool>,
+    paste: std::sync::OnceLock<bool>,
+}
+
+impl StreamingTerminal {
+    fn for_fold(&self, read: impl FnOnce() -> bool) -> bool {
+        *self.fold.get_or_init(read)
+    }
+
+    fn for_paste(&self, read: impl FnOnce() -> bool) -> bool {
+        match self.fold.get() {
+            Some(&terminal) => terminal,
+            None => *self.paste.get_or_init(read),
+        }
+    }
+}
+
 /// The new text when a `Cow`-returning filter changed something, else `None`,
 /// so the caller can overwrite the very string the filter borrowed.
 fn owned(text: Cow<'_, str>) -> Option<String> {
@@ -1688,6 +1712,54 @@ pub(crate) mod tests {
                 "{name}: the keyterms (command mode must not leak the dictation vocabulary)"
             );
             assert_eq!(built.prompt.is_some(), want_prompt, "{name}: the prompt");
+        }
+    }
+
+    /// A streaming session reads the window class at most once for the fold
+    /// and once for the paste keys. The fold reads at its first line break even
+    /// after a paste has read: focus may have moved to a terminal since. A
+    /// paste reuses the fold's answer.
+    #[test]
+    fn streaming_folds_by_its_own_read_and_pastes_reuse_it() {
+        use std::cell::Cell;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Ask {
+            Fold,
+            Paste,
+        }
+        use Ask::{Fold, Paste};
+        // (asks, each with whether the focused window is a terminal when
+        // asked; the answers; how many class reads)
+        let rows: [(&[(Ask, bool)], &[bool], usize); 5] = [
+            (&[(Paste, false), (Fold, true)], &[false, true], 2),
+            (&[(Fold, true), (Paste, false)], &[true, true], 1),
+            (&[(Fold, false), (Fold, true)], &[false, false], 1),
+            (&[(Paste, true), (Paste, false)], &[true, true], 1),
+            (
+                &[(Paste, true), (Fold, true), (Paste, false)],
+                &[true, true, true],
+                2,
+            ),
+        ];
+        for (asks, want, want_reads) in rows {
+            let session = StreamingTerminal::default();
+            let reads = Cell::new(0);
+            let answers: Vec<bool> = asks
+                .iter()
+                .map(|&(ask, focused_is_terminal)| {
+                    let read = || {
+                        reads.set(reads.get() + 1);
+                        focused_is_terminal
+                    };
+                    match ask {
+                        Fold => session.for_fold(read),
+                        Paste => session.for_paste(read),
+                    }
+                })
+                .collect();
+            assert_eq!(answers, want, "{asks:?}");
+            assert_eq!(reads.get(), want_reads, "{asks:?}: class reads");
         }
     }
 
