@@ -205,6 +205,8 @@ pub(crate) struct KeystrokeSettings {
     pub(crate) key_delay: std::time::Duration,
     /// `[input] backend`.
     pub(crate) backend: InjectorBackend,
+    /// `[input] xtest_spare_keycodes`.
+    pub(crate) spare_keycodes: bool,
     /// `[input] modifier_wait_ms`: the cap on each wait for held physical
     /// modifiers in a batch or command-mode keystroke request, checked
     /// before every key. Zero means don't wait: a held modifier sends
@@ -219,6 +221,7 @@ impl KeystrokeSettings {
         Self {
             key_delay: std::time::Duration::from_millis(input.key_delay_ms),
             backend: input.backend,
+            spare_keycodes: input.xtest_spare_keycodes,
             modifier_wait: std::time::Duration::from_millis(input.modifier_wait_ms),
         }
     }
@@ -551,7 +554,10 @@ fn with_persistent_keyboard<T>(
     ) -> Result<T>,
 ) -> Result<Option<T>> {
     let KeystrokeSettings {
-        key_delay, backend, ..
+        key_delay,
+        backend,
+        spare_keycodes,
+        ..
     } = keys;
     let keyboard_slot = KEYBOARD.get_or_init(|| StdMutex::new(None));
     let mut keyboard_guard = keyboard_slot
@@ -564,7 +570,10 @@ fn with_persistent_keyboard<T>(
         // we don't want every error-recovery to stall the user's typing
         // path for 1s.
         *keyboard_guard = Some(new_keyboard(
-            key_delay, /* prewarm = */ false, backend,
+            key_delay,
+            /* prewarm = */ false,
+            backend,
+            spare_keycodes,
         )?);
     }
 
@@ -1049,7 +1058,11 @@ fn clear_line_and_inject_with_clipboard(
     )
 }
 
-pub(crate) fn warm_keyboard(key_delay: std::time::Duration, backend: InjectorBackend) {
+pub(crate) fn warm_keyboard(
+    key_delay: std::time::Duration,
+    backend: InjectorBackend,
+    spare_keycodes: bool,
+) {
     let keyboard_slot = KEYBOARD.get_or_init(|| StdMutex::new(None));
     let Ok(mut keyboard_guard) = keyboard_slot.lock() else {
         warn!("failed to initialize virtual keyboard: keyboard mutex poisoned");
@@ -1062,7 +1075,12 @@ pub(crate) fn warm_keyboard(key_delay: std::time::Duration, backend: InjectorBac
 
     // Startup path: long settle delay so X11 has time to process
     // MappingNotify and attach the device keymap before the first key.
-    match new_keyboard(key_delay, /* prewarm = */ true, backend) {
+    match new_keyboard(
+        key_delay,
+        /* prewarm = */ true,
+        backend,
+        spare_keycodes,
+    ) {
         Ok(kb) => {
             *keyboard_guard = Some(kb);
             info!("virtual keyboard initialized");
@@ -1105,14 +1123,16 @@ fn new_uinput_keyboard(
 /// `Auto` prefers the layout-independent Wayland virtual keyboard when a
 /// Wayland session is detected, falling back to uinput when the compositor
 /// lacks `zwp_virtual_keyboard_v1`. XTEST is never picked by `Auto`: it is
-/// opt-in (`backend = "xtest"`) and refuses to start when the X server's
-/// XTEST keyboard has a different layout than the detected one. `prewarm`
-/// only affects the uinput path (the Wayland backend ships its own keymap
-/// and XTEST creates no device, so no settle delay is needed).
+/// opt-in (`backend = "xtest"`) and refuses to start on Xwayland and when
+/// an XKB option moved Shift or Ctrl. `prewarm` only affects the uinput
+/// path (the Wayland backend ships its own keymap and XTEST creates no
+/// device, so no settle delay is needed).
+/// `spare_keycodes` only affects XTEST.
 fn new_keyboard(
     key_delay: std::time::Duration,
     prewarm: bool,
     backend: InjectorBackend,
+    spare_keycodes: bool,
 ) -> Result<Box<dyn xkb_type::KeyInjector>> {
     match backend {
         InjectorBackend::Uinput => new_uinput_keyboard(key_delay, prewarm),
@@ -1122,8 +1142,9 @@ fn new_keyboard(
             Ok(Box::new(kb))
         }
         InjectorBackend::Xtest => {
-            let kb = xkb_type::Keyboard::new_xtest(key_delay)?;
-            info!("using X11 XTEST injection backend");
+            let mut kb = xkb_type::Keyboard::new_xtest(key_delay)?;
+            kb.set_spare_keycodes(spare_keycodes);
+            info!("using X11 XTEST injection backend (spare keycodes: {spare_keycodes})");
             Ok(Box::new(kb))
         }
         InjectorBackend::Auto => {
@@ -1991,6 +2012,7 @@ mod tests {
         KeystrokeSettings {
             key_delay: std::time::Duration::from_millis(1),
             backend: InjectorBackend::Uinput,
+            spare_keycodes: false,
             modifier_wait,
         }
     }
