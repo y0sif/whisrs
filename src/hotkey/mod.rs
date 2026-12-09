@@ -275,6 +275,12 @@ fn build_actions(
     actions
 }
 
+/// Whether a `[hotkeys] hold` trigger is down on some device now. The
+/// daemon drops a hold start that waited in its queue past this.
+pub fn hold_key_down() -> bool {
+    hold::HOLD_KEY_DOWN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// `[hotkeys] hold`, the push-to-talk binding. An invalid one is warned
 /// about and skipped, as other bindings are.
 fn build_hold(config: &HotkeyConfig) -> Option<HotkeyBinding> {
