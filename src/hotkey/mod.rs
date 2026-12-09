@@ -108,7 +108,9 @@ pub async fn start_hotkey_listener(
                             )
                         })
                         .collect();
-                    let hold = hold.clone().map(HoldMachine::new);
+                    let hold = hold
+                        .clone()
+                        .map(|binding| HoldMachine::new(binding, &hold::HOLD_KEY_DOWN));
                     let tx = cmd_tx.clone();
                     listeners.insert(
                         node,
@@ -938,7 +940,8 @@ mod tests {
         for (what, held_for, expected) in rows {
             let binding = parse_hotkey("ScrollLock").unwrap();
             let trigger = binding.trigger;
-            let mut machine = HoldMachine::new(binding);
+            let key_down = Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+            let mut machine = HoldMachine::new(binding, key_down);
             if let Some(held_for) = held_for {
                 machine.press(
                     trigger,
