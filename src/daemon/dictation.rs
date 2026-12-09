@@ -180,7 +180,12 @@ async fn toggle(
                     language: session_language.clone(),
                     notify: context.notify,
                     overlay_enabled: context.overlay_enabled,
-                    silence_timeout_ms: context.config.general.silence_timeout_ms,
+                    // A hold ends on its release, not on a pause.
+                    silence_timeout_ms: if hold == Some(HoldAction::Start) {
+                        0
+                    } else {
+                        context.config.general.silence_timeout_ms
+                    },
                     filler_enabled: context.config.general.remove_filler_words,
                     filler_words: context.config.general.filler_words.clone(),
                     replacements: context.config.replacements.clone(),
