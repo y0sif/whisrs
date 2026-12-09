@@ -81,9 +81,8 @@ whisrs listen for its own global hotkeys in `[hotkeys]`, `[[llm_commands]]` and 
   not the characters of your layout.
 - A mouse button works as the key, alone (no modifiers): `MouseMiddle`, `MouseSide` and
   `MouseExtra` (the thumb buttons of most mice), `MouseForward`, `MouseBack`. Buttons are not
-  grabbed either: their own action still happens. The thumb buttons are the better choice,
-  since outside a browser (Back, Forward) they usually do nothing, while a middle click
-  pastes the selection on X11 and in many Wayland apps.
+  grabbed either, so pick a thumb button: outside a browser (Back, Forward) it usually does
+  nothing, while a middle click pastes the selection on X11 and in many Wayland apps.
 
 ### Push-to-talk
 
