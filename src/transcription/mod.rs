@@ -123,8 +123,8 @@ pub fn recording_phrase_silence_ms(configured: u64) -> u64 {
 /// (overloaded), or a server or gateway error (500, 502, 504, and
 /// Cloudflare's 520 to 524, such as a 524 origin timeout on a long upload).
 /// Cloud backends return it inside their `anyhow::Error` so a long job such
-/// as a recording can back off and resume ([`retry::retry_rate_limited`]),
-/// while dictation, which does not retry, shows the same message as before.
+/// as a recording can back off and resume ([`retry::retry_rate_limited`]);
+/// batch dictation waits out rate limits only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryableHttpError {
     pub status: u16,
@@ -186,9 +186,10 @@ pub(crate) fn http_error(
 }
 
 /// The HTTP status a failed request was answered with: from a
-/// [`RetryableHttpError`], an [`HttpStatusError`] or a refused websocket
-/// handshake anywhere in `err`'s chain. `None` when no server answered, and
-/// for a status that appears only in an error's text.
+/// [`RetryableHttpError`], an [`HttpStatusError`], a
+/// [`retry::RateLimitExhausted`] or a refused websocket handshake anywhere in
+/// `err`'s chain. `None` when no server answered, and for a status that
+/// appears only in an error's text.
 pub fn http_status(err: &anyhow::Error) -> Option<u16> {
     use tokio_tungstenite::tungstenite;
     err.chain().find_map(|cause| {
@@ -196,6 +197,9 @@ pub fn http_status(err: &anyhow::Error) -> Option<u16> {
             return Some(e.status);
         }
         if let Some(e) = cause.downcast_ref::<HttpStatusError>() {
+            return Some(e.status);
+        }
+        if let Some(e) = cause.downcast_ref::<retry::RateLimitExhausted>() {
             return Some(e.status);
         }
         match cause.downcast_ref::<tungstenite::Error>() {
@@ -627,6 +631,11 @@ mod tests {
             );
             assert_eq!(http_status(&err), Some(status), "{status}");
         }
+        let exhausted = anyhow::Error::from(retry::RateLimitExhausted {
+            status: 429,
+            message: "x".into(),
+        });
+        assert_eq!(http_status(&exhausted), Some(429), "retries ran out");
     }
     use super::*;
 

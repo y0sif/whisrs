@@ -6,8 +6,9 @@
 //! keyboard layout. On GNOME, a keyboard from [`Keyboard::new`] or
 //! [`Keyboard::new_prewarm`] types through `layout_control`, which picks the
 //! GNOME input source each run of the text needs and falls back to the
-//! detected keymap when it is unavailable. Explicit keymaps and XTEST always
-//! type with their own keymap.
+//! detected keymap when it is unavailable. Explicit keymaps always type with
+//! their own keymap; XTEST types with the X server's keymap in its active
+//! group (see the `xtest` module).
 
 use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
@@ -296,13 +297,17 @@ impl Keyboard {
     /// order, so nothing is dropped however fast they are sent: `key_delay`
     /// can be zero. Needs no `/dev/uinput` access and no settle delay.
     ///
+    /// Each character is typed on the key that gives it in the X server's
+    /// keymap and its active XKB group; one the group lacks is pasted, or,
+    /// with [`Keyboard::set_spare_keycodes`], typed on a spare keycode.
+    ///
     /// Fails on Xwayland (keys would only reach X11 clients) and when the
-    /// server's XTEST keyboard has a different layout than the detected one.
+    /// server's XTEST keyboard has Shift or Ctrl on another key.
     #[cfg(feature = "xtest")]
     pub fn new_xtest(key_delay: Duration) -> anyhow::Result<Self> {
         let layout = KeyboardLayout::detect();
-        let mut keymap = XkbKeymap::from_layout(&layout)?;
-        let sink = Sink::Xtest(Box::new(crate::xtest::XtestSink::connect(&mut keymap)?));
+        let keymap = XkbKeymap::from_layout(&layout)?;
+        let sink = Sink::Xtest(Box::new(crate::xtest::XtestSink::connect(layout)?));
         debug!("XTEST keyboard connected");
         Ok(Self {
             sink,
@@ -319,6 +324,17 @@ impl Keyboard {
 
     pub fn set_key_delay(&mut self, key_delay: Duration) {
         self.key_delay = key_delay;
+    }
+
+    /// On an XTEST keyboard ([`Keyboard::new_xtest`]), type a character the
+    /// active XKB group lacks by binding its keysym to a keycode the keymap
+    /// leaves empty, instead of pasting it. The binding is undone after the
+    /// text. Off by default; other keyboards ignore it.
+    #[cfg(feature = "xtest")]
+    pub fn set_spare_keycodes(&mut self, enabled: bool) {
+        if let Sink::Xtest(xtest) = &mut self.sink {
+            xtest.set_spare_keycodes(enabled);
+        }
     }
 
     /// Type `text` by injecting keystrokes through the virtual device.
@@ -348,6 +364,10 @@ impl Keyboard {
         text: &str,
         gate: &mut dyn FnMut(usize) -> ControlFlow<()>,
     ) -> anyhow::Result<Typed> {
+        #[cfg(feature = "xtest")]
+        if let Sink::Xtest(_) = self.sink {
+            return self.type_text_xtest(text, gate);
+        }
         if self.managed_layouts {
             if let Some(mut session) = crate::layout_control::prepare() {
                 let typed = session.type_text(text, gate, |map, range, gate| {
@@ -363,6 +383,71 @@ impl Keyboard {
         let steps = plan_steps(text, 0..text.len(), |ch| keymap.lookup(ch).copied());
         let level3 = self.keymap.level3_keycode();
         self.send_steps(text, steps, level3, gate)
+    }
+
+    /// The XTEST sink. Panics on another sink.
+    #[cfg(feature = "xtest")]
+    fn xtest(&mut self) -> &mut crate::xtest::XtestSink {
+        match &mut self.sink {
+            Sink::Xtest(xtest) => xtest,
+            Sink::Uinput(_) => unreachable!("not an XTEST keyboard"),
+        }
+    }
+
+    /// [`Keyboard::type_text_gated`] on XTEST: unlock Caps Lock, plan the
+    /// text for the server's keymap and active group, then bind the spare
+    /// keycodes of each stretch and send it. When the keymap changed before a
+    /// stretch, plan the rest again. The spare keycodes are unbound at the
+    /// end, after an error or a stop too, and Caps Lock is locked again if it
+    /// was; a failure to do either is only logged.
+    #[cfg(feature = "xtest")]
+    fn type_text_xtest(
+        &mut self,
+        text: &str,
+        gate: &mut dyn FnMut(usize) -> ControlFlow<()>,
+    ) -> anyhow::Result<Typed> {
+        use crate::xtest::{BindError, MAX_REPLANS};
+
+        let caps = self.xtest().unlock_caps()?;
+        let typed = (|| {
+            let mut start = 0;
+            for _ in 0..=MAX_REPLANS {
+                let plan = self.xtest().plan(text, start..text.len())?;
+                let mut changed_at = None;
+                for segment in plan.segments {
+                    match self.xtest().bind(&segment.bind) {
+                        Ok(()) => {}
+                        Err(BindError::KeymapChanged) => {
+                            changed_at = segment.steps.first().map(|(at, _)| *at);
+                            break;
+                        }
+                        Err(BindError::Failed(e)) => return Err(e),
+                    }
+                    let typed = self.send_steps(text, segment.steps, plan.level3, gate);
+                    self.xtest().mark_sent();
+                    if let Typed::StoppedAt(at) = typed? {
+                        return Ok(Typed::StoppedAt(at));
+                    }
+                }
+                match changed_at {
+                    Some(at) => {
+                        debug!("X keymap changed while typing; planning again from byte {at}");
+                        start = at;
+                    }
+                    None => return Ok(Typed::All),
+                }
+            }
+            anyhow::bail!("the X keymap kept changing while typing; stopped before byte {start}")
+        })();
+        // The text went out either way; a binding left behind is undone by
+        // the next connection.
+        if let Err(_e) = self.xtest().unbind_all() {
+            warn!("failed to unbind spare keycodes: {_e:#}");
+        }
+        if let Err(_e) = self.xtest().relock_caps(caps) {
+            warn!("failed to lock Caps Lock again: {_e:#}");
+        }
+        typed
     }
 
     /// Release the modifiers, send `steps` (planned over `text`) through

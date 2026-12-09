@@ -4386,7 +4386,7 @@ dependencies = [
 
 [[package]]
 name = "whisrs"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "asr-dedup",
@@ -4899,7 +4899,7 @@ checksum = "bec9e4a500ca8864c5b47b8b482a73d62e4237670e5b5f1d6b9e3cae50f28f2b"
 
 [[package]]
 name = "xkb-type"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "arboard",

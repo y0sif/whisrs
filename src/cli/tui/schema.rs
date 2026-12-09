@@ -794,6 +794,13 @@ const TYPING: &[Field] = &[
         "Only copy the text to the clipboard, never type it.",
     ),
     field(
+        "input.xtest_spare_keycodes",
+        "xtest spare keycodes",
+        Kind::Bool,
+        "With the xtest backend, type characters the active layout lacks on a spare key \
+         instead of pasting them.",
+    ),
+    field(
         "input.terminal_classes",
         "terminal classes",
         Kind::List {
@@ -1508,6 +1515,7 @@ mod tests {
                 paste: true,
                 clipboard_fallback: true,
                 clipboard_only: true,
+                xtest_spare_keycodes: true,
                 terminal_classes: vec!["kitty".into()],
             },
             deepgram: Some(DeepgramConfig {

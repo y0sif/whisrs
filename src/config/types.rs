@@ -790,8 +790,8 @@ fn default_vad() -> String {
 /// server, and a fast burst overflows it: the server drops the rest of the
 /// text. The opt-in XTEST backend sends keys straight to the X server
 /// instead, so nothing is dropped even at `key_delay_ms = 0`. `auto` never
-/// picks it. It refuses to start on Xwayland and when the X server's XTEST
-/// keyboard has a different layout than the detected one.
+/// picks it. It refuses to start on Xwayland and when an XKB option moved
+/// Shift or Ctrl.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum InjectorBackend {
@@ -804,8 +804,7 @@ pub enum InjectorBackend {
     /// Force `zwp_virtual_keyboard_v1` (errors at startup if unsupported).
     WaylandVk,
     /// Force the X11 XTEST extension (errors at startup without an X server,
-    /// on Xwayland, or when the XTEST keyboard types differently than the
-    /// detected layout, e.g. an XKB option moved Ctrl or Shift).
+    /// on Xwayland, or when an XKB option moved Shift or Ctrl).
     Xtest,
 }
 
@@ -928,6 +927,15 @@ pub struct InputConfig {
     /// become no-ops), so `whisrsd` never injects while this is set.
     #[serde(default)]
     pub clipboard_only: bool,
+    /// With `backend = "xtest"`, type a character the active XKB group
+    /// lacks (Latin while a Hebrew layout is active, or an emoji) on a
+    /// keycode the keymap leaves empty, bound to that character for the
+    /// length of the text, instead of pasting it through the clipboard.
+    /// Each binding is one keymap change, which every X client sees; they
+    /// are undone after the text. Off by default; other backends ignore it.
+    /// Applies when the keyboard is next created (daemon restart).
+    #[serde(default)]
+    pub xtest_spare_keycodes: bool,
     /// Extra window classes to treat as terminal emulators, checked alongside
     /// the built-in list. Empty by default.
     ///
@@ -964,6 +972,7 @@ impl Default for InputConfig {
             paste: false,
             clipboard_fallback: false,
             clipboard_only: false,
+            xtest_spare_keycodes: false,
             terminal_classes: Vec::new(),
         }
     }
