@@ -133,7 +133,7 @@ and copy and paste use the terminal's own shortcuts. In a terminal:
 
 With `clipboard_only = true`, only the copy shortcut applies. whisrs spots a terminal by the
 focused window's class, and focuses the window you started in again before typing. Both need
-the compositor to report the focused window, as Hyprland, Niri, Sway and X11 do; on GNOME and
+the compositor to report the focused window, as Hyprland, Niri, Sway, Umbriel and X11 do; on GNOME and
 KDE every window is an ordinary one, and text goes to the window focused when it is typed.
 
 `[input] terminal_classes` adds classes to the built-in list, such as an `st` build with

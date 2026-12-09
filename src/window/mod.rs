@@ -6,6 +6,7 @@ pub mod dbus;
 pub mod hyprland;
 pub mod niri;
 pub mod sway;
+pub mod umbriel;
 pub mod x11;
 
 use tracing::{info, warn};
@@ -21,7 +22,7 @@ pub trait WindowTracker: Send + Sync {
     /// Get the window class of the currently focused window (e.g. "Alacritty", "firefox").
     /// Returns `None` if the compositor does not support this query.
     ///
-    /// Implemented on Hyprland, Niri, Sway and X11. Returns `None` on KDE and
+    /// Implemented on Hyprland, Niri, Sway, Umbriel and X11. Returns `None` on KDE and
     /// GNOME (`DbusTracker`), neither of which exposes an unprivileged query
     /// for the focused window class: GNOME would need a Shell extension (#72),
     /// KDE the `org_kde_plasma_window_management` Wayland protocol (#127).
@@ -56,13 +57,19 @@ impl WindowTracker for NoopTracker {
 /// Auto-detect the compositor and return the appropriate `WindowTracker`.
 ///
 /// Detection order:
-/// 1. `$HYPRLAND_INSTANCE_SIGNATURE` → Hyprland
-/// 2. `$NIRI_SOCKET` → Niri
-/// 3. `$SWAYSOCK` → Sway
-/// 4. `$XDG_SESSION_TYPE == x11` → X11
-/// 5. `$XDG_CURRENT_DESKTOP` contains gnome or kde → DbusTracker
-/// 6. Fallback → NoopTracker
+/// 1. `$UMBRIEL_SOCKET` → Umbriel
+/// 2. `$HYPRLAND_INSTANCE_SIGNATURE` → Hyprland
+/// 3. `$NIRI_SOCKET` → Niri
+/// 4. `$SWAYSOCK` → Sway
+/// 5. `$XDG_SESSION_TYPE == x11` → X11
+/// 6. `$XDG_CURRENT_DESKTOP` contains gnome or kde → DbusTracker
+/// 7. Fallback → NoopTracker
 pub fn detect_tracker() -> Box<dyn WindowTracker> {
+    if std::env::var_os("UMBRIEL_SOCKET").is_some_and(|path| !path.is_empty()) {
+        info!("detected Umbriel compositor for window tracking");
+        return Box::new(umbriel::UmbrielTracker);
+    }
+
     if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() {
         info!("detected Hyprland compositor for window tracking");
         return Box::new(hyprland::HyprlandTracker::new());
