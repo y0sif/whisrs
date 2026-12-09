@@ -64,6 +64,9 @@ enum Sink {
     /// The X server via XTEST: events are queued on the X connection.
     #[cfg(feature = "xtest")]
     Xtest(Box<crate::xtest::XtestSink>),
+    /// Tests: every (code, pressed) event, in order.
+    #[cfg(test)]
+    Recorder(Vec<(u16, bool)>),
 }
 
 impl Sink {
@@ -75,6 +78,8 @@ impl Sink {
             }
             #[cfg(feature = "xtest")]
             Sink::Xtest(xtest) => xtest.key(code, pressed)?,
+            #[cfg(test)]
+            Sink::Recorder(events) => events.push((code, pressed)),
         }
         Ok(())
     }
@@ -85,6 +90,8 @@ impl Sink {
             Sink::Uinput(_) => Ok(()),
             #[cfg(feature = "xtest")]
             Sink::Xtest(xtest) => xtest.flush(),
+            #[cfg(test)]
+            Sink::Recorder(_) => Ok(()),
         }
     }
 
@@ -97,6 +104,8 @@ impl Sink {
             Sink::Uinput(_) => UINPUT_MIN_DELAY,
             #[cfg(feature = "xtest")]
             Sink::Xtest(_) => Duration::ZERO,
+            #[cfg(test)]
+            Sink::Recorder(_) => Duration::ZERO,
         }
     }
 
@@ -106,6 +115,8 @@ impl Sink {
             Sink::Uinput(_) => Ok(()),
             #[cfg(feature = "xtest")]
             Sink::Xtest(xtest) => xtest.sync(),
+            #[cfg(test)]
+            Sink::Recorder(_) => Ok(()),
         }
     }
 }
@@ -402,6 +413,8 @@ impl Keyboard {
         match &mut self.sink {
             Sink::Xtest(xtest) => xtest,
             Sink::Uinput(_) => unreachable!("not an XTEST keyboard"),
+            #[cfg(test)]
+            Sink::Recorder(_) => unreachable!("not an XTEST keyboard"),
         }
     }
 
@@ -868,25 +881,78 @@ mod tests {
     }
 
     /// The paste keys are Ctrl+V until set. A source that is set is asked at
-    /// the first paste only, and never when nothing is pasted.
+    /// the first paste the gate lets through, and its keys serve every later
+    /// paste of the text; it is never asked when nothing is pasted.
     #[test]
     fn paste_keys_are_asked_once_at_the_first_paste() {
-        let ctrl_v = [Key::KEY_LEFTCTRL, Key::KEY_V];
-        let ctrl_shift_v = [Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT, Key::KEY_V];
-        for pastes in [0, 1, 3] {
-            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let mut source = PasteKeySource::default();
-            assert_eq!(source.keys(), ctrl_v);
-            let counter = Arc::clone(&asked);
-            source.set(Box::new(move || {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                ctrl_shift_v.to_vec()
-            }));
-            for _ in 0..pastes {
-                assert_eq!(source.keys(), ctrl_shift_v);
+        use crate::KeyInjector;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const CTRL_V: &[Key] = &[Key::KEY_LEFTCTRL, Key::KEY_V];
+        const CTRL_SHIFT_V: &[Key] = &[Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT, Key::KEY_V];
+        // (text, whether paste keys are set, the offset the gate stops at,
+        // the keys of each paste, how often the source is asked)
+        let rows: [(&str, bool, Option<usize>, &[&[Key]], usize); 4] = [
+            ("a✓", false, None, &[CTRL_V], 0),
+            ("✓a✓", true, None, &[CTRL_SHIFT_V, CTRL_SHIFT_V], 1),
+            ("ab", true, None, &[], 0),
+            ("a✓", true, Some(1), &[], 0),
+        ];
+        for (text, set, stop_at, want, want_asked) in rows {
+            let keymap = XkbKeymap::from_layout(&KeyboardLayout {
+                layout: "us".into(),
+                variant: String::new(),
+            })
+            .unwrap();
+            let mut keyboard = Keyboard {
+                sink: Sink::Recorder(Vec::new()),
+                keymap,
+                clipboard: Arc::new(FakeClipboard(std::sync::Mutex::new(String::new()))),
+                key_delay: Duration::ZERO,
+                managed_layouts: false,
+                paste_keys: PasteKeySource::default(),
+            };
+            let asked = Arc::new(AtomicUsize::new(0));
+            if set {
+                let counter = Arc::clone(&asked);
+                KeyInjector::set_paste_keys(
+                    &mut keyboard,
+                    Box::new(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        CTRL_SHIFT_V.to_vec()
+                    }),
+                );
             }
-            let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(asked, pastes.min(1), "{pastes} pastes");
+            let mut gate = |at: usize| match stop_at {
+                Some(stop) if at >= stop => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            };
+            let typed = KeyInjector::type_text(&mut keyboard, text, &mut gate).unwrap();
+            assert_eq!(
+                typed,
+                stop_at.map_or(Typed::All, Typed::StoppedAt),
+                "{text:?}"
+            );
+            let Sink::Recorder(events) = &keyboard.sink else {
+                unreachable!()
+            };
+            // The keys held when V goes down: one entry per paste.
+            let mut held = Vec::new();
+            let mut pastes = Vec::new();
+            for &(code, pressed) in events {
+                let key = Key::new(code);
+                if pressed {
+                    held.push(key);
+                    if key == Key::KEY_V {
+                        pastes.push(held.clone());
+                    }
+                } else {
+                    held.retain(|&k| k != key);
+                }
+            }
+            let case = format!("{text:?} set = {set}, stop at {stop_at:?}");
+            assert_eq!(pastes, want, "{case}");
+            assert_eq!(asked.load(Ordering::SeqCst), want_asked, "{case}: asked");
         }
     }
 
