@@ -469,10 +469,7 @@ async fn handle_connection(
 }
 
 /// Whether `cmd` only reads: it changes no state, so there is nothing of its
-/// own to broadcast after it. A broadcast there could show sooner a
-/// transition that was not published (the command-mode and LLM-command
-/// claims), but nothing waits on that: the tray and the overlays catch up at
-/// the next publish, and the hooks and the reply queue are woken by changes.
+/// own to broadcast after it.
 fn is_read_only(cmd: &Command) -> bool {
     matches!(cmd, Command::Status | Command::Info | Command::Log { .. }) || is_recording_status(cmd)
 }
@@ -516,9 +513,9 @@ async fn handle_command(
         }
         // Never waits on a lock: a poll every 2 s would time out on each
         // dictation start (`handle_toggle` holds the lock through the mic
-        // open). Free, the lock gives the real state, unpublished claims
-        // included; held, the published one, and `busy`. `busy` also covers
-        // a held agent runtime and a recording start or stop in progress.
+        // open). Free, the lock gives the real state; held, the published
+        // one, which can lag it, and `busy`. `busy` also covers a held agent
+        // runtime and a recording start or stop in progress.
         Command::Info => {
             let (state, locked) = match daemon_state.try_lock() {
                 Ok(ds) => (ds.state_machine.state(), false),
@@ -796,8 +793,8 @@ mod tests {
         assert!(info.busy);
     }
 
-    /// With the lock free, `info` reads the state machine itself: a claim
-    /// that moved it without publishing shows, and nothing is busy.
+    /// With the lock free, `info` reads the state machine itself, not the
+    /// published state, and nothing is busy.
     #[tokio::test]
     async fn info_reads_an_unpublished_state_under_a_free_lock() {
         use whisrs::state::Action;
