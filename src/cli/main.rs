@@ -1188,7 +1188,7 @@ async fn request(cmd: Command) -> anyhow::Result<Response> {
 
 /// Whether a daemon older than this whisrs may not parse `cmd`: `speak-text`,
 /// `agent` and `agent-event` are new with agent mode, `info`, `recording
-/// delete`, `switch-profile` and `transcribe-recovery` after it.
+/// delete`, `switch-profile`, `transcribe-recovery` and `hold` after it.
 fn older_daemon_cannot_parse(cmd: &Command) -> bool {
     matches!(
         cmd,

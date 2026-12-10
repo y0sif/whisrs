@@ -82,12 +82,12 @@ whisrs listen for its own global hotkeys in `[hotkeys]`, `[[llm_commands]]` and 
 
 ### Push-to-talk
 
-`[hotkeys] hold = "ScrollLock"` dictates while its key is held: the press starts, the release
-stops and transcribes, and a pause does not stop it. A release within 300 ms cancels, and so
-does any other key pressed on the same keyboard meanwhile (a shortcut); only text a streaming
-backend typed already stays. It starts only from idle and ends only its own dictation. A
-compositor that runs commands on key press and release can do the same with
-`whisrs hold start` and `whisrs hold stop` (Hyprland `bindr`, sway `bindsym --release`).
+`[hotkeys] hold = "ScrollLock"` dictates while its key is held: the press starts, the release stops
+and transcribes, and a pause does not stop it. A release within 300 ms cancels, and so does any
+other key pressed on the same keyboard meanwhile (a shortcut); only text a streaming backend typed
+already stays. It starts only from idle and ends only its own dictation. Bound in a compositor to a
+key's press and release (Hyprland `bindr`, sway `bindsym --release`), `whisrs hold start` and
+`whisrs hold stop` start and stop it with no tap or shortcut cancel; `whisrs hold cancel` cancels.
 
 ## Typing
 
