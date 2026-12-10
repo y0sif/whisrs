@@ -267,6 +267,29 @@ dictate in each without switching settings.
 Cancel the current dictation and discard captured audio. Returns the
 daemon to the idle state. Has no effect if the daemon is not recording.
 .TP
+\fBhold\fR \fBstart\fR|\fBstop\fR|\fBcancel\fR
+Push\-to\-talk from a compositor binding: run
+.B hold start
+on the key's press and
+.B hold stop
+(transcribe) or
+.B hold cancel
+(discard) on its release.
+.B start
+begins a dictation only when the daemon is idle, and a pause stops it as it
+stops a
+.BR toggle ;
+.B stop
+and
+.B cancel
+end only a dictation a
+.B start
+began, never one a
+.B toggle
+or an agent began. whisrsd's own
+.B [hotkeys] hold
+does the same for a key it listens to, but a pause does not stop it.
+.TP
 .B log
 Show recent transcription history. Nothing is recorded when
 .B [general] history

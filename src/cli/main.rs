@@ -15,7 +15,7 @@ use whisrs::recording::{store, RecordingAction, RecordingMeta, RecordingOptions,
 use whisrs::recording::{RecordingPhase, RecordingStatus};
 use whisrs::{
     encode_message, read_message, service::ServiceManager, socket_path, Command, DaemonInfo,
-    InfoAnswer, RequestError, Response, RestartOutcome, State,
+    HoldAction, InfoAnswer, RequestError, Response, RestartOutcome, State,
 };
 
 const ASCII_BANNER: &str = concat!(
@@ -65,6 +65,12 @@ enum SubCmd {
     },
     /// Cancel the current dictation and discard its audio
     Cancel,
+    /// Push-to-talk from a compositor binding: `start` on the key's press,
+    /// `stop` or `cancel` on its release
+    Hold {
+        #[command(subcommand)]
+        action: HoldCmd,
+    },
     /// Query the dictation state (idle, recording, transcribing), and the
     /// config profile when one is active; for a recording see `whisrs
     /// recording status`
@@ -372,6 +378,17 @@ struct RecordingStub {
     _args: Vec<String>,
 }
 
+/// `whisrs hold <action>`.
+#[derive(Subcommand)]
+enum HoldCmd {
+    /// Start dictating, from idle only
+    Start,
+    /// Stop the dictation `start` began and transcribe it
+    Stop,
+    /// Discard the dictation `start` began
+    Cancel,
+}
+
 /// Output format of `whisrs recording show`.
 #[cfg(feature = "recording")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -447,6 +464,14 @@ async fn main() -> anyhow::Result<()> {
         }
         SubCmd::Cancel => {
             send_command(Command::Cancel).await?;
+        }
+        SubCmd::Hold { action } => {
+            let action = match action {
+                HoldCmd::Start => HoldAction::Start,
+                HoldCmd::Stop => HoldAction::Stop,
+                HoldCmd::Cancel => HoldAction::Cancel,
+            };
+            send_command(Command::Hold { action }).await?;
         }
         SubCmd::Status => cmd_status().await?,
         SubCmd::Profile { target } => cmd_profile(target).await?,
@@ -1163,7 +1188,7 @@ async fn request(cmd: Command) -> anyhow::Result<Response> {
 
 /// Whether a daemon older than this whisrs may not parse `cmd`: `speak-text`,
 /// `agent` and `agent-event` are new with agent mode, `info`, `recording
-/// delete`, `switch-profile` and `transcribe-recovery` after it.
+/// delete`, `switch-profile`, `transcribe-recovery` and `hold` after it.
 fn older_daemon_cannot_parse(cmd: &Command) -> bool {
     matches!(
         cmd,
@@ -1177,6 +1202,7 @@ fn older_daemon_cannot_parse(cmd: &Command) -> bool {
             }
             | Command::SwitchProfile { .. }
             | Command::TranscribeRecovery { .. }
+            | Command::Hold { .. }
     )
 }
 
@@ -1692,6 +1718,9 @@ mod tests {
             payload: serde_json::json!({}),
         }));
         assert!(older_daemon_cannot_parse(&Command::Info));
+        assert!(older_daemon_cannot_parse(&Command::Hold {
+            action: whisrs::HoldAction::Start,
+        }));
         assert!(older_daemon_cannot_parse(&Command::SwitchProfile {
             name: None
         }));

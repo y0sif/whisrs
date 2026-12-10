@@ -840,6 +840,12 @@ const HOTKEYS: &[Field] = &[
         HOTKEY,
         "Switch to the next config profile: base, then the profiles by name.",
     ),
+    field(
+        "hotkeys.hold",
+        "hold",
+        HOTKEY,
+        "Push-to-talk: dictate while it is held, transcribe on release.",
+    ),
 ];
 
 const COMMAND_HOTKEY: &str = "Command mode: speak an instruction, the LLM rewrites the selection.";
@@ -1571,6 +1577,7 @@ mod tests {
                 speak: some("d"),
                 recording: some("e"),
                 next_profile: some("f"),
+                hold: some("g"),
             }),
             hooks: Some(HooksConfig {
                 media_auto_pause: true,

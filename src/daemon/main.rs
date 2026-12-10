@@ -31,7 +31,7 @@ mod startup;
 
 use crate::command_mode::{handle_command_mode, handle_llm_command, handle_set_llm_instruction};
 use crate::context::{DaemonContext, DaemonState};
-use crate::dictation::{handle_cancel, handle_toggle};
+use crate::dictation::{handle_cancel, handle_hold, handle_toggle, HoldOrigin};
 use crate::factory::create_backend;
 use crate::injection::{prime_modifier_probe, warm_keyboard};
 use crate::notify::send_notification;
@@ -185,7 +185,8 @@ async fn main() -> Result<()> {
 
     // Shared command channel for in-process command sources (hotkeys, tray
     // menu). One dispatch loop drains it and routes every command through
-    // `handle_command`, exactly like commands arriving over the IPC socket.
+    // `handle_command`, as the IPC socket does, but a `hold`: only the hold
+    // key sends one here, and its dictation ignores a pause.
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<Command>(16);
     {
         let dispatch_state = Arc::clone(&daemon_state);
@@ -200,6 +201,19 @@ async fn main() -> Result<()> {
                     if dispatch_ctx.notify_error() {
                         send_notification("whisrs", &message);
                     }
+                    continue;
+                }
+                // A hold start waits here while an earlier dictation is
+                // transcribing; once its key is up it would only open the
+                // mic after the release.
+                if matches!(
+                    cmd,
+                    Command::Hold {
+                        action: whisrs::HoldAction::Start
+                    }
+                ) && !whisrs::hotkey::hold_key_down()
+                {
+                    info!("hold: start dropped, its key was released while it waited");
                     continue;
                 }
                 // A recording start can spend seconds opening devices; run it
@@ -235,9 +249,13 @@ async fn main() -> Result<()> {
                 // refused profile switch.
                 let is_agent = matches!(cmd, Command::Agent { .. });
                 let is_switch = matches!(cmd, Command::SwitchProfile { .. });
-                let response =
-                    handle_command(cmd, Arc::clone(&dispatch_state), Arc::clone(&dispatch_ctx))
-                        .await;
+                let (state, ctx) = (Arc::clone(&dispatch_state), Arc::clone(&dispatch_ctx));
+                let response = match cmd {
+                    Command::Hold { action } => {
+                        handle_hold(state, ctx, action, HoldOrigin::Key).await
+                    }
+                    cmd => handle_command(cmd, state, ctx).await,
+                };
                 if let Response::Error { message } = &response {
                     if is_agent
                         && dispatch_ctx.notify_error()
@@ -505,6 +523,11 @@ async fn handle_command(
     match cmd {
         Command::Toggle { language } => handle_toggle(daemon_state, context, language).await,
         Command::Cancel => handle_cancel(daemon_state, context).await,
+        // The hold key's own holds skip this (the dispatch loop): this one
+        // came over the socket.
+        Command::Hold { action } => {
+            handle_hold(daemon_state, context, action, HoldOrigin::Ipc).await
+        }
         Command::Status => {
             let ds = daemon_state.lock().await;
             Response::Ok {
@@ -835,6 +858,9 @@ mod tests {
             recording(whisrs::recording::RecordingAction::Toggle),
             Command::Toggle { language: None },
             Command::Cancel,
+            Command::Hold {
+                action: whisrs::HoldAction::Stop,
+            },
             Command::ClearHistory,
             Command::CommandMode,
             Command::Speak,

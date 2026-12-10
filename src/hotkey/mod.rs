@@ -1,13 +1,15 @@
 //! Global hotkey listener via evdev input devices.
 //!
 //! Passively monitors keyboard input devices for configured key combos
-//! and sends commands to the daemon when they match.
+//! and sends commands to the daemon when they match. Each device's listener
+//! also runs push-to-talk ([`hold`]) for `[hotkeys] hold`.
 
+mod hold;
 mod parse;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use evdev::{AttributeSetRef, Device, EventType, InputEventKind, Key};
 use tokio::sync::mpsc;
@@ -17,7 +19,8 @@ use crate::agent::{Agent, AgentAction};
 use crate::llm::LlmCommandConfig;
 #[cfg(feature = "recording")]
 use crate::recording::{RecordingAction, RecordingOptions};
-use crate::{Command, HotkeyConfig};
+use crate::{Command, HoldAction, HotkeyConfig};
+use hold::HoldMachine;
 pub use parse::{hotkey_parts, parse_hotkey, HotkeyBinding, KEY_NAMES, MODIFIER_NAMES};
 
 /// How often to discover newly connected or disconnected keyboards.
@@ -51,8 +54,9 @@ pub async fn start_hotkey_listener(
     cmd_tx: mpsc::Sender<Command>,
 ) {
     let actions = build_actions(config, llm_commands, agents);
+    let hold = build_hold(config);
 
-    if actions.is_empty() {
+    if actions.is_empty() && hold.is_none() {
         debug!("no hotkeys configured");
         return;
     }
@@ -104,11 +108,14 @@ pub async fn start_hotkey_listener(
                             )
                         })
                         .collect();
+                    let hold = hold
+                        .clone()
+                        .map(|binding| HoldMachine::new(binding, &hold::HOLD_KEY_DOWN));
                     let tx = cmd_tx.clone();
                     listeners.insert(
                         node,
                         tokio::spawn(async move {
-                            if let Err(e) = listen_device(device, &bindings, tx).await {
+                            if let Err(e) = listen_device(device, &bindings, hold, tx).await {
                                 debug!("hotkey listener for '{name}' stopped: {e}");
                             }
                         }),
@@ -148,10 +155,10 @@ pub async fn start_hotkey_listener(
     }
 }
 
-/// Build the dispatch table: every set `[hotkeys]` field, every
-/// `[[llm_commands]]` entry's `hotkey` and optional `set_hotkey`, and every
-/// usable `[[agents]]` entry's `hotkey` (a voice turn) and
-/// `new_session_hotkey` (one in a fresh session). Invalid specs are
+/// Build the dispatch table: every set `[hotkeys]` field but `hold`
+/// ([`build_hold`]), every `[[llm_commands]]` entry's `hotkey` and optional
+/// `set_hotkey`, and every usable `[[agents]]` entry's `hotkey` (a voice
+/// turn) and `new_session_hotkey` (one in a fresh session). Invalid specs are
 /// warned about and skipped, so one bad combo never disables the rest.
 ///
 /// Split out of [`start_hotkey_listener`] — which needs real input devices and
@@ -166,7 +173,7 @@ fn build_actions(
 ) -> Vec<HotkeyAction> {
     let mut actions = Vec::new();
 
-    // Every field of `HotkeyConfig` must appear in this table.
+    // Every field of `HotkeyConfig` but `hold` must appear in this table.
     let fixed = [
         ("toggle", &config.toggle, Command::Toggle { language: None }),
         ("cancel", &config.cancel, Command::Cancel),
@@ -266,6 +273,28 @@ fn build_actions(
     }
 
     actions
+}
+
+/// Whether a `[hotkeys] hold` trigger is down on some device now. The
+/// daemon drops a hold start that waited in its queue past this.
+pub fn hold_key_down() -> bool {
+    hold::HOLD_KEY_DOWN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `[hotkeys] hold`, the push-to-talk binding. An invalid one is warned
+/// about and skipped, as other bindings are.
+fn build_hold(config: &HotkeyConfig) -> Option<HotkeyBinding> {
+    let spec = config.hold.as_deref()?;
+    match parse_hotkey(spec) {
+        Ok(binding) => {
+            info!("hotkey: hold = {spec} (push-to-talk)");
+            Some(binding)
+        }
+        Err(e) => {
+            warn!("invalid hold hotkey '{spec}': {e}");
+            None
+        }
+    }
 }
 
 /// Modifier keys, left and right. A physically held one turns injected
@@ -447,10 +476,15 @@ fn diff_nodes<'a>(
 async fn listen_device(
     device: Device,
     actions: &[(Vec<Key>, Key, Command)],
+    hold: Option<HoldMachine>,
     cmd_tx: mpsc::Sender<Command>,
 ) -> anyhow::Result<()> {
     // Track which keys are currently held.
     let mut held_keys: HashSet<Key> = HashSet::new();
+    let mut hold = hold.map(|machine| EndHoldOnDrop {
+        machine,
+        tx: cmd_tx.clone(),
+    });
 
     // Wrap device in async fd.
     let mut stream = device.into_event_stream()?;
@@ -479,12 +513,52 @@ async fn listen_device(
                         let _ = cmd_tx.send(command.clone()).await;
                     }
                 }
+                if let Some(hold) = &mut hold {
+                    let action = hold.machine.press(key, &held_keys, Instant::now());
+                    send_hold(&cmd_tx, action).await;
+                }
             }
             0 => {
                 // Key release.
                 held_keys.remove(&key);
+                if let Some(hold) = &mut hold {
+                    send_hold(&cmd_tx, hold.machine.release(key, Instant::now())).await;
+                }
             }
             _ => {} // Repeat (2) — ignore.
+        }
+    }
+}
+
+async fn send_hold(cmd_tx: &mpsc::Sender<Command>, action: Option<HoldAction>) {
+    if let Some(action) = action {
+        debug!("hold: {action:?}");
+        let _ = cmd_tx.send(Command::Hold { action }).await;
+    }
+}
+
+/// A device's push-to-talk machine. Dropped with its listener, whether the
+/// device went away (a read error) or the rescan aborted the task, it ends
+/// a hold in progress, so the dictation does not wait for a release that
+/// never comes.
+struct EndHoldOnDrop {
+    machine: HoldMachine,
+    tx: mpsc::Sender<Command>,
+}
+
+impl Drop for EndHoldOnDrop {
+    fn drop(&mut self) {
+        let Some(action) = self.machine.end(Instant::now()) else {
+            return;
+        };
+        debug!("hold: {action:?} (its device went away)");
+        // Drop cannot await the send; a task does it. Without a runtime the
+        // daemon is shutting down and there is nothing to end.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let tx = self.tx.clone();
+            runtime.spawn(async move {
+                let _ = tx.send(Command::Hold { action }).await;
+            });
         }
     }
 }
@@ -584,11 +658,12 @@ mod tests {
             speak: Some("Super+Shift+R".to_string()),
             recording: Some("Super+Shift+M".to_string()),
             next_profile: Some("Super+Shift+P".to_string()),
+            hold: Some("Super+Shift+H".to_string()),
         }
     }
 
     /// Every field of [`HotkeyConfig`] must be wired to a command in
-    /// [`build_actions`]. Derived from serde rather than a hand-written count,
+    /// [`build_actions`], or be `hold` ([`build_hold`]). Derived from serde rather than a hand-written count,
     /// so a new field added to the struct fails here instead of shipping as
     /// a binding that parses, validates, and silently never fires.
     #[test]
@@ -600,12 +675,13 @@ mod tests {
             .expect("as a table")
             .len();
 
-        let actions = build_actions(&config, &[], &[]);
+        let actions =
+            build_actions(&config, &[], &[]).len() + usize::from(build_hold(&config).is_some());
         // `[hotkeys] recording` alone binds nothing in a build without the
         // recording feature, which warns that it is ignored.
         let ignored = usize::from(!cfg!(feature = "recording"));
         assert_eq!(
-            actions.len(),
+            actions,
             fields - ignored,
             "every set [hotkeys] field must produce a listener action — a new field \
              needs a line in build_actions' `fixed` table"
@@ -847,5 +923,54 @@ mod tests {
         assert!(is_event_node(Path::new("/dev/input/event12")));
         assert!(!is_event_node(Path::new("/dev/input/mice")));
         assert!(!is_event_node(Path::new("/dev/input/by-id")));
+    }
+
+    /// A listener dropped mid-hold (the rescan aborts it when its device
+    /// goes away) ends the hold, so no dictation waits for a release that
+    /// never comes.
+    #[tokio::test]
+    async fn a_listener_dropped_mid_hold_ends_the_hold() {
+        let rows = [
+            (
+                "held 1 s: stop",
+                Some(Duration::from_secs(1)),
+                Some(HoldAction::Stop),
+            ),
+            (
+                "just pressed: cancel",
+                Some(Duration::ZERO),
+                Some(HoldAction::Cancel),
+            ),
+            ("nothing held: nothing sent", None, None),
+        ];
+        for (what, held_for, expected) in rows {
+            let binding = parse_hotkey("ScrollLock").unwrap();
+            let trigger = binding.trigger;
+            let key_down = Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+            let mut machine = HoldMachine::new(binding, key_down);
+            if let Some(held_for) = held_for {
+                machine.press(
+                    trigger,
+                    &HashSet::from([trigger]),
+                    Instant::now() - held_for,
+                );
+            }
+            let (tx, mut rx) = mpsc::channel(1);
+            let hold = EndHoldOnDrop { machine, tx };
+            let listener = tokio::spawn(async move {
+                let _hold = hold;
+                std::future::pending::<()>().await;
+            });
+            listener.abort();
+            let _ = listener.await;
+            // Every sender is gone once the guard's send is done, so this
+            // returns `None` when nothing was sent.
+            let sent = match rx.recv().await {
+                Some(Command::Hold { action }) => Some(action),
+                Some(other) => panic!("{what}: sent {other:?}"),
+                None => None,
+            };
+            assert_eq!(sent, expected, "{what}");
+        }
     }
 }

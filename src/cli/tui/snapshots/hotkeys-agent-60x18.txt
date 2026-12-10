@@ -3,8 +3,8 @@
    │                                                    │
    │   Hotkeys                                          │
    │                                                    │
-   │   recording           Alt+Shift+M                  │
    │   next_profile        not set                      │
+   │   hold                not set                      │
    │   Agents ────────────────────────────────────────  │
    │ ▌ jarvis              Super+J                      │
    │                                                    │

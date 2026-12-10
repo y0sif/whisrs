@@ -264,6 +264,9 @@ pub struct HotkeyConfig {
     /// Hotkey to switch to the next config profile: base, then the
     /// profiles by name, wrapping (e.g. "Super+Shift+P").
     pub next_profile: Option<String>,
+    /// Push-to-talk: dictation records while this is held and is
+    /// transcribed on release (e.g. "ScrollLock").
+    pub hold: Option<String>,
 }
 
 /// Recording-lifecycle hooks. `media_auto_pause` pauses the MPRIS players
@@ -2734,6 +2737,7 @@ impl Config {
                 #[cfg(feature = "recording")]
                 ("[hotkeys] recording", &hotkeys.recording),
                 ("[hotkeys] next_profile", &hotkeys.next_profile),
+                ("[hotkeys] hold", &hotkeys.hold),
             ] {
                 if let Some(spec) = value {
                     binding_sources.push((label.to_string(), spec.as_str()));
@@ -4982,6 +4986,17 @@ mod tests {
                 ["[hotkeys] toggle", "[hotkeys] speak"],
             ),
             (
+                "hold against toggle",
+                Some(HotkeyConfig {
+                    toggle: Some("ScrollLock".to_string()),
+                    hold: Some("scrolllock".to_string()),
+                    ..Default::default()
+                }),
+                vec![],
+                vec![],
+                ["[hotkeys] toggle", "[hotkeys] hold"],
+            ),
+            (
                 "against an agent",
                 Some(HotkeyConfig {
                     toggle: Some("Super+Shift+J".to_string()),
@@ -6085,6 +6100,7 @@ mod tests {
                     speak: Some("Super+Shift+R".to_string()),
                     recording: Some("Super+Shift+M".to_string()),
                     next_profile: None,
+                    hold: Some("Super+Shift+H".to_string()),
                 }),
                 vec![
                     llm_command("german", "Super+Shift+T"),

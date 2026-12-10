@@ -80,6 +80,15 @@ whisrs listen for its own global hotkeys in `[hotkeys]`, `[[llm_commands]]` and 
   [physical positions](troubleshooting.md#hotkey-keys-are-physical-positions-not-layout-characters),
   not the characters of your layout.
 
+### Push-to-talk
+
+`[hotkeys] hold = "ScrollLock"` dictates while its key is held: the press starts, the release stops
+and transcribes, and a pause does not stop it. A release within 300 ms cancels, and so does any
+other key pressed on the same keyboard meanwhile (a shortcut); only text a streaming backend typed
+already stays. It starts only from idle and ends only its own dictation. Bound to a key's press and
+release (Hyprland `bindr`, sway `bindsym --release`), `whisrs hold start` and `stop` start and stop
+it with no tap or shortcut cancel, and a pause stops it as it stops a toggle; `cancel` cancels.
+
 ## Typing
 
 whisrs types through a virtual keyboard. `[input] backend = "auto"` uses the Wayland
