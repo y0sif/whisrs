@@ -792,7 +792,11 @@ mod tests {
         for pick in &keys.picks {
             let alone = whisrs::hotkey::parse_hotkey(&pick.value);
             let modified = whisrs::hotkey::parse_hotkey(&format!("Super+{}", pick.value));
-            assert!(modified.is_ok() || alone.is_ok(), "{}", pick.value);
+            if pick.about == "bound alone only" {
+                assert!(alone.is_ok() && modified.is_err(), "{}", pick.value);
+            } else {
+                assert!(modified.is_ok(), "{}", pick.value);
+            }
         }
         assert_eq!(keys.find("F13").unwrap().about, "can be bound alone");
         assert_eq!(keys.find("D").unwrap().about, "");

@@ -550,8 +550,15 @@ mod tests {
             let key = parse_key(name).unwrap_or_else(|| panic!("{name} does not parse"));
             assert!(!keys.contains(&key), "{name} names a key twice");
             keys.push(key);
-            let with_super = parse_hotkey(&format!("Super+{name}"));
-            assert!(with_super.is_ok() || parse_hotkey(name).is_ok(), "{name}");
+            if is_mouse_button(key) {
+                assert!(parse_hotkey(name).is_ok(), "{name}");
+                assert!(
+                    parse_hotkey(&format!("Super+{name}")).is_err(),
+                    "Super+{name}"
+                );
+            } else {
+                assert!(parse_hotkey(&format!("Super+{name}")).is_ok(), "{name}");
+            }
         }
         for spelling in EVERY_SPELLING {
             if let Some(key) = parse_key(spelling) {

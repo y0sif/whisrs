@@ -68,6 +68,11 @@ pub async fn start_hotkey_listener(
         .chain(hold.iter().map(|b| b.trigger))
         .filter(|&k| parse::is_mouse_button(k))
         .collect();
+    let needs_keyboard = actions
+        .iter()
+        .map(|a| a.binding.trigger)
+        .chain(hold.iter().map(|b| b.trigger))
+        .any(|k| !parse::is_mouse_button(k));
 
     // Each listener's task, and whether its device is a keyboard and/or a
     // mouse (a combo device can be both).
@@ -120,6 +125,7 @@ pub async fn start_hotkey_listener(
                     info!("hotkey listener monitoring {kind}: {name}");
                     let bindings: Vec<_> = actions
                         .iter()
+                        .filter(|a| accepts_trigger(keyboard, mouse, a.binding.trigger))
                         .map(|a| {
                             (
                                 a.binding.modifiers.clone(),
@@ -130,6 +136,7 @@ pub async fn start_hotkey_listener(
                         .collect();
                     let hold = hold
                         .clone()
+                        .filter(|b| accepts_trigger(keyboard, mouse, b.trigger))
                         .map(|binding| HoldMachine::new(binding, &hold::HOLD_KEY_DOWN));
                     let tx = cmd_tx.clone();
                     listeners.insert(
@@ -147,23 +154,37 @@ pub async fn start_hotkey_listener(
                 }
                 let has_keyboard = listeners.values().any(|(_, keyboard, _)| *keyboard);
                 let has_mouse = listeners.values().any(|(_, _, mouse)| *mouse);
-                if !has_keyboard {
-                    idle_scans += 1;
-                } else {
+                if !needs_keyboard || has_keyboard {
                     idle_scans = 0;
-                    denied = false;
+                } else {
+                    idle_scans += 1;
                 }
                 if mouse_buttons.is_empty() || has_mouse {
                     mouseless_scans = 0;
                 } else {
                     mouseless_scans += 1;
                 }
+                if idle_scans == 0 && mouseless_scans == 0 {
+                    denied = false;
+                }
                 if mouseless_scans >= HOTKEY_WARN_SCANS && !mouse_warned {
                     mouse_warned = true;
-                    warn!(
-                        "No mouse with the bound buttons found in /dev/input yet. Mouse-button \
-                         hotkeys start when one is connected."
-                    );
+                    if denied {
+                        if !warned {
+                            warned = true;
+                            warn!(
+                                "Cannot open /dev/input devices: permission denied, so hotkeys \
+                                 cannot fire.\n\
+                                 Fix: sudo usermod -aG input $USER\n\
+                                      # Then log out and log back in"
+                            );
+                        }
+                    } else {
+                        warn!(
+                            "No mouse with the bound buttons found in /dev/input yet. \
+                             Mouse-button hotkeys start when one is connected."
+                        );
+                    }
                 }
                 if idle_scans >= HOTKEY_WARN_SCANS && !warned {
                     warned = true;
@@ -395,6 +416,17 @@ fn is_keyboard(device: &Device, path: &Path, skip_names: &[&str]) -> bool {
     }
     debug!("found keyboard: {} ({})", dev_name, path.display());
     true
+}
+
+/// Whether a device with the given `keyboard` and `mouse` roles should run
+/// a binding for `trigger`. Keeps touchpad-combo keyboards from firing mouse
+/// bindings and mouse-only devices from firing keyboard bindings.
+fn accepts_trigger(keyboard: bool, mouse: bool, trigger: Key) -> bool {
+    if parse::is_mouse_button(trigger) {
+        mouse
+    } else {
+        keyboard
+    }
 }
 
 /// Whether a device named `name` with `keys` is a mouse with one of the
@@ -939,6 +971,19 @@ mod tests {
             ),
         ] {
             assert_eq!(is_mouse(name, &key_set(keys), &bound), listened, "{what}");
+        }
+        for (what, keyboard, mouse, trigger, accepted) in [
+            ("keyboard takes key", true, false, Key::KEY_F13, true),
+            ("keyboard skips mouse button", true, false, BTN_SIDE, false),
+            ("mouse takes mouse button", false, true, BTN_SIDE, true),
+            ("mouse skips key", false, true, Key::KEY_F13, false),
+            ("combo takes both", true, true, BTN_SIDE, true),
+        ] {
+            assert_eq!(
+                accepts_trigger(keyboard, mouse, trigger),
+                accepted,
+                "{what}"
+            );
         }
     }
 
