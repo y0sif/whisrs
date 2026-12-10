@@ -276,7 +276,9 @@ on the key's press and
 .B hold cancel
 (discard) on its release.
 .B start
-begins a dictation only when the daemon is idle;
+begins a dictation only when the daemon is idle, and a pause stops it as it
+stops a
+.BR toggle ;
 .B stop
 and
 .B cancel
@@ -286,7 +288,7 @@ began, never one a
 .B toggle
 or an agent began. whisrsd's own
 .B [hotkeys] hold
-does the same for a key it listens to.
+does the same for a key it listens to, but a pause does not stop it.
 .TP
 .B log
 Show recent transcription history. Nothing is recorded when
