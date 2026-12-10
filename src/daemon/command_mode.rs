@@ -566,7 +566,7 @@ async fn command_mode_background_inner(
         } else {
             inject_text(
                 &text_clone,
-                is_terminal,
+                move || is_terminal,
                 keys,
                 paste,
                 clipboard_fallback,
@@ -1067,7 +1067,7 @@ async fn llm_command_background_inner(
     match tokio::task::spawn_blocking(move || {
         inject_text(
             &result_clone,
-            is_terminal,
+            move || is_terminal,
             keys,
             paste,
             clipboard_fallback,

@@ -17,6 +17,10 @@ macro_rules! debug {
 pub struct KeyboardLayout {
     pub layout: String,
     pub variant: String,
+    /// The session's XKB options, such as `grp:alt_shift_toggle`. Typing
+    /// looks characters up without them; only the paste keys are checked
+    /// against them ([`crate::Keyboard::set_paste_keys`]).
+    pub options: String,
 }
 
 impl KeyboardLayout {
@@ -44,6 +48,7 @@ impl KeyboardLayout {
         Self {
             layout: String::new(),
             variant: String::new(),
+            options: String::new(),
         }
     }
 
@@ -76,7 +81,16 @@ impl KeyboardLayout {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        Some(Self { layout, variant })
+        let options = kb
+            .get("options")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        Some(Self {
+            layout,
+            variant,
+            options,
+        })
     }
 
     /// Query Sway for the active keyboard layout via `swaymsg -t get_inputs`.
@@ -212,13 +226,40 @@ impl KeyboardLayout {
             return None;
         }
         let variant = std::env::var("XKB_DEFAULT_VARIANT").unwrap_or_default();
-        Some(Self { layout, variant })
+        let options = std::env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
+        Some(Self {
+            layout,
+            variant,
+            options,
+        })
+    }
+
+    /// Whether `keys`, pressed in order and released in reverse as a paste
+    /// sends them, switch the layout group with these layouts and options
+    /// (Ctrl+Shift+V with `grp:ctrl_shift_toggle`). False when the names do
+    /// not compile.
+    pub(crate) fn paste_keys_switch_group(&self, keys: &[evdev::Key]) -> bool {
+        use xkbcommon::xkb::{KeyDirection, Keycode, State, STATE_LAYOUT_EFFECTIVE};
+
+        let Some(keymap) = compile_names("evdev", "", &self.layout, &self.variant, &self.options)
+        else {
+            return false;
+        };
+        let mut state = State::new(&keymap);
+        let start = state.serialize_layout(STATE_LAYOUT_EFFECTIVE);
+        let presses = keys.iter().map(|key| (key, KeyDirection::Down));
+        let releases = keys.iter().rev().map(|key| (key, KeyDirection::Up));
+        presses.chain(releases).any(|(key, direction)| {
+            state.update_key(Keycode::new(u32::from(key.code()) + 8), direction);
+            state.serialize_layout(STATE_LAYOUT_EFFECTIVE) != start
+        })
     }
 }
 
 fn parse_setxkbmap_query(output: &str) -> Option<KeyboardLayout> {
     let mut layout = None;
     let mut variant = None;
+    let mut options = None;
 
     for line in output.lines() {
         let Some((key, value)) = line.split_once(':') else {
@@ -227,6 +268,7 @@ fn parse_setxkbmap_query(output: &str) -> Option<KeyboardLayout> {
         match key.trim() {
             "layout" => layout = Some(value.trim().to_string()),
             "variant" => variant = Some(value.trim().to_string()),
+            "options" => options = Some(value.trim().to_string()),
             _ => {}
         }
     }
@@ -235,20 +277,22 @@ fn parse_setxkbmap_query(output: &str) -> Option<KeyboardLayout> {
     Some(KeyboardLayout {
         layout,
         variant: variant.unwrap_or_default(),
+        options: options.unwrap_or_default(),
     })
 }
 
-/// Parse `localectl status` output for the X11 keyboard layout/variant.
+/// Parse `localectl status` output for the X11 keyboard layout, variant
+/// and options.
 ///
 /// `localectl` indents its key/value lines with a varying number of
 /// leading spaces (3 or 4 in practice). Trim each line before splitting
-/// on the first `:` to be robust against that. Only `X11 Layout` and
-/// `X11 Variant` are extracted — other keys (`System Locale`,
-/// `VC Keymap`, `X11 Model`, `X11 Options`) are intentionally ignored:
-/// only the layout is needed.
+/// on the first `:` to be robust against that. Only `X11 Layout`,
+/// `X11 Variant` and `X11 Options` are extracted; other keys
+/// (`System Locale`, `VC Keymap`, `X11 Model`) are ignored.
 fn parse_localectl_status(output: &str) -> Option<KeyboardLayout> {
     let mut layout = None;
     let mut variant = None;
+    let mut options = None;
 
     for line in output.lines() {
         let trimmed = line.trim();
@@ -258,6 +302,7 @@ fn parse_localectl_status(output: &str) -> Option<KeyboardLayout> {
         match key.trim() {
             "X11 Layout" => layout = Some(value.trim().to_string()),
             "X11 Variant" => variant = Some(value.trim().to_string()),
+            "X11 Options" => options = Some(value.trim().to_string()),
             _ => {}
         }
     }
@@ -266,6 +311,7 @@ fn parse_localectl_status(output: &str) -> Option<KeyboardLayout> {
     Some(KeyboardLayout {
         layout,
         variant: variant.unwrap_or_default(),
+        options: options.unwrap_or_default(),
     })
 }
 
@@ -699,6 +745,7 @@ mod tests {
         KeyboardLayout {
             layout: "us".to_string(),
             variant: String::new(),
+            options: String::new(),
         }
     }
 
@@ -706,6 +753,7 @@ mod tests {
         KeyboardLayout {
             layout: name.to_string(),
             variant: variant.to_string(),
+            options: String::new(),
         }
     }
 
@@ -753,15 +801,43 @@ mod tests {
         assert_key_full(&km, '\n', evdev::Key::KEY_ENTER.code(), false, false, "US");
     }
 
+    /// Ctrl+Shift+V, sent as a paste sends it, switches the layout group only
+    /// with two layouts and an option that toggles on Shift pressed while
+    /// Ctrl is held.
+    #[test]
+    fn paste_keys_switch_the_group_with_a_toggle_option_and_two_layouts() {
+        use evdev::Key;
+
+        let keys = [Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT, Key::KEY_V];
+        for (layouts, options, want) in [
+            ("us,ru", "", false),
+            ("us,ru", "grp:ctrl_shift_toggle", true),
+            ("us,ru", "grp:ctrl_shift_toggle_bidir", true),
+            ("us,ru", "grp:lctrl_lshift_toggle", true),
+            ("us,ru", "grp:alt_shift_toggle", false),
+            ("us,ru", "grp:ctrl_shift_toggle,shift:both_capslock", false),
+            ("us", "grp:ctrl_shift_toggle", false),
+        ] {
+            let session = KeyboardLayout {
+                options: options.into(),
+                ..layout(layouts, "")
+            };
+            let got = session.paste_keys_switch_group(&keys);
+            assert_eq!(got, want, "{layouts} with {options:?}");
+        }
+    }
+
     #[test]
     fn parse_x11_setxkbmap_query() {
         let layout = parse_setxkbmap_query(
-            "rules:      evdev\nmodel:      pc104\nlayout:     us\nvariant:    qwerty-fr\n",
+            "rules:      evdev\nmodel:      pc104\nlayout:     us\nvariant:    qwerty-fr\n\
+             options:    grp:ctrl_shift_toggle\n",
         )
         .unwrap();
 
         assert_eq!(layout.layout, "us");
         assert_eq!(layout.variant, "qwerty-fr");
+        assert_eq!(layout.options, "grp:ctrl_shift_toggle");
     }
 
     #[test]
@@ -960,11 +1036,7 @@ mod tests {
 
     #[test]
     fn us_intl_typeable_via_uinput() {
-        let km = XkbKeymap::from_layout(&KeyboardLayout {
-            layout: "us".to_string(),
-            variant: "intl".to_string(),
-        })
-        .unwrap();
+        let km = XkbKeymap::from_layout(&layout("us", "intl")).unwrap();
         // Every character here must have a direct uinput route, not the
         // clipboard paste fallback (broken in terminals like Alacritty):
         // either as a level 2/3 AltGr key, or via the dead-key + Space
@@ -990,11 +1062,7 @@ mod tests {
     /// but the invariant holds: synthesized routes always end with Space.
     #[test]
     fn us_intl_pass1_chars_synthesized_routes_end_with_space() {
-        let km = XkbKeymap::from_layout(&KeyboardLayout {
-            layout: "us".to_string(),
-            variant: "intl".to_string(),
-        })
-        .unwrap();
+        let km = XkbKeymap::from_layout(&layout("us", "intl")).unwrap();
         for ch in ['\'', '"', '~', '`', '^'] {
             let mapping = km
                 .lookup(ch)
@@ -1022,11 +1090,7 @@ mod tests {
     /// directly.
     #[test]
     fn us_intl_tilde_letter_uses_dead_key_synthesis() {
-        let km = XkbKeymap::from_layout(&KeyboardLayout {
-            layout: "us".to_string(),
-            variant: "intl".to_string(),
-        })
-        .unwrap();
+        let km = XkbKeymap::from_layout(&layout("us", "intl")).unwrap();
         let a_main = km.lookup('a').expect("'a' must be in keymap").main;
         let mapping = km.lookup('ã').expect("ã must be reachable on us:intl");
         let follow = mapping.follow.expect(
@@ -1179,6 +1243,7 @@ System Locale: LANG=en_US.UTF-8
         let kl = parse_localectl_status(output).expect("should parse fr(bepo)");
         assert_eq!(kl.layout, "fr");
         assert_eq!(kl.variant, "bepo");
+        assert_eq!(kl.options, "caps:swapescape,compose:rwin");
     }
 
     #[test]

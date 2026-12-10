@@ -1136,6 +1136,10 @@ impl WaylandVkKeyboard {
 }
 
 impl KeyInjector for WaylandVkKeyboard {
+    /// Ignored: this backend types every character with a keysym on its own
+    /// keymap and skips the rest, so it never pastes.
+    fn set_paste_keys(&mut self, _keys: crate::PasteKeys) {}
+
     fn type_text(
         &mut self,
         text: &str,
