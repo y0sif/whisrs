@@ -28,17 +28,30 @@ pub(crate) async fn handle_toggle(
     toggle(daemon_state, context, language, None).await
 }
 
+/// Where a `hold` came from. The wire command is the same either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldOrigin {
+    /// whisrsd's own `[hotkeys] hold` listener, which always sends the
+    /// release of the key that started it.
+    Key,
+    /// `whisrs hold` over the socket, such as a compositor's press and
+    /// release binds, whose release can be missed.
+    Ipc,
+}
+
 /// `hold`: push-to-talk. `start` starts a dictation from idle only and
 /// claims it; `stop` and `cancel` end only the dictation the hold claimed,
 /// so a release never starts a recording, and never ends one a toggle,
-/// command mode or an agent began.
+/// command mode or an agent began. `origin` decides only whether a pause
+/// stops it ([`silence_timeout_for`]).
 pub(crate) async fn handle_hold(
     daemon_state: Arc<Mutex<DaemonState>>,
     context: Arc<DaemonContext>,
     action: HoldAction,
+    origin: HoldOrigin,
 ) -> Response {
     if action != HoldAction::Cancel {
-        return toggle(daemon_state, context, None, Some(action)).await;
+        return toggle(daemon_state, context, None, Some((action, origin))).await;
     }
     let mut ds = daemon_state.lock().await;
     if !take_hold_claim(&mut ds) {
@@ -59,6 +72,18 @@ fn take_hold_claim(ds: &mut DaemonState) -> bool {
         && claim == ds.recording_started_at
 }
 
+/// The streaming auto-stop of a dictation that `hold` starts (`None`: a
+/// toggle). The hold key's dictation ends on the key's release, not on a
+/// pause. Every other start keeps `configured`
+/// (`[general] silence_timeout_ms`): a `whisrs hold start` may never get its
+/// `stop`, so a pause ends it as it ends a toggle.
+fn silence_timeout_for(hold: Option<(HoldAction, HoldOrigin)>, configured: u64) -> u64 {
+    match hold {
+        Some((HoldAction::Start, HoldOrigin::Key)) => 0,
+        _ => configured,
+    }
+}
+
 /// A toggle, or a hold's `start` or `stop`. The hold is checked and claimed
 /// under the same lock as the transition, so nothing that starts or stops
 /// a dictation in between is taken for the hold's.
@@ -66,8 +91,9 @@ async fn toggle(
     daemon_state: Arc<Mutex<DaemonState>>,
     context: Arc<DaemonContext>,
     language: Option<String>,
-    hold: Option<HoldAction>,
+    hold_from: Option<(HoldAction, HoldOrigin)>,
 ) -> Response {
+    let hold = hold_from.map(|(action, _)| action);
     let mut ds = daemon_state.lock().await;
     if hold == Some(HoldAction::Stop) && !take_hold_claim(&mut ds) {
         debug!("hold: stop ignored, no dictation of its own is recording");
@@ -180,12 +206,10 @@ async fn toggle(
                     language: session_language.clone(),
                     notify: context.notify,
                     overlay_enabled: context.overlay_enabled,
-                    // A hold ends on its release, not on a pause.
-                    silence_timeout_ms: if hold == Some(HoldAction::Start) {
-                        0
-                    } else {
-                        context.config.general.silence_timeout_ms
-                    },
+                    silence_timeout_ms: silence_timeout_for(
+                        hold_from,
+                        context.config.general.silence_timeout_ms,
+                    ),
                     filler_enabled: context.config.general.remove_filler_words,
                     filler_words: context.config.general.filler_words.clone(),
                     replacements: context.config.replacements.clone(),
@@ -793,6 +817,21 @@ mod tests {
         ToggleStop,
     }
 
+    /// Only the hold key's dictation ignores a pause; a `whisrs hold start`
+    /// keeps the auto-stop, as a toggle does.
+    #[test]
+    fn only_the_hold_key_turns_the_pause_auto_stop_off() {
+        use HoldOrigin::{Ipc, Key};
+        let rows = [
+            ("a toggle", None, 2000),
+            ("the hold key", Some((HoldAction::Start, Key)), 0),
+            ("whisrs hold start", Some((HoldAction::Start, Ipc)), 2000),
+        ];
+        for (what, hold, expected) in rows {
+            assert_eq!(silence_timeout_for(hold, 2000), expected, "{what}");
+        }
+    }
+
     /// A hold's stop and cancel end the dictation its start began, and
     /// nothing else; a refused start never takes the claim away.
     #[tokio::test]
@@ -866,8 +905,13 @@ mod tests {
                     Hold(action) => {
                         let before = ds.lock().await.state_machine.state();
                         let idle = before == State::Idle;
-                        let response =
-                            handle_hold(Arc::clone(&ds), Arc::clone(&context), action).await;
+                        let response = handle_hold(
+                            Arc::clone(&ds),
+                            Arc::clone(&context),
+                            action,
+                            HoldOrigin::Ipc,
+                        )
+                        .await;
                         if action == Start {
                             assert!(
                                 matches!(response, Response::Error { .. }),

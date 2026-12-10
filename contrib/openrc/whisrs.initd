@@ -65,7 +65,7 @@ depend() {
 # Variables whisrsd needs from the graphical session, for window tracking,
 # clipboard access and the D-Bus tray.
 session_vars="WAYLAND_DISPLAY DISPLAY XAUTHORITY HYPRLAND_INSTANCE_SIGNATURE \
-NIRI_SOCKET SWAYSOCK XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS"
+NIRI_SOCKET SWAYSOCK UMBRIEL_SOCKET XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS"
 
 _isset() {
 	eval "[ -n \"\${$1-}\" ]"
@@ -107,7 +107,7 @@ _harvest_from() {
 import_session_env() {
 	# Vars the compositor inherited at exec, so its environ has them and they
 	# are correct by construction — it *is* the current session.
-	for _p in $(pgrep -u "$(id -u)" -x 'Hyprland|sway|niri|gnome-shell|kwin_wayland|labwc|river' 2>/dev/null); do
+	for _p in $(pgrep -u "$(id -u)" -x 'Hyprland|sway|niri|umbriel|gnome-shell|kwin_wayland|labwc|river' 2>/dev/null); do
 		_compositor_pid="$_p"
 		_harvest_from "$_p"
 		break
@@ -144,6 +144,10 @@ import_session_env() {
 
 	_isset NIRI_SOCKET || for _s in "$XDG_RUNTIME_DIR"/niri.*.sock; do
 		[ -S "$_s" ] && _setvar NIRI_SOCKET "$_s" && break
+	done
+
+	_isset UMBRIEL_SOCKET || for _s in "$XDG_RUNTIME_DIR"/umbriel-*.sock; do
+		[ -S "$_s" ] && _setvar UMBRIEL_SOCKET "$_s" && break
 	done
 
 	# DBUS_SESSION_BUS_ADDRESS normally came from the compositor's environ

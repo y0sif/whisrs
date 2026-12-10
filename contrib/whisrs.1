@@ -276,7 +276,9 @@ on the key's press and
 .B hold cancel
 (discard) on its release.
 .B start
-begins a dictation only when the daemon is idle;
+begins a dictation only when the daemon is idle, and a pause stops it as it
+stops a
+.BR toggle ;
 .B stop
 and
 .B cancel
@@ -286,8 +288,7 @@ began, never one a
 .B toggle
 or an agent began. whisrsd's own
 .B [hotkeys] hold
-does the same for a key it listens to. A pause does not stop a hold, and
-a cancel cannot take back text a streaming backend typed already.
+does the same for a key it listens to, but a pause does not stop it.
 .TP
 .B log
 Show recent transcription history. Nothing is recorded when
@@ -754,8 +755,8 @@ copied to the clipboard like any other result. Pasting it into a shell yourself
 carries the same caveat about bracketed paste.
 .PP
 Terminal detection needs the focused window's class, which whisrs reads on
-Hyprland, Niri, Sway and X11. GNOME and KDE do not report it, so a terminal
-there is treated as an ordinary target and multi\-line replies are typed.
+Hyprland, Niri, Sway, Umbriel and X11. GNOME and KDE do not report it, so a
+terminal there is treated as an ordinary target and multi\-line replies are typed.
 .SH ENVIRONMENT
 .TP
 .B WHISRS_GROQ_API_KEY

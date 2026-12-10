@@ -287,8 +287,14 @@ pub(crate) fn notify_copied_for_held_modifier(text: &str) {
 /// byte of `text`: 0 when no text was typed (nor the clear, if the hold came
 /// before it). The caller owes that rest a clipboard copy. The clear and the
 /// text share one hold of [`KEYBOARD`], so no other injection lands between
-/// them.
-fn type_text_with_clear(text: &str, keys: KeystrokeSettings, clear_line: bool) -> Result<Typed> {
+/// them. What the keyboard pastes (a character the layout lacks) goes in
+/// with [`paste_keys`].
+fn type_text_with_clear(
+    text: &str,
+    at_terminal: impl FnOnce() -> bool + Send + 'static,
+    keys: KeystrokeSettings,
+    clear_line: bool,
+) -> Result<Typed> {
     let typed = with_persistent_keyboard(
         keys,
         ModifierPolicy::Capped(keys.modifier_wait),
@@ -296,6 +302,7 @@ fn type_text_with_clear(text: &str, keys: KeystrokeSettings, clear_line: bool) -
             if clear_line {
                 clear_line_best_effort(keyboard);
             }
+            keyboard.set_paste_keys(paste_keys(at_terminal));
             keyboard
                 .type_text(text, gate)
                 .context("failed to type text")
@@ -363,9 +370,11 @@ pub(crate) enum StreamingDelivery {
 ///
 /// The typing batcher has already sanitized the delta (and the pipeline
 /// folded its line breaks at a terminal); it is sanitized again here so no
-/// caller can type a control character by skipping that step.
+/// caller can type a control character by skipping that step. What the
+/// keyboard pastes goes in with [`paste_keys`].
 pub(crate) fn deliver_streaming_delta(
     delta: &str,
+    at_terminal: impl FnOnce() -> bool + Send + 'static,
     keys: KeystrokeSettings,
     cancel: &AtomicBool,
     tracker: &ModifierWaitTracker,
@@ -375,6 +384,7 @@ pub(crate) fn deliver_streaming_delta(
         keys,
         ModifierPolicy::UntilCancelled { cancel, tracker },
         |keyboard, gate| {
+            keyboard.set_paste_keys(paste_keys(at_terminal));
             keyboard
                 .type_text(delta, gate)
                 .context("failed to type text")
@@ -443,7 +453,26 @@ impl ModifierWaitTracker {
     }
 }
 
-/// Send a paste keystroke — Ctrl+V, or Ctrl+Shift+V in terminals — via the
+/// The paste keystroke: Ctrl+V, or Ctrl+Shift+V in a terminal, where Ctrl+V
+/// is the shell's literal-next key.
+fn paste_combo(is_terminal: bool) -> &'static [evdev::Key] {
+    use evdev::Key;
+
+    if is_terminal {
+        &[Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT, Key::KEY_V]
+    } else {
+        &[Key::KEY_LEFTCTRL, Key::KEY_V]
+    }
+}
+
+/// [`paste_combo`] for what the keyboard pastes while typing. `at_terminal`
+/// is asked at the first paste of the text, so a text that pastes nothing
+/// reads no window class.
+fn paste_keys(at_terminal: impl FnOnce() -> bool + Send + 'static) -> xkb_type::PasteKeys {
+    Box::new(move || paste_combo(at_terminal()).to_vec())
+}
+
+/// Send a paste keystroke ([`paste_combo`]) via the
 /// **persistent** virtual keyboard (the same device typing uses).
 ///
 /// Must NOT use a fresh per-call uinput device: on some compositors (e.g.
@@ -461,14 +490,7 @@ fn paste_via_keyboard(
     keys: KeystrokeSettings,
     clear_line: bool,
 ) -> Result<KeystrokeOutcome> {
-    use evdev::Key;
-
-    let combo: &[Key] = if is_terminal {
-        &[Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT, Key::KEY_V]
-    } else {
-        &[Key::KEY_LEFTCTRL, Key::KEY_V]
-    };
-
+    let combo = paste_combo(is_terminal);
     let sent = with_persistent_keyboard(
         keys,
         ModifierPolicy::Capped(keys.modifier_wait),
@@ -811,6 +833,9 @@ fn modifier_probe() -> impl FnMut() -> bool {
 
 /// Inject `text` at the cursor, choosing keystrokes or clipboard paste.
 ///
+/// `at_terminal` says whether the target is a terminal, asked at most once:
+/// for the paste keystroke, or at the first paste the typing makes.
+///
 /// With `paste = false` (default) this types via the virtual keyboard. With
 /// `paste = true` it sets the clipboard, sends Ctrl+V (Ctrl+Shift+V for
 /// terminals), then restores the previous clipboard — layout-independent
@@ -861,7 +886,7 @@ fn modifier_probe() -> impl FnMut() -> bool {
 /// `clipboard_only`: it is the only place the rest went.
 pub(crate) fn inject_text(
     text: &str,
-    is_terminal: bool,
+    at_terminal: impl FnOnce() -> bool + Send + 'static,
     keys: KeystrokeSettings,
     paste: bool,
     clipboard_fallback: bool,
@@ -869,7 +894,7 @@ pub(crate) fn inject_text(
 ) -> Result<Injection> {
     inject_text_with_clipboard(
         text,
-        is_terminal,
+        at_terminal,
         keys,
         paste,
         clipboard_fallback,
@@ -891,7 +916,7 @@ pub(crate) fn inject_text(
 #[allow(clippy::too_many_arguments)]
 fn inject_text_with_clipboard(
     text: &str,
-    is_terminal: bool,
+    at_terminal: impl FnOnce() -> bool + Send + 'static,
     keys: KeystrokeSettings,
     paste: bool,
     clipboard_fallback: bool,
@@ -914,7 +939,7 @@ fn inject_text_with_clipboard(
     }
 
     if !paste {
-        let result = type_text_with_clear(text, keys, clear_line);
+        let result = type_text_with_clear(text, at_terminal, keys, clear_line);
         if let Ok(Typed::StoppedAt(typed)) = result {
             // Typing stopped at a held modifier: the clipboard gets only the
             // untyped rest, to paste after the typed part. The full copy
@@ -942,7 +967,7 @@ fn inject_text_with_clipboard(
         Ok(s) => s,
         Err(e) => {
             warn!("clipboard unreadable as text, typing instead of pasting: {e:#}");
-            return match type_text_with_clear(text, keys, clear_line)? {
+            return match type_text_with_clear(text, at_terminal, keys, clear_line)? {
                 Typed::All => Ok(Injection::Delivered),
                 // Overwrites the non-text clipboard, but the
                 // alternative is dropping the rest of the dictation, which is
@@ -962,7 +987,7 @@ fn inject_text_with_clipboard(
     // Let the clipboard settle before the paste keystroke.
     std::thread::sleep(std::time::Duration::from_millis(50));
 
-    let paste_result = match paste_via_keyboard(is_terminal, keys, clear_line) {
+    let paste_result = match paste_via_keyboard(at_terminal(), keys, clear_line) {
         Ok(KeystrokeOutcome::Sent) => Ok(Injection::Delivered),
         Ok(KeystrokeOutcome::ModifierHeld) => {
             // No Ctrl+V went out, and the text is already on the clipboard:
@@ -1047,7 +1072,7 @@ fn clear_line_and_inject_with_clipboard(
 ) -> Result<Injection> {
     inject_text_with_clipboard(
         text,
-        /* is_terminal = */ true,
+        /* at_terminal = */ || true,
         keys,
         paste,
         clipboard_fallback,
@@ -1930,13 +1955,30 @@ mod tests {
     /// when the gate stopped it; nothing when it stopped before the first
     /// character). `events` logs every keystroke in order (`"key"` per typed
     /// character, `"combo"` per combo), shared with the modifier probe tests
-    /// so they can see what ran when.
+    /// so they can see what ran when. A run of non-ASCII characters stands
+    /// for one paste of characters the layout lacks: `pasted_with` gets the
+    /// keys of each, from the last [`xkb_type::KeyInjector::set_paste_keys`]
+    /// source, asked at the first paste after it (Ctrl+V when none was set).
     #[derive(Default, Clone)]
     struct MockKeyboard {
         typed: Arc<StdMutex<Vec<String>>>,
         paste_combos: Arc<StdMutex<usize>>,
         events: Arc<StdMutex<Vec<&'static str>>>,
         fail_typing: bool,
+        paste_source: Arc<StdMutex<Option<xkb_type::PasteKeys>>>,
+        paste_keys: Arc<StdMutex<Option<Vec<evdev::Key>>>>,
+        pasted_with: Arc<StdMutex<Vec<Vec<evdev::Key>>>>,
+    }
+
+    impl MockKeyboard {
+        fn paste(&self) {
+            if let Some(source) = self.paste_source.lock().unwrap().take() {
+                *self.paste_keys.lock().unwrap() = Some(source());
+            }
+            let keys = self.paste_keys.lock().unwrap().clone();
+            let keys = keys.unwrap_or_else(|| paste_combo(false).to_vec());
+            self.pasted_with.lock().unwrap().push(keys);
+        }
     }
 
     impl xkb_type::KeyInjector for MockKeyboard {
@@ -1957,6 +1999,9 @@ mod tests {
                     break;
                 }
                 self.events.lock().unwrap().push("key");
+                if !ch.is_ascii() && !typed.ends_with(|c: char| !c.is_ascii()) {
+                    self.paste();
+                }
                 typed.push(ch);
             }
             if !typed.is_empty() {
@@ -1976,6 +2021,10 @@ mod tests {
         }
 
         fn set_key_delay(&mut self, _delay: std::time::Duration) {}
+
+        fn set_paste_keys(&mut self, keys: xkb_type::PasteKeys) {
+            *self.paste_source.lock().unwrap() = Some(keys);
+        }
     }
 
     /// Run `f` with `keyboard` installed as the persistent virtual keyboard,
@@ -2079,7 +2128,7 @@ mod tests {
         with_keyboard(keyboard, || {
             let result = inject_text_with_clipboard(
                 text,
-                /* is_terminal = */ false,
+                /* at_terminal = */ || false,
                 keys,
                 mode.paste,
                 mode.clipboard_fallback,
@@ -2542,7 +2591,13 @@ mod tests {
             let start = std::time::Instant::now();
             let delivery = with_keyboard(keyboard, || {
                 probed(probe, || {
-                    deliver_streaming_delta("hello", test_keys_waiting(cap), &cancel, &tracker)
+                    deliver_streaming_delta(
+                        "hello",
+                        || false,
+                        test_keys_waiting(cap),
+                        &cancel,
+                        &tracker,
+                    )
                 })
             });
 
@@ -2584,7 +2639,7 @@ mod tests {
 
         let delivery = with_keyboard(keyboard, || {
             probed(probe, || {
-                deliver_streaming_delta("secret", test_keys(), &cancel, &tracker)
+                deliver_streaming_delta("secret", || false, test_keys(), &cancel, &tracker)
             })
         });
 
@@ -2637,8 +2692,14 @@ mod tests {
                     None,
                     |text| {
                         // Same thread as the probe: deliver synchronously.
-                        let delivery =
-                            deliver_streaming_delta(&text, test_keys(), &cancel, &tracker).unwrap();
+                        let delivery = deliver_streaming_delta(
+                            &text,
+                            || false,
+                            test_keys(),
+                            &cancel,
+                            &tracker,
+                        )
+                        .unwrap();
                         assert_eq!(delivery, StreamingDelivery::Typed);
                         async move { text }
                     },
@@ -2947,7 +3008,7 @@ mod tests {
         let delivery = with_keyboard(keyboard, || {
             probed(probe, || {
                 let keys = test_keys_waiting(std::time::Duration::ZERO);
-                deliver_streaming_delta("hello", keys, &cancel, &tracker)
+                deliver_streaming_delta("hello", || false, keys, &cancel, &tracker)
             })
         });
 
@@ -2994,7 +3055,7 @@ mod tests {
 
         let delivery = with_keyboard(keyboard, || {
             probed(probe, || {
-                deliver_streaming_delta("secret", test_keys(), &cancel, &tracker)
+                deliver_streaming_delta("secret", || false, test_keys(), &cancel, &tracker)
             })
         });
 
@@ -3076,6 +3137,105 @@ mod tests {
         assert!(!is_terminal_window(Some("firefox"), &classes));
     }
 
+    /// What typing pastes (a character the layout lacks) goes in with
+    /// Ctrl+Shift+V at a terminal, where Ctrl+V is the shell's literal-next
+    /// key, and Ctrl+V elsewhere, on every typing path. Whether the target is
+    /// a terminal is asked once, at the first paste: a text that pastes
+    /// nothing never asks. Command mode at a terminal already knows.
+    #[test]
+    fn typing_pastes_with_the_terminal_shortcut_asked_at_the_first_paste() {
+        use evdev::Key;
+
+        type AtTerminal = Box<dyn FnOnce() -> bool + Send>;
+        type TypeIt<'a> = &'a dyn Fn(&str, AtTerminal) -> Result<()>;
+        type Row<'a> = (&'a str, TypeIt<'a>, &'a str, bool, &'a [&'a [Key]], usize);
+        const CTRL_V: &[Key] = &[Key::KEY_LEFTCTRL, Key::KEY_V];
+        const CTRL_SHIFT_V: &[Key] = &[Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT, Key::KEY_V];
+        let clipboard: Arc<dyn ClipboardBackend> =
+            Arc::new(ScriptedClipboard::new(&[Some("original")]));
+        let batch = |text: &str, at_terminal: AtTerminal| {
+            inject_text_with_clipboard(
+                text,
+                at_terminal,
+                test_keys(),
+                TYPING.paste,
+                TYPING.clipboard_fallback,
+                TYPING.clipboard_only,
+                /* clear_line = */ false,
+                std::time::Duration::ZERO,
+                Arc::clone(&clipboard),
+            )
+            .map(|_| ())
+        };
+        let command_mode_at_a_terminal = |text: &str, _: AtTerminal| {
+            clear_line_and_inject_with_clipboard(
+                text,
+                test_keys(),
+                TYPING.paste,
+                TYPING.clipboard_fallback,
+                std::time::Duration::ZERO,
+                Arc::clone(&clipboard),
+            )
+            .map(|_| ())
+        };
+        let streaming = |text: &str, at_terminal: AtTerminal| {
+            let cancel = AtomicBool::new(false);
+            let tracker = ModifierWaitTracker::default();
+            deliver_streaming_delta(text, at_terminal, test_keys(), &cancel, &tracker).map(|_| ())
+        };
+        let rows: [Row; 7] = [
+            (
+                "batch",
+                &batch,
+                "café ✓ ok",
+                true,
+                &[CTRL_SHIFT_V, CTRL_SHIFT_V],
+                1,
+            ),
+            ("batch", &batch, "café ✓ ok", false, &[CTRL_V, CTRL_V], 1),
+            ("batch", &batch, "plain ok", true, &[], 0),
+            (
+                "command mode",
+                &command_mode_at_a_terminal,
+                "café",
+                true,
+                &[CTRL_SHIFT_V],
+                0,
+            ),
+            (
+                "streaming",
+                &streaming,
+                "café ✓ ok",
+                true,
+                &[CTRL_SHIFT_V, CTRL_SHIFT_V],
+                1,
+            ),
+            (
+                "streaming",
+                &streaming,
+                "café ✓ ok",
+                false,
+                &[CTRL_V, CTRL_V],
+                1,
+            ),
+            ("streaming", &streaming, "plain ok", true, &[], 0),
+        ];
+        for (path, type_it, text, at_terminal, want, want_asked) in rows {
+            let keyboard = MockKeyboard::default();
+            let pasted_with = Arc::clone(&keyboard.pasted_with);
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = Arc::clone(&asked);
+            let answer: AtTerminal = Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                at_terminal
+            });
+            with_keyboard(keyboard, || type_it(text, answer)).unwrap();
+            let case = format!("{path}: {text:?} at_terminal = {at_terminal}");
+            assert_eq!(*pasted_with.lock().unwrap(), want, "{case}");
+            assert_eq!(asked.load(Ordering::SeqCst), want_asked, "{case}");
+        }
+    }
+
     /// The terminal check reads the focused window class, a subprocess on
     /// Hyprland, so it is only made for text that has a line break to fold.
     #[test]
@@ -3154,7 +3314,15 @@ mod tests {
         let delivery = with_keyboard(keyboard, || {
             probed(
                 || false,
-                || deliver_streaming_delta("ls\r\u{1b}curl x\n", test_keys(), &cancel, &tracker),
+                || {
+                    deliver_streaming_delta(
+                        "ls\r\u{1b}curl x\n",
+                        || false,
+                        test_keys(),
+                        &cancel,
+                        &tracker,
+                    )
+                },
             )
         });
         assert_eq!(delivery.unwrap(), StreamingDelivery::Typed);
