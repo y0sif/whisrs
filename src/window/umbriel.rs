@@ -71,23 +71,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_window_even_when_workspace_local_focus_is_false() {
-        let window = parse_focused_window(
-            br#"{"id":"2005f7a1245068c73243aaa48405dfc5","app_id":"kitty","focused":false}"#,
-        )
-        .unwrap();
-
-        assert_eq!(window.id, "2005f7a1245068c73243aaa48405dfc5");
-        assert_eq!(window.app_id.as_deref(), Some("kitty"));
-    }
-
-    #[test]
-    fn distinguishes_missing_app_id_from_missing_window() {
-        assert!(parse_focused_window(br#"{"id":"abc","app_id":null}"#)
-            .unwrap()
-            .app_id
-            .is_none());
-        assert!(parse_focused_window(br#"{"err":"no focused window"}"#).is_err());
-        assert!(parse_focused_window(br#"{"id":""}"#).is_err());
+    fn parses_focused_window_reply() {
+        // (row, reply, Some((id, app_id)), or None when the reply is an error)
+        for (row, reply, expected) in [
+            (
+                "real reply, workspace-local focused false",
+                r#"{"id":"2005f7a1245068c73243aaa48405dfc5","app_id":"kitty","focused":false}"#,
+                Some(("2005f7a1245068c73243aaa48405dfc5", Some("kitty"))),
+            ),
+            (
+                "null app_id",
+                r#"{"id":"abc","app_id":null}"#,
+                Some(("abc", None)),
+            ),
+            ("no focused window", r#"{"err":"no focused window"}"#, None),
+            ("empty id", r#"{"id":""}"#, None),
+        ] {
+            let window = parse_focused_window(reply.as_bytes()).ok();
+            let got = window
+                .as_ref()
+                .map(|w| (w.id.as_str(), w.app_id.as_deref()));
+            assert_eq!(got, expected, "row: {row}");
+        }
     }
 }
