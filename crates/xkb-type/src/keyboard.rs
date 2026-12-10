@@ -30,7 +30,7 @@ macro_rules! warn {
 }
 
 use crate::keymap::{KeyboardLayout, XkbKeymap};
-use crate::{default_clipboard, run_gated, ClipboardBackend, KeyMapping, KeyTap, Typed};
+use crate::{default_clipboard, run_gated, ClipboardBackend, KeyMapping, KeyTap, PasteKeys, Typed};
 
 /// Delay after creating the virtual device on the runtime path (e.g. when
 /// the daemon re-creates the keyboard after an error). Short, because this
@@ -64,6 +64,9 @@ enum Sink {
     /// The X server via XTEST: events are queued on the X connection.
     #[cfg(feature = "xtest")]
     Xtest(Box<crate::xtest::XtestSink>),
+    /// Tests: every (code, pressed) event, in order.
+    #[cfg(test)]
+    Recorder(Vec<(u16, bool)>),
 }
 
 impl Sink {
@@ -75,6 +78,8 @@ impl Sink {
             }
             #[cfg(feature = "xtest")]
             Sink::Xtest(xtest) => xtest.key(code, pressed)?,
+            #[cfg(test)]
+            Sink::Recorder(events) => events.push((code, pressed)),
         }
         Ok(())
     }
@@ -85,6 +90,8 @@ impl Sink {
             Sink::Uinput(_) => Ok(()),
             #[cfg(feature = "xtest")]
             Sink::Xtest(xtest) => xtest.flush(),
+            #[cfg(test)]
+            Sink::Recorder(_) => Ok(()),
         }
     }
 
@@ -97,6 +104,8 @@ impl Sink {
             Sink::Uinput(_) => UINPUT_MIN_DELAY,
             #[cfg(feature = "xtest")]
             Sink::Xtest(_) => Duration::ZERO,
+            #[cfg(test)]
+            Sink::Recorder(_) => Duration::ZERO,
         }
     }
 
@@ -106,6 +115,8 @@ impl Sink {
             Sink::Uinput(_) => Ok(()),
             #[cfg(feature = "xtest")]
             Sink::Xtest(xtest) => xtest.sync(),
+            #[cfg(test)]
+            Sink::Recorder(_) => Ok(()),
         }
     }
 }
@@ -162,6 +173,7 @@ pub struct Keyboard {
     clipboard: Arc<dyn ClipboardBackend>,
     key_delay: Duration,
     managed_layouts: bool,
+    paste_keys: PasteKeySource,
 }
 
 impl Keyboard {
@@ -185,6 +197,7 @@ impl Keyboard {
         let keymap = XkbKeymap::from_layout(&layout)?;
         let mut keyboard = Self::with_components(keymap, default_clipboard(), key_delay)?;
         keyboard.managed_layouts = true;
+        keyboard.paste_keys.session = Some(layout);
         Ok(keyboard)
     }
 
@@ -207,6 +220,7 @@ impl Keyboard {
             INITIAL_WARMUP_DELAY,
         )?;
         keyboard.managed_layouts = true;
+        keyboard.paste_keys.session = Some(layout);
         Ok(keyboard)
     }
 
@@ -224,6 +238,7 @@ impl Keyboard {
         let detected = KeyboardLayout {
             layout: layout.to_string(),
             variant: variant.unwrap_or("").to_string(),
+            options: String::new(),
         };
         let keymap = XkbKeymap::from_layout(&detected)?;
         Self::with_components(keymap, default_clipboard(), key_delay)
@@ -287,6 +302,7 @@ impl Keyboard {
             clipboard: Arc::from(clipboard),
             key_delay,
             managed_layouts: false,
+            paste_keys: PasteKeySource::default(),
         })
     }
 
@@ -307,7 +323,7 @@ impl Keyboard {
     pub fn new_xtest(key_delay: Duration) -> anyhow::Result<Self> {
         let layout = KeyboardLayout::detect();
         let keymap = XkbKeymap::from_layout(&layout)?;
-        let sink = Sink::Xtest(Box::new(crate::xtest::XtestSink::connect(layout)?));
+        let sink = Sink::Xtest(Box::new(crate::xtest::XtestSink::connect(layout.clone())?));
         debug!("XTEST keyboard connected");
         Ok(Self {
             sink,
@@ -315,12 +331,27 @@ impl Keyboard {
             clipboard: Arc::from(default_clipboard()),
             key_delay,
             managed_layouts: false,
+            paste_keys: PasteKeySource {
+                session: Some(layout),
+                ..PasteKeySource::default()
+            },
         })
     }
 
     // -----------------------------------------------------------------------
     // Public API
     // -----------------------------------------------------------------------
+
+    /// Paste what the keymap lacks with the keys `keys` gives (Ctrl+V until
+    /// this is called), such as Ctrl+Shift+V for a terminal. Keys that would
+    /// switch the layout group as a paste sends them (Ctrl+Shift+V with
+    /// `grp:ctrl_shift_toggle`) give way to Ctrl+V. That check needs the
+    /// session's XKB options, which only `new`, `new_prewarm` and
+    /// `new_xtest` read, from the same source as the layout. See
+    /// [`crate::KeyInjector::set_paste_keys`].
+    pub fn set_paste_keys(&mut self, keys: PasteKeys) {
+        self.paste_keys.set(keys);
+    }
 
     pub fn set_key_delay(&mut self, key_delay: Duration) {
         self.key_delay = key_delay;
@@ -342,7 +373,8 @@ impl Keyboard {
     /// Characters found in the keymap are typed via direct key events
     /// (with Shift/AltGr modifiers as needed, including dead-key sequences).
     /// Characters *not* found in the keymap are accumulated and pasted as
-    /// a batch via the clipboard (Ctrl+V), with clipboard save/restore
+    /// a batch via the clipboard (Ctrl+V, or the keys from
+    /// [`Keyboard::set_paste_keys`]), with clipboard save/restore
     /// so the user's clipboard is not permanently overwritten.
     ///
     /// Types everything; [`Keyboard::type_text_gated`] (and
@@ -391,6 +423,8 @@ impl Keyboard {
         match &mut self.sink {
             Sink::Xtest(xtest) => xtest,
             Sink::Uinput(_) => unreachable!("not an XTEST keyboard"),
+            #[cfg(test)]
+            Sink::Recorder(_) => unreachable!("not an XTEST keyboard"),
         }
     }
 
@@ -597,27 +631,75 @@ impl Keyboard {
         self.pause()
     }
 
-    /// Inject Ctrl+V to paste from clipboard.
-    fn inject_ctrl_v(&mut self) -> anyhow::Result<()> {
-        self.set_modifier(Key::KEY_LEFTCTRL, true)?;
-        self.sink.key(Key::KEY_V.code(), true)?;
-        self.pause()?;
-        self.sink.key(Key::KEY_V.code(), false)?;
-        self.pause()?;
-        self.set_modifier(Key::KEY_LEFTCTRL, false)?;
-        // The paste must reach the server before the clipboard is restored.
-        self.sink.sync()
-    }
-
-    /// Paste `text` through the clipboard with Ctrl+V, then restore the
-    /// clipboard (see [`paste_with_restore`]). [`Keyboard::inject_ctrl_v`]
-    /// syncs, so the keys reach the server before the wait starts.
+    /// Paste `text` through the clipboard with the paste keys (Ctrl+V, or
+    /// those from [`Keyboard::set_paste_keys`]), then restore the clipboard
+    /// (see [`paste_with_restore`]). [`Keyboard::send_combo`] syncs, so the
+    /// keys reach the server before the wait starts.
     fn paste_text(&mut self, text: &str) -> anyhow::Result<()> {
         let clipboard = Arc::clone(&self.clipboard);
+        let keys = self.paste_keys.keys().to_vec();
         paste_with_restore(clipboard.as_ref(), text, PASTE_READ_WAIT, || {
-            self.release_all_modifiers()?;
-            self.inject_ctrl_v()
+            self.send_combo(&keys)
         })
+    }
+}
+
+/// The paste keys until [`Keyboard::set_paste_keys`] is called.
+const CTRL_V: [Key; 2] = [Key::KEY_LEFTCTRL, Key::KEY_V];
+
+/// The keys a [`Keyboard`] pastes with: Ctrl+V, or what the last
+/// [`PasteKeys`] gave, asked at the first paste after it was set.
+struct PasteKeySource {
+    keys: Vec<Key>,
+    pending: Option<PasteKeys>,
+    /// The detected layouts and options; `None` keeps the keys as given.
+    session: Option<KeyboardLayout>,
+    /// The last keys checked against `session`, and whether they switch its
+    /// layout group.
+    checked: Option<(Vec<Key>, bool)>,
+}
+
+impl Default for PasteKeySource {
+    fn default() -> Self {
+        Self {
+            keys: CTRL_V.to_vec(),
+            pending: None,
+            session: None,
+            checked: None,
+        }
+    }
+}
+
+impl PasteKeySource {
+    fn set(&mut self, keys: PasteKeys) {
+        self.pending = Some(keys);
+    }
+
+    fn keys(&mut self) -> &[Key] {
+        if let Some(pending) = self.pending.take() {
+            self.keys = pending();
+            if self.keys != CTRL_V && self.switch_group() {
+                debug!("the paste keys switch the keyboard layout; pasting with Ctrl+V");
+                self.keys = CTRL_V.to_vec();
+            }
+        }
+        &self.keys
+    }
+
+    /// Whether `keys` switch the layout group of `session`, answered again
+    /// only when they differ from the last keys checked.
+    fn switch_group(&mut self) -> bool {
+        match &self.checked {
+            Some((keys, switches)) if *keys == self.keys => *switches,
+            _ => {
+                let switches = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.paste_keys_switch_group(&self.keys));
+                self.checked = Some((self.keys.clone(), switches));
+                switches
+            }
+        }
     }
 }
 
@@ -836,6 +918,95 @@ mod tests {
             app.join().unwrap();
         }
         assert_eq!(*document.lock().unwrap(), "שלוםעולם");
+    }
+
+    /// The paste keys are Ctrl+V until set. A source that is set is asked at
+    /// the first paste the gate lets through, and its keys serve every later
+    /// paste of the text; it is never asked when nothing is pasted. Its
+    /// Ctrl+Shift+V becomes Ctrl+V when pressing it switches the session's
+    /// layout group.
+    #[test]
+    fn paste_keys_are_asked_once_at_the_first_paste() {
+        use crate::KeyInjector;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const CTRL_V: &[Key] = &[Key::KEY_LEFTCTRL, Key::KEY_V];
+        const CTRL_SHIFT_V: &[Key] = &[Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT, Key::KEY_V];
+        // (text, whether paste keys are set, whether Ctrl+Shift switches the
+        // session's layout group, the offset the gate stops at, the keys of
+        // each paste, how often the source is asked)
+        type Row<'a> = (&'a str, bool, bool, Option<usize>, &'a [&'a [Key]], usize);
+        let rows: [Row; 5] = [
+            ("a✓", false, false, None, &[CTRL_V], 0),
+            ("✓a✓", true, false, None, &[CTRL_SHIFT_V, CTRL_SHIFT_V], 1),
+            ("ab", true, false, None, &[], 0),
+            ("a✓", true, false, Some(1), &[], 0),
+            ("✓a✓", true, true, None, &[CTRL_V, CTRL_V], 1),
+        ];
+        for (text, set, switches, stop_at, want, want_asked) in rows {
+            let case = format!("{text:?} set = {set}, switches = {switches}, stop at {stop_at:?}");
+            let (layouts, options) = if switches {
+                ("us,ru", "grp:ctrl_shift_toggle")
+            } else {
+                ("us", "")
+            };
+            let session = KeyboardLayout {
+                layout: layouts.into(),
+                variant: String::new(),
+                options: options.into(),
+            };
+            let mut keyboard = Keyboard {
+                sink: Sink::Recorder(Vec::new()),
+                keymap: XkbKeymap::from_layout(&session).expect(&case),
+                clipboard: Arc::new(FakeClipboard(std::sync::Mutex::new(String::new()))),
+                key_delay: Duration::ZERO,
+                managed_layouts: false,
+                paste_keys: PasteKeySource {
+                    session: Some(session),
+                    ..PasteKeySource::default()
+                },
+            };
+            let asked = Arc::new(AtomicUsize::new(0));
+            if set {
+                let counter = Arc::clone(&asked);
+                KeyInjector::set_paste_keys(
+                    &mut keyboard,
+                    Box::new(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        CTRL_SHIFT_V.to_vec()
+                    }),
+                );
+            }
+            let mut gate = |at: usize| match stop_at {
+                Some(stop) if at >= stop => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            };
+            let typed = KeyInjector::type_text(&mut keyboard, text, &mut gate).expect(&case);
+            assert_eq!(
+                typed,
+                stop_at.map_or(Typed::All, Typed::StoppedAt),
+                "{case}"
+            );
+            let Sink::Recorder(events) = &keyboard.sink else {
+                unreachable!()
+            };
+            // The keys held when V goes down: one entry per paste.
+            let mut held = Vec::new();
+            let mut pastes = Vec::new();
+            for &(code, pressed) in events {
+                let key = Key::new(code);
+                if pressed {
+                    held.push(key);
+                    if key == Key::KEY_V {
+                        pastes.push(held.clone());
+                    }
+                } else {
+                    held.retain(|&k| k != key);
+                }
+            }
+            assert_eq!(pastes, want, "{case}");
+            assert_eq!(asked.load(Ordering::SeqCst), want_asked, "{case}: asked");
+        }
     }
 
     /// The gate is asked once per step, so a break mid-text stops at a step

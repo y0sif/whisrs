@@ -169,7 +169,19 @@ pub trait KeyInjector: Send {
 
     /// Set the inter-event delay used between injected key events.
     fn set_key_delay(&mut self, delay: std::time::Duration);
+
+    /// Set where the keys of a clipboard paste (of characters the backend
+    /// cannot type) come from: Ctrl+V until this is called. `keys` is called
+    /// at the first paste after this call, once the gate lets it through, and
+    /// never if nothing is pasted; its keys serve every paste until the next
+    /// call, unless the implementor must swap them (see
+    /// `Keyboard::set_paste_keys`).
+    fn set_paste_keys(&mut self, keys: PasteKeys);
 }
+
+/// The source of a clipboard paste's keys, for
+/// [`KeyInjector::set_paste_keys`]: called at most once.
+pub type PasteKeys = Box<dyn FnOnce() -> Vec<evdev::Key> + Send>;
 
 impl KeyInjector for Keyboard {
     fn type_text(
@@ -190,6 +202,10 @@ impl KeyInjector for Keyboard {
 
     fn set_key_delay(&mut self, delay: std::time::Duration) {
         Keyboard::set_key_delay(self, delay)
+    }
+
+    fn set_paste_keys(&mut self, keys: PasteKeys) {
+        Keyboard::set_paste_keys(self, keys)
     }
 }
 

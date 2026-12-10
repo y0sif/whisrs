@@ -138,20 +138,23 @@ and copy and paste use the terminal's own shortcuts. In a terminal:
   [What happens to the LLM's reply](#what-happens-to-the-llms-reply)), and a dictation's
   line breaks become spaces;
 - the selection copy falls back to Ctrl+Shift+C after the primary selection (stock xterm and
-  urxvt bind none, so there it copies nothing), and `paste = true` sends Ctrl+Shift+V.
+  urxvt bind none, so there it copies nothing), and a paste sends Ctrl+Shift+V: `paste = true`,
+  and typing's paste of a character the keyboard layout lacks (Ctrl+V if Ctrl+Shift switches
+  your layout, so the terminal misses that character).
 
 With `clipboard_only = true`, only the copy shortcut applies. whisrs spots a terminal by the
-focused window's class, and focuses the window you started in again before typing. Both need
-the compositor to report the focused window, as Hyprland, Niri, Sway and X11 do; on GNOME and
-KDE every window is an ordinary one, and text goes to the window focused when it is typed.
+focused window's class, and focuses the window you started in again before typing. Both need the
+compositor to report the focused window, as Hyprland, Niri, Sway, Umbriel and X11 do; on GNOME
+and KDE every window is an ordinary one, and text goes to the window focused when it is typed.
 
 `[input] terminal_classes` adds classes to the built-in list, such as an `st` build with
 its own `termname` or a dropdown window like `kitty-dropdown`. An entry matches the whole
 class in any case, so `st` does not match `steam`. List only terminals: elsewhere command
 mode's Ctrl+A, Ctrl+K empties the text field, and Ctrl+Shift+C opens a browser's DevTools.
 Read the class with `hyprctl activewindow`, `niri msg focused-window`, `swaymsg -t get_tree`
-(`app_id`, or `window_properties.class`) or `xprop WM_CLASS` (the second string); for one that
-does not match, `RUST_LOG=debug whisrsd` logs an `is_terminal_class(...)` line with the verdict.
+(`app_id`, or `window_properties.class`), `umbriel focused-window` (`app_id`) or
+`xprop WM_CLASS` (the second string); for one that does not match, `RUST_LOG=debug whisrsd`
+logs an `is_terminal_class(...)` line with the verdict.
 
 ## LLM commands
 
