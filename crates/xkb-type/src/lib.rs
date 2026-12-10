@@ -174,7 +174,8 @@ pub trait KeyInjector: Send {
     /// cannot type) come from: Ctrl+V until this is called. `keys` is called
     /// at the first paste after this call, once the gate lets it through, and
     /// never if nothing is pasted; its keys serve every paste until the next
-    /// call.
+    /// call, unless the implementor must swap them (see
+    /// `Keyboard::set_paste_keys`).
     fn set_paste_keys(&mut self, keys: PasteKeys);
 }
 

@@ -1045,6 +1045,7 @@ mod tests {
         let fallback = KeyboardLayout {
             layout: String::new(),
             variant: String::new(),
+            options: String::new(),
         };
         GroupKeymap::compile((names(layouts, ""), group, locked), &fallback).unwrap()
     }

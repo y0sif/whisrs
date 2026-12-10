@@ -130,7 +130,8 @@ and copy and paste use the terminal's own shortcuts. In a terminal:
   line breaks become spaces;
 - the selection copy falls back to Ctrl+Shift+C after the primary selection (stock xterm and
   urxvt bind none, so there it copies nothing), and a paste sends Ctrl+Shift+V: `paste = true`,
-  and typing's paste of a character the keyboard layout lacks.
+  and typing's paste of a character the keyboard layout lacks (Ctrl+V if Ctrl+Shift switches
+  your layout, so the terminal misses that character).
 
 With `clipboard_only = true`, only the copy shortcut applies. whisrs spots a terminal by the
 focused window's class, and focuses the window you started in again before typing. Both need the
