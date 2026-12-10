@@ -457,7 +457,7 @@ async fn command_mode_background_inner(
     //
     // `is_terminal` can only ever be true where
     // `WindowTracker::get_focused_window_class()` is implemented, which is
-    // Hyprland, Niri, Sway and X11. It returns `None` on KWin and GNOME
+    // Hyprland, Niri, Sway, Umbriel and X11. It returns `None` on KWin and GNOME
     // (`src/window/dbus.rs`: GNOME would need a Shell extension, KWin the
     // `org_kde_plasma_window_management` Wayland protocol), so it stays
     // false there and terminals fall back to plain injection at the
