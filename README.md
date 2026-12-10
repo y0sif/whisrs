@@ -138,7 +138,7 @@ whisrs runs on every Wayland compositor and on X11. Typing, hotkeys, read-aloud,
 
 | Desktop | Window tracking | Overlay |
 |---|---|---|
-| Hyprland, Niri, Sway | Yes | Yes |
+| Hyprland, Niri, Sway, Umbriel | Yes | Yes |
 | X11, any desktop | Yes | Yes |
 | KDE Plasma (Wayland) | No | Yes |
 | GNOME (Wayland) | No | Recording pill through the bundled [Shell extension](docs/configuration.md#gnome-overlay); no agent overlay |
