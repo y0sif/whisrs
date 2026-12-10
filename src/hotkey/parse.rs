@@ -208,7 +208,7 @@ fn bare_allowed(key: Key) -> bool {
 /// Whether `key` is a mouse button a hotkey can name: the middle button and
 /// the side buttons. Not the left and right buttons: a hotkey on them would
 /// fire on every click.
-pub fn is_mouse_button(key: Key) -> bool {
+pub(super) fn is_mouse_button(key: Key) -> bool {
     matches!(
         key,
         Key::BTN_MIDDLE | Key::BTN_SIDE | Key::BTN_EXTRA | Key::BTN_FORWARD | Key::BTN_BACK
@@ -474,15 +474,21 @@ mod tests {
         assert_eq!(binding.trigger, Key::KEY_SCROLLLOCK);
     }
 
-    /// A mouse button binds alone, never with a modifier.
+    /// Mouse buttons bind alone, never with a modifier.
     #[test]
     fn mouse_buttons_bind_alone_only() {
-        for (spec, key) in [
-            ("MouseSide", Some(Key::BTN_SIDE)),
-            ("Super+MouseSide", None),
+        for (name, key) in [
+            ("MouseMiddle", Key::BTN_MIDDLE),
+            ("MouseSide", Key::BTN_SIDE),
+            ("MouseExtra", Key::BTN_EXTRA),
+            ("MouseForward", Key::BTN_FORWARD),
+            ("MouseBack", Key::BTN_BACK),
         ] {
-            let binding = parse_hotkey(spec).ok();
-            assert_eq!(binding.as_ref().map(|b| b.trigger), key, "{spec}");
+            assert_eq!(parse_hotkey(name).unwrap().trigger, key, "{name}");
+            assert!(
+                parse_hotkey(&format!("Super+{name}")).is_err(),
+                "Super+{name}"
+            );
         }
     }
 

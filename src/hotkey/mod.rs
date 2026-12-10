@@ -69,9 +69,9 @@ pub async fn start_hotkey_listener(
         .filter(|&k| parse::is_mouse_button(k))
         .collect();
 
-    // Each listener's task, and whether its device is a keyboard (else a
-    // mouse).
-    let mut listeners: HashMap<NodeId, (tokio::task::JoinHandle<()>, bool)> = HashMap::new();
+    // Each listener's task, and whether its device is a keyboard and/or a
+    // mouse (a combo device can be both).
+    let mut listeners: HashMap<NodeId, (tokio::task::JoinHandle<()>, bool, bool)> = HashMap::new();
     // Not keyboards or mice to use, or our own devices: remembered so they
     // are not reopened.
     let mut non_keyboards = HashSet::new();
@@ -88,11 +88,11 @@ pub async fn start_hotkey_listener(
         match input_nodes() {
             Ok(nodes) => {
                 // A listener that ended is dropped, so its node is reopened.
-                listeners.retain(|_, (task, _)| !task.is_finished());
+                listeners.retain(|_, (task, _, _)| !task.is_finished());
                 let (added, removed) =
                     diff_nodes(listeners.keys().chain(non_keyboards.iter()), &nodes);
                 for node in removed {
-                    if let Some((task, _)) = listeners.remove(&node) {
+                    if let Some((task, _, _)) = listeners.remove(&node) {
                         task.abort();
                     }
                     non_keyboards.remove(&node);
@@ -106,18 +106,16 @@ pub async fn start_hotkey_listener(
                             continue;
                         }
                     };
+                    let name = device.name().unwrap_or("unknown").to_string();
                     let keyboard = is_keyboard(&device, &node.0, &OWN_DEVICE_NAMES);
-                    let mouse = || {
-                        let name = device.name().unwrap_or("unknown");
-                        device
+                    let mouse = !mouse_buttons.is_empty()
+                        && device
                             .supported_keys()
-                            .is_some_and(|keys| is_mouse(name, keys, &mouse_buttons))
-                    };
-                    if !keyboard && !mouse() {
+                            .is_some_and(|keys| is_mouse(&name, keys, &mouse_buttons));
+                    if !keyboard && !mouse {
                         non_keyboards.insert(node);
                         continue;
                     }
-                    let name = device.name().unwrap_or("unknown").to_string();
                     let kind = if keyboard { "keyboard" } else { "mouse" };
                     info!("hotkey listener monitoring {kind}: {name}");
                     let bindings: Vec<_> = actions
@@ -143,17 +141,19 @@ pub async fn start_hotkey_listener(
                                 }
                             }),
                             keyboard,
+                            mouse,
                         ),
                     );
                 }
-                let keyboards = listeners.values().filter(|(_, keyboard)| *keyboard).count();
-                if keyboards == 0 {
+                let has_keyboard = listeners.values().any(|(_, keyboard, _)| *keyboard);
+                let has_mouse = listeners.values().any(|(_, _, mouse)| *mouse);
+                if !has_keyboard {
                     idle_scans += 1;
                 } else {
                     idle_scans = 0;
                     denied = false;
                 }
-                if mouse_buttons.is_empty() || listeners.len() > keyboards {
+                if mouse_buttons.is_empty() || has_mouse {
                     mouseless_scans = 0;
                 } else {
                     mouseless_scans += 1;
@@ -398,9 +398,8 @@ fn is_keyboard(device: &Device, path: &Path, skip_names: &[&str]) -> bool {
 }
 
 /// Whether a device named `name` with `keys` is a mouse with one of the
-/// bound `buttons`: it has a
-/// left button, is no touchpad (those report finger tools) and is not one
-/// of whisrs's own devices.
+/// bound `buttons`: it has a left button, is no touchpad (those report
+/// finger tools) and is not one of whisrs's own devices.
 fn is_mouse(name: &str, keys: &AttributeSetRef<Key>, buttons: &HashSet<Key>) -> bool {
     keys.contains(Key::BTN_LEFT)
         && !keys.contains(Key::BTN_TOOL_FINGER)
@@ -919,6 +918,7 @@ mod tests {
                 &[BTN_LEFT, BTN_SIDE][..],
                 true,
             ),
+            ("no left button", "remote", &[BTN_SIDE], false),
             (
                 "another button only",
                 "mouse",
