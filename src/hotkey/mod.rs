@@ -24,12 +24,13 @@ use crate::{Command, HoldAction, HotkeyConfig};
 use hold::HoldMachine;
 pub use parse::{hotkey_parts, parse_hotkey, HotkeyBinding, KEY_NAMES, MODIFIER_NAMES};
 
-/// How often to discover newly connected or disconnected keyboards.
+/// How often to discover newly connected or disconnected keyboards and mice.
 const HOTKEY_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Scans in a row with no keyboard listener before the one warning (~10 s).
-/// Boot needs the grace period: keyboards, and udev's `input` group on their
-/// nodes, can arrive after the daemon starts.
+/// Scans in a row with no keyboard listener, or no mouse for the bound
+/// buttons, before the one warning about it (~10 s). Boot needs the grace
+/// period: devices, and udev's `input` group on their nodes, can arrive
+/// after the daemon starts.
 const HOTKEY_WARN_SCANS: u32 = 5;
 
 /// Names of whisrs's own uinput devices: the typing keyboard and the selection copy's keyboard.
@@ -44,10 +45,10 @@ struct HotkeyAction {
 
 /// Start the global hotkey listener.
 ///
-/// Enumerates keyboard input devices other than whisrs's own, listens for key
-/// events, and sends matching commands through the provided channel. Rescans
-/// for keyboards while running so hotplugged devices and late permission
-/// changes are picked up.
+/// Enumerates keyboards, and mice with a bound button, other than whisrs's
+/// own, listens for key events, and sends matching commands through the
+/// provided channel. Rescans while running so hotplugged devices and late
+/// permission changes are picked up.
 pub async fn start_hotkey_listener(
     config: &HotkeyConfig,
     llm_commands: &[LlmCommandConfig],
@@ -977,7 +978,8 @@ mod tests {
             ("keyboard skips mouse button", true, false, BTN_SIDE, false),
             ("mouse takes mouse button", false, true, BTN_SIDE, true),
             ("mouse skips key", false, true, Key::KEY_F13, false),
-            ("combo takes both", true, true, BTN_SIDE, true),
+            ("combo takes mouse button", true, true, BTN_SIDE, true),
+            ("combo takes key", true, true, Key::KEY_F13, true),
         ] {
             assert_eq!(
                 accepts_trigger(keyboard, mouse, trigger),

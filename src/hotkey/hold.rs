@@ -1,6 +1,7 @@
 //! Push-to-talk: the hold state machine behind `[hotkeys] hold`.
 //!
-//! Each device's listener runs one machine. The trigger pressed with exactly
+//! Each listener on a device that can send the trigger (a mouse for a mouse
+//! button, a keyboard for a key) runs one machine. The trigger pressed with exactly
 //! its modifiers held starts dictation; its release stops and transcribes,
 //! or cancels when it came sooner than [`HOLD_MIN`]. Any other key pressed on
 //! that device while the trigger is down makes the hold a shortcut: the

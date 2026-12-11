@@ -21,7 +21,7 @@ pub struct HotkeyBinding {
 /// else needs a modifier: devices are not grabbed, so a bare letter would
 /// fire on every keystroke while still reaching the focused window. A mouse
 /// button ([`is_mouse_button`]) is bound bare only: each device is matched
-/// on its own, and a mouse never sees the keyboard's modifiers.
+/// on its own, and a mouse does not see a separate keyboard's modifiers.
 pub fn parse_hotkey(s: &str) -> anyhow::Result<HotkeyBinding> {
     let parts: Vec<&str> = s.split('+').map(|p| p.trim()).collect();
     if s.trim().is_empty() {
@@ -57,8 +57,8 @@ pub fn parse_hotkey(s: &str) -> anyhow::Result<HotkeyBinding> {
         .ok_or_else(|| anyhow::anyhow!("unknown key '{trigger_str}' in hotkey '{s}'"))?;
     if is_mouse_button(trigger) {
         anyhow::bail!(
-            "a mouse button is bound alone (e.g. \"{trigger_str}\"): the mouse does not see \
-             the keyboard's modifiers, got: {s}"
+            "a mouse button is bound alone (e.g. \"{trigger_str}\"): a mouse does not see a \
+             separate keyboard's modifiers, got: {s}"
         );
     }
 

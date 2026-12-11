@@ -79,8 +79,9 @@ whisrs listen for its own global hotkeys in `[hotkeys]`, `[[llm_commands]]` and 
   combo both fire, and whisrs warns at startup. Keys are
   [physical positions](troubleshooting.md#hotkey-keys-are-physical-positions-not-layout-characters),
   not the characters of your layout.
-- A mouse button binds alone (no modifiers): `MouseMiddle`, `MouseSide`, `MouseExtra` (thumb
-  buttons), `MouseForward`, `MouseBack`. Not grabbed: prefer a thumb button (middle click pastes).
+- A mouse button binds alone, and modifiers on a separate keyboard do not stop it: `MouseMiddle`,
+  `MouseSide` (back thumb button), `MouseExtra` (forward), `MouseForward`, `MouseBack` (few mice
+  send these two). Not grabbed: middle click pastes, thumb buttons page back and forward.
 
 ### Push-to-talk
 

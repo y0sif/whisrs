@@ -253,7 +253,12 @@ pub fn hotkey_keys() -> Options {
             let modified = whisrs::hotkey::parse_hotkey(&format!("Super+{name}")).is_ok();
             let about = match (alone, modified) {
                 (true, true) => "can be bound alone",
-                (true, false) => "bound alone only",
+                (true, false) => match *name {
+                    "MouseSide" => "back thumb button, bound alone only",
+                    "MouseExtra" => "forward thumb button, bound alone only",
+                    "MouseForward" | "MouseBack" => "few mice send it, bound alone only",
+                    _ => "bound alone only",
+                },
                 _ => "",
             };
             Pick::of((name, about))
@@ -792,7 +797,7 @@ mod tests {
         for pick in &keys.picks {
             let alone = whisrs::hotkey::parse_hotkey(&pick.value);
             let modified = whisrs::hotkey::parse_hotkey(&format!("Super+{}", pick.value));
-            if pick.about == "bound alone only" {
+            if pick.about.ends_with("bound alone only") {
                 assert!(alone.is_ok() && modified.is_err(), "{}", pick.value);
             } else {
                 assert!(modified.is_ok(), "{}", pick.value);
@@ -800,6 +805,5 @@ mod tests {
         }
         assert_eq!(keys.find("F13").unwrap().about, "can be bound alone");
         assert_eq!(keys.find("D").unwrap().about, "");
-        assert_eq!(keys.find("MouseSide").unwrap().about, "bound alone only");
     }
 }
