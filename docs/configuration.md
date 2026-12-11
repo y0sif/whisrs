@@ -115,10 +115,9 @@ virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
   key_delay_ms = 0
   ```
 
-  With IBus 1.5.29 (Ubuntu 24.04, Mint 22), XTEST typing puts spaces and punctuation late
-  when a text mixes them with characters outside ASCII, in Firefox, Chrome and GTK apps
-  alike; IBus 1.5.35 does not. A key delay hides it only on a fast, idle machine: stop IBus
-  (or set `GTK_IM_MODULE=gtk-im-context-simple`) or use `paste = true`.
+  With IBus 1.5.29 (Ubuntu 24.04, Mint 22), XTEST puts spaces and punctuation late when a
+  text mixes them with characters outside ASCII; 1.5.35 does not. A key delay is no fix:
+  stop IBus, set `GTK_IM_MODULE=gtk-im-context-simple`, or (batch only) `paste = true`.
 - `key_delay_ms` (default 2) is the pause between keys. Raise it to 4 to 10 when a terminal UI
   drops characters (some Ink-based ones, such as Claude Code, do); uinput treats 0 as 1.
 - `paste = true` pastes with Ctrl+V (Ctrl+Shift+V in a terminal) instead of typing, which
