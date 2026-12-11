@@ -1,7 +1,8 @@
 //! Global hotkey listener via evdev input devices.
 //!
-//! Passively monitors keyboard input devices for configured key combos
-//! and sends commands to the daemon when they match. Each device's listener
+//! Passively monitors keyboard input devices, and mice with a bound mouse
+//! button, for configured key combos and sends commands to the daemon when
+//! they match. Each device is matched on its own. Each device's listener
 //! also runs push-to-talk ([`hold`]) for `[hotkeys] hold`.
 
 mod hold;
@@ -23,12 +24,13 @@ use crate::{Command, HoldAction, HotkeyConfig};
 use hold::HoldMachine;
 pub use parse::{hotkey_parts, parse_hotkey, HotkeyBinding, KEY_NAMES, MODIFIER_NAMES};
 
-/// How often to discover newly connected or disconnected keyboards.
+/// How often to discover newly connected or disconnected keyboards and mice.
 const HOTKEY_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Scans in a row with no keyboard listener before the one warning (~10 s).
-/// Boot needs the grace period: keyboards, and udev's `input` group on their
-/// nodes, can arrive after the daemon starts.
+/// Scans in a row with no keyboard listener, or no mouse for the bound
+/// buttons, before the one warning about it (~10 s). Boot needs the grace
+/// period: devices, and udev's `input` group on their nodes, can arrive
+/// after the daemon starts.
 const HOTKEY_WARN_SCANS: u32 = 5;
 
 /// Names of whisrs's own uinput devices: the typing keyboard and the selection copy's keyboard.
@@ -43,10 +45,10 @@ struct HotkeyAction {
 
 /// Start the global hotkey listener.
 ///
-/// Enumerates keyboard input devices other than whisrs's own, listens for key
-/// events, and sends matching commands through the provided channel. Rescans
-/// for keyboards while running so hotplugged devices and late permission
-/// changes are picked up.
+/// Enumerates keyboards, and mice with a bound button, other than whisrs's
+/// own, listens for key events, and sends matching commands through the
+/// provided channel. Rescans while running so hotplugged devices and late
+/// permission changes are picked up.
 pub async fn start_hotkey_listener(
     config: &HotkeyConfig,
     llm_commands: &[LlmCommandConfig],
@@ -60,25 +62,43 @@ pub async fn start_hotkey_listener(
         debug!("no hotkeys configured");
         return;
     }
+    // The mouse buttons bound: mice with one of them are listened to too.
+    let mouse_buttons: HashSet<Key> = actions
+        .iter()
+        .map(|a| a.binding.trigger)
+        .chain(hold.iter().map(|b| b.trigger))
+        .filter(|&k| parse::is_mouse_button(k))
+        .collect();
+    let needs_keyboard = actions
+        .iter()
+        .map(|a| a.binding.trigger)
+        .chain(hold.iter().map(|b| b.trigger))
+        .any(|k| !parse::is_mouse_button(k));
 
-    let mut listeners: HashMap<NodeId, tokio::task::JoinHandle<()>> = HashMap::new();
-    // Not keyboards, or our own devices: remembered so they are not reopened.
+    // Each listener's task, and whether its device is a keyboard and/or a
+    // mouse (a combo device can be both).
+    let mut listeners: HashMap<NodeId, (tokio::task::JoinHandle<()>, bool, bool)> = HashMap::new();
+    // Not keyboards or mice to use, or our own devices: remembered so they
+    // are not reopened.
     let mut non_keyboards = HashSet::new();
-    // Scans in a row with no listener, and whether an open in them was denied.
+    // Scans in a row with no keyboard listener, and whether an open in them
+    // was denied; scans in a row with no mouse for the bound buttons.
     let mut idle_scans = 0;
     let mut denied = false;
+    let mut mouseless_scans = 0;
     // Each warning below fires once.
     let mut warned = false;
+    let mut mouse_warned = false;
     let mut listing_warned = false;
     loop {
         match input_nodes() {
             Ok(nodes) => {
                 // A listener that ended is dropped, so its node is reopened.
-                listeners.retain(|_, task| !task.is_finished());
+                listeners.retain(|_, (task, _, _)| !task.is_finished());
                 let (added, removed) =
                     diff_nodes(listeners.keys().chain(non_keyboards.iter()), &nodes);
                 for node in removed {
-                    if let Some(task) = listeners.remove(&node) {
+                    if let Some((task, _, _)) = listeners.remove(&node) {
                         task.abort();
                     }
                     non_keyboards.remove(&node);
@@ -92,14 +112,21 @@ pub async fn start_hotkey_listener(
                             continue;
                         }
                     };
-                    if !is_keyboard(&device, &node.0, &OWN_DEVICE_NAMES) {
+                    let name = device.name().unwrap_or("unknown").to_string();
+                    let keyboard = is_keyboard(&device, &node.0, &OWN_DEVICE_NAMES);
+                    let mouse = !mouse_buttons.is_empty()
+                        && device
+                            .supported_keys()
+                            .is_some_and(|keys| is_mouse(&name, keys, &mouse_buttons));
+                    if !keyboard && !mouse {
                         non_keyboards.insert(node);
                         continue;
                     }
-                    let name = device.name().unwrap_or("unknown").to_string();
-                    info!("hotkey listener monitoring keyboard: {name}");
+                    let kind = if keyboard { "keyboard" } else { "mouse" };
+                    info!("hotkey listener monitoring {kind}: {name}");
                     let bindings: Vec<_> = actions
                         .iter()
+                        .filter(|a| accepts_trigger(keyboard, mouse, a.binding.trigger))
                         .map(|a| {
                             (
                                 a.binding.modifiers.clone(),
@@ -110,22 +137,55 @@ pub async fn start_hotkey_listener(
                         .collect();
                     let hold = hold
                         .clone()
+                        .filter(|b| accepts_trigger(keyboard, mouse, b.trigger))
                         .map(|binding| HoldMachine::new(binding, &hold::HOLD_KEY_DOWN));
                     let tx = cmd_tx.clone();
                     listeners.insert(
                         node,
-                        tokio::spawn(async move {
-                            if let Err(e) = listen_device(device, &bindings, hold, tx).await {
-                                debug!("hotkey listener for '{name}' stopped: {e}");
-                            }
-                        }),
+                        (
+                            tokio::spawn(async move {
+                                if let Err(e) = listen_device(device, &bindings, hold, tx).await {
+                                    debug!("hotkey listener for '{name}' stopped: {e}");
+                                }
+                            }),
+                            keyboard,
+                            mouse,
+                        ),
                     );
                 }
-                if listeners.is_empty() {
-                    idle_scans += 1;
-                } else {
+                let has_keyboard = listeners.values().any(|(_, keyboard, _)| *keyboard);
+                let has_mouse = listeners.values().any(|(_, _, mouse)| *mouse);
+                if !needs_keyboard || has_keyboard {
                     idle_scans = 0;
+                } else {
+                    idle_scans += 1;
+                }
+                if mouse_buttons.is_empty() || has_mouse {
+                    mouseless_scans = 0;
+                } else {
+                    mouseless_scans += 1;
+                }
+                if idle_scans == 0 && mouseless_scans == 0 {
                     denied = false;
+                }
+                if mouseless_scans >= HOTKEY_WARN_SCANS && !mouse_warned {
+                    mouse_warned = true;
+                    if denied {
+                        if !warned {
+                            warned = true;
+                            warn!(
+                                "Cannot open /dev/input devices: permission denied, so hotkeys \
+                                 cannot fire.\n\
+                                 Fix: sudo usermod -aG input $USER\n\
+                                      # Then log out and log back in"
+                            );
+                        }
+                    } else {
+                        warn!(
+                            "No mouse with the bound buttons found in /dev/input yet. \
+                             Mouse-button hotkeys start when one is connected."
+                        );
+                    }
                 }
                 if idle_scans >= HOTKEY_WARN_SCANS && !warned {
                     warned = true;
@@ -357,6 +417,27 @@ fn is_keyboard(device: &Device, path: &Path, skip_names: &[&str]) -> bool {
     }
     debug!("found keyboard: {} ({})", dev_name, path.display());
     true
+}
+
+/// Whether a device with the given `keyboard` and `mouse` roles should run
+/// a binding for `trigger`. Keeps touchpad-combo keyboards from firing mouse
+/// bindings and mouse-only devices from firing keyboard bindings.
+fn accepts_trigger(keyboard: bool, mouse: bool, trigger: Key) -> bool {
+    if parse::is_mouse_button(trigger) {
+        mouse
+    } else {
+        keyboard
+    }
+}
+
+/// Whether a device named `name` with `keys` is a mouse with one of the
+/// bound `buttons`: it has a left button, is no touchpad (those report
+/// finger tools) and is not one of whisrs's own devices.
+fn is_mouse(name: &str, keys: &AttributeSetRef<Key>, buttons: &HashSet<Key>) -> bool {
+    keys.contains(Key::BTN_LEFT)
+        && !keys.contains(Key::BTN_TOOL_FINGER)
+        && buttons.iter().any(|&b| keys.contains(b))
+        && !OWN_DEVICE_NAMES.contains(&name)
 }
 
 /// Identity of a `/dev/input` node: its path plus its inode. The inode
@@ -852,6 +933,60 @@ mod tests {
             set.insert(k);
         }
         set
+    }
+
+    /// A mouse is listened to when it has a left button and a bound button,
+    /// and is no touchpad and not whisrs's own.
+    #[test]
+    fn a_mouse_is_listened_to_for_its_bound_buttons() {
+        const BTN_EXTRA: Key = Key::BTN_EXTRA;
+        const BTN_LEFT: Key = Key::BTN_LEFT;
+        const BTN_SIDE: Key = Key::BTN_SIDE;
+        const BTN_TOOL_FINGER: Key = Key::BTN_TOOL_FINGER;
+        let bound = HashSet::from([BTN_SIDE]);
+        for (what, name, keys, listened) in [
+            (
+                "a mouse with the button",
+                "mouse",
+                &[BTN_LEFT, BTN_SIDE][..],
+                true,
+            ),
+            ("no left button", "remote", &[BTN_SIDE], false),
+            (
+                "another button only",
+                "mouse",
+                &[BTN_LEFT, BTN_EXTRA],
+                false,
+            ),
+            (
+                "a touchpad",
+                "touchpad",
+                &[BTN_LEFT, BTN_SIDE, BTN_TOOL_FINGER],
+                false,
+            ),
+            (
+                "whisrs's own",
+                OWN_DEVICE_NAMES[0],
+                &[BTN_LEFT, BTN_SIDE],
+                false,
+            ),
+        ] {
+            assert_eq!(is_mouse(name, &key_set(keys), &bound), listened, "{what}");
+        }
+        for (what, keyboard, mouse, trigger, accepted) in [
+            ("keyboard takes key", true, false, Key::KEY_F13, true),
+            ("keyboard skips mouse button", true, false, BTN_SIDE, false),
+            ("mouse takes mouse button", false, true, BTN_SIDE, true),
+            ("mouse skips key", false, true, Key::KEY_F13, false),
+            ("combo takes mouse button", true, true, BTN_SIDE, true),
+            ("combo takes key", true, true, Key::KEY_F13, true),
+        ] {
+            assert_eq!(
+                accepts_trigger(keyboard, mouse, trigger),
+                accepted,
+                "{what}"
+            );
+        }
     }
 
     /// Every modifier counts, on either side of the keyboard.

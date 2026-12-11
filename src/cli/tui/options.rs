@@ -250,7 +250,18 @@ pub fn hotkey_keys() -> Options {
         .iter()
         .map(|name| {
             let alone = whisrs::hotkey::parse_hotkey(name).is_ok();
-            Pick::of((name, if alone { "can be bound alone" } else { "" }))
+            let modified = whisrs::hotkey::parse_hotkey(&format!("Super+{name}")).is_ok();
+            let about = match (alone, modified) {
+                (true, true) => "can be bound alone",
+                (true, false) => match *name {
+                    "MouseSide" => "back thumb button, bound alone only",
+                    "MouseExtra" => "forward thumb button, bound alone only",
+                    "MouseForward" | "MouseBack" => "few mice send it, bound alone only",
+                    _ => "bound alone only",
+                },
+                _ => "",
+            };
+            Pick::of((name, about))
         })
         .collect();
     Options::closed(picks, None)
@@ -778,16 +789,19 @@ mod tests {
         assert_eq!(size(900), "1 kB");
     }
 
-    /// Every key a hotkey picker offers parses as a hotkey's key.
+    /// Every key a hotkey picker offers parses as a hotkey's key, with a
+    /// modifier or, for a mouse button, alone.
     #[test]
     fn hotkey_keys_all_parse() {
         let keys = hotkey_keys();
         for pick in &keys.picks {
-            assert!(
-                whisrs::hotkey::parse_hotkey(&format!("Super+{}", pick.value)).is_ok(),
-                "{}",
-                pick.value
-            );
+            let alone = whisrs::hotkey::parse_hotkey(&pick.value);
+            let modified = whisrs::hotkey::parse_hotkey(&format!("Super+{}", pick.value));
+            if pick.about.ends_with("bound alone only") {
+                assert!(alone.is_ok() && modified.is_err(), "{}", pick.value);
+            } else {
+                assert!(modified.is_ok(), "{}", pick.value);
+            }
         }
         assert_eq!(keys.find("F13").unwrap().about, "can be bound alone");
         assert_eq!(keys.find("D").unwrap().about, "");

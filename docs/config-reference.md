@@ -131,7 +131,7 @@ Guide: [Hotkeys](configuration.md#hotkeys).
 | `speak` | hotkey | unset | a key combo ([syntax](configuration.md#hotkeys)) | Read the selection aloud ([tts]). |
 | `recording` | hotkey | unset | a key combo ([syntax](configuration.md#hotkeys)) | Start and stop a recording of mic and system audio. Needs the `recording` build feature. |
 | `next_profile` | hotkey | unset | a key combo ([syntax](configuration.md#hotkeys)) | Switch to the next config profile: base, then the profiles by name. |
-| `hold` | hotkey | unset | a key combo ([syntax](configuration.md#hotkeys)) | Push-to-talk: dictate while it is held, transcribe on release. |
+| `hold` | hotkey | unset | a key combo ([syntax](configuration.md#hotkeys)) | Push-to-talk: dictate while it is held, transcribe on release. A mouse button works too (MouseSide). |
 
 ## [overlay]
 

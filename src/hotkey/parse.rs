@@ -19,7 +19,9 @@ pub struct HotkeyBinding {
 /// Keys that never type text and have no common desktop binding (ScrollLock,
 /// Pause, F13-F24) may also be bound bare, e.g. `"ScrollLock"`. Everything
 /// else needs a modifier: devices are not grabbed, so a bare letter would
-/// fire on every keystroke while still reaching the focused window.
+/// fire on every keystroke while still reaching the focused window. A mouse
+/// button ([`is_mouse_button`]) is bound bare only: each device is matched
+/// on its own, and a mouse does not see a separate keyboard's modifiers.
 pub fn parse_hotkey(s: &str) -> anyhow::Result<HotkeyBinding> {
     let parts: Vec<&str> = s.split('+').map(|p| p.trim()).collect();
     if s.trim().is_empty() {
@@ -31,7 +33,7 @@ pub fn parse_hotkey(s: &str) -> anyhow::Result<HotkeyBinding> {
         if !bare_allowed(trigger) {
             anyhow::bail!(
                 "hotkey must have at least one modifier and a key (e.g. \"Super+D\"); only \
-                 ScrollLock, Pause and F13-F24 can be bound alone, got: {s}"
+                 ScrollLock, Pause, F13-F24 and the mouse buttons can be bound alone, got: {s}"
             );
         }
         return Ok(HotkeyBinding {
@@ -53,6 +55,12 @@ pub fn parse_hotkey(s: &str) -> anyhow::Result<HotkeyBinding> {
     let trigger_str = parts.last().unwrap();
     let trigger = parse_key(trigger_str)
         .ok_or_else(|| anyhow::anyhow!("unknown key '{trigger_str}' in hotkey '{s}'"))?;
+    if is_mouse_button(trigger) {
+        anyhow::bail!(
+            "a mouse button is bound alone (e.g. \"{trigger_str}\"): a mouse does not see a \
+             separate keyboard's modifiers, got: {s}"
+        );
+    }
 
     Ok(HotkeyBinding { modifiers, trigger })
 }
@@ -141,6 +149,11 @@ pub const KEY_NAMES: &[&str] = &[
     "Right",
     "ScrollLock",
     "Pause",
+    "MouseMiddle",
+    "MouseSide",
+    "MouseExtra",
+    "MouseForward",
+    "MouseBack",
 ];
 
 /// A hotkey as the names of its modifiers ([`MODIFIER_NAMES`]) and its key
@@ -172,22 +185,33 @@ fn parse_modifier(s: &str) -> Option<Key> {
 
 /// Keys that may be bound without a modifier (see [`parse_hotkey`]).
 fn bare_allowed(key: Key) -> bool {
+    is_mouse_button(key)
+        || matches!(
+            key,
+            Key::KEY_SCROLLLOCK
+                | Key::KEY_PAUSE
+                | Key::KEY_F13
+                | Key::KEY_F14
+                | Key::KEY_F15
+                | Key::KEY_F16
+                | Key::KEY_F17
+                | Key::KEY_F18
+                | Key::KEY_F19
+                | Key::KEY_F20
+                | Key::KEY_F21
+                | Key::KEY_F22
+                | Key::KEY_F23
+                | Key::KEY_F24
+        )
+}
+
+/// Whether `key` is a mouse button a hotkey can name: the middle button and
+/// the side buttons. Not the left and right buttons: a hotkey on them would
+/// fire on every click.
+pub(super) fn is_mouse_button(key: Key) -> bool {
     matches!(
         key,
-        Key::KEY_SCROLLLOCK
-            | Key::KEY_PAUSE
-            | Key::KEY_F13
-            | Key::KEY_F14
-            | Key::KEY_F15
-            | Key::KEY_F16
-            | Key::KEY_F17
-            | Key::KEY_F18
-            | Key::KEY_F19
-            | Key::KEY_F20
-            | Key::KEY_F21
-            | Key::KEY_F22
-            | Key::KEY_F23
-            | Key::KEY_F24
+        Key::BTN_MIDDLE | Key::BTN_SIDE | Key::BTN_EXTRA | Key::BTN_FORWARD | Key::BTN_BACK
     )
 }
 
@@ -285,6 +309,14 @@ fn parse_key(s: &str) -> Option<Key> {
         "7" => Some(Key::KEY_7),
         "8" => Some(Key::KEY_8),
         "9" => Some(Key::KEY_9),
+        // `Side` and `Extra` are the thumb buttons of most mice (Back and
+        // Forward in a browser); `Forward` and `Back` are separate codes
+        // some mice send.
+        "mousemiddle" => Some(Key::BTN_MIDDLE),
+        "mouseside" => Some(Key::BTN_SIDE),
+        "mouseextra" => Some(Key::BTN_EXTRA),
+        "mouseforward" => Some(Key::BTN_FORWARD),
+        "mouseback" => Some(Key::BTN_BACK),
         _ => None,
     }
 }
@@ -442,6 +474,24 @@ mod tests {
         assert_eq!(binding.trigger, Key::KEY_SCROLLLOCK);
     }
 
+    /// Mouse buttons bind alone, never with a modifier.
+    #[test]
+    fn mouse_buttons_bind_alone_only() {
+        for (name, key) in [
+            ("MouseMiddle", Key::BTN_MIDDLE),
+            ("MouseSide", Key::BTN_SIDE),
+            ("MouseExtra", Key::BTN_EXTRA),
+            ("MouseForward", Key::BTN_FORWARD),
+            ("MouseBack", Key::BTN_BACK),
+        ] {
+            assert_eq!(parse_hotkey(name).unwrap().trigger, key, "{name}");
+            assert!(
+                parse_hotkey(&format!("Super+{name}")).is_err(),
+                "Super+{name}"
+            );
+        }
+    }
+
     #[test]
     fn parse_unknown_key_fails() {
         assert!(parse_hotkey("Super+Unknown").is_err());
@@ -484,6 +534,11 @@ mod tests {
         "f24",
         "0",
         "9",
+        "mousemiddle",
+        "mouseside",
+        "mouseextra",
+        "mouseforward",
+        "mouseback",
     ];
 
     /// A picker offers `KEY_NAMES`, so each must parse, each once, and every
@@ -495,7 +550,15 @@ mod tests {
             let key = parse_key(name).unwrap_or_else(|| panic!("{name} does not parse"));
             assert!(!keys.contains(&key), "{name} names a key twice");
             keys.push(key);
-            assert!(parse_hotkey(&format!("Super+{name}")).is_ok(), "{name}");
+            if is_mouse_button(key) {
+                assert!(parse_hotkey(name).is_ok(), "{name}");
+                assert!(
+                    parse_hotkey(&format!("Super+{name}")).is_err(),
+                    "Super+{name}"
+                );
+            } else {
+                assert!(parse_hotkey(&format!("Super+{name}")).is_ok(), "{name}");
+            }
         }
         for spelling in EVERY_SPELLING {
             if let Some(key) = parse_key(spelling) {
