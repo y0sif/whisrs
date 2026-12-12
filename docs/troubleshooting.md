@@ -7,7 +7,7 @@ This page lists common whisrs problems by symptom, with the cause and the fix.
 Copy the udev rule and add yourself to the `input` group:
 
 ```bash
-sudo install -m644 contrib/70-whisrs.rules /etc/udev/rules.d/
+sudo install -Dm644 contrib/70-whisrs.rules /etc/udev/rules.d/70-whisrs.rules
 sudo udevadm control --reload-rules && sudo udevadm trigger
 sudo usermod -aG input $USER
 ```

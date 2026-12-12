@@ -54,7 +54,8 @@ pub const UDEV_RULE: &str = "KERNEL==\"uinput\", SUBSYSTEM==\"misc\", MODE=\"066
 /// and its arguments: install the udev rule (`rule` is the shipped file, or
 /// `None` to write [`UDEV_RULE`]), reload the rules and apply them, then add
 /// `user` to the input group, which takes effect at the next login.
-/// Returns no commands on NixOS; use [`NIXOS_FIX`] there.
+/// Installing the rule creates `/etc/udev/rules.d`, which some distributions
+/// do not ship. Returns no commands on NixOS; use [`NIXOS_FIX`] there.
 pub fn fix_commands(rule: Option<&Path>, user: &str) -> Vec<Vec<String>> {
     fix_commands_for_platform(rule, user, is_nixos())
 }
@@ -67,15 +68,18 @@ fn fix_commands_for_platform(rule: Option<&Path>, user: &str, nixos: bool) -> Ve
     let install = match rule {
         Some(src) => vec![
             "sudo".to_string(),
-            "cp".to_string(),
+            "install".to_string(),
+            "-Dm644".to_string(),
             src.to_string_lossy().into_owned(),
-            "/etc/udev/rules.d/".to_string(),
+            "/etc/udev/rules.d/70-whisrs.rules".to_string(),
         ],
         None => vec![
             "sudo".to_string(),
             "bash".to_string(),
             "-c".to_string(),
-            format!("echo '{UDEV_RULE}' > /etc/udev/rules.d/70-whisrs.rules"),
+            format!(
+                "mkdir -p /etc/udev/rules.d && echo '{UDEV_RULE}' > /etc/udev/rules.d/70-whisrs.rules"
+            ),
         ],
     };
     vec![
@@ -88,7 +92,7 @@ fn fix_commands_for_platform(rule: Option<&Path>, user: &str, nixos: bool) -> Ve
 
 /// The same fix, for someone who runs it by hand.
 pub const MANUAL_FIX: &[&str] = &[
-    "sudo cp contrib/70-whisrs.rules /etc/udev/rules.d/",
+    "sudo install -Dm644 contrib/70-whisrs.rules /etc/udev/rules.d/70-whisrs.rules",
     "sudo udevadm control --reload-rules",
     "sudo udevadm trigger",
     "sudo usermod -aG input $USER",
@@ -130,8 +134,8 @@ mod tests {
         }
     }
 
-    /// The shipped rule is copied; without it the inline one is written.
-    /// Nothing restarts systemd-udevd.
+    /// The shipped rule is installed; without it the inline one is written.
+    /// Both create `/etc/udev/rules.d` first. Nothing restarts systemd-udevd.
     #[test]
     fn the_fix_installs_the_rule_and_joins_the_group() {
         let shipped = fix_commands_for_platform(
@@ -143,13 +147,15 @@ mod tests {
             shipped[0],
             [
                 "sudo",
-                "cp",
+                "install",
+                "-Dm644",
                 "/src/contrib/70-whisrs.rules",
-                "/etc/udev/rules.d/"
+                "/etc/udev/rules.d/70-whisrs.rules"
             ]
         );
         assert_eq!(shipped[3], ["sudo", "usermod", "-aG", "input", "ada"]);
         let inline = fix_commands_for_platform(None, "ada", false);
+        assert!(inline[0][3].starts_with("mkdir -p /etc/udev/rules.d && "));
         assert!(inline[0][3].contains("static_node=uinput"));
         assert!(inline[0][3].ends_with("> /etc/udev/rules.d/70-whisrs.rules"));
         for command in shipped.iter().chain(&inline) {

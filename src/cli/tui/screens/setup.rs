@@ -363,7 +363,7 @@ pub struct Setup {
     /// The whisper model picker.
     picker: Option<Picker>,
     pub checks: Option<Box<Checks>>,
-    /// The uinput fix ran in this session.
+    /// The uinput fix ran in this session and every command worked.
     fixed: bool,
     pub(crate) nixos: bool,
     env: Env,
@@ -1955,7 +1955,7 @@ impl Setup {
             .min(self.check_rows(false).len().saturating_sub(1));
     }
 
-    /// The uinput fix ran.
+    /// The uinput fix ran and every command worked.
     pub fn fixed(&mut self) {
         self.fixed = true;
     }
