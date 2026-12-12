@@ -738,7 +738,7 @@ fn suspend_for_sudo(
     env: &Env,
 ) -> anyhow::Result<Vec<String>> {
     use whisrs::config::setup::{find_contrib_file, uinput};
-    let rule = find_contrib_file("99-whisrs.rules");
+    let rule = find_contrib_file("70-whisrs.rules");
     let user = env.get("USER").unwrap_or("unknown");
     let commands = uinput::fix_commands(rule.as_deref(), user);
     let mut failed = Vec::new();

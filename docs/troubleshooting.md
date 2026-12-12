@@ -7,7 +7,7 @@ This page lists common whisrs problems by symptom, with the cause and the fix.
 Copy the udev rule and add yourself to the `input` group:
 
 ```bash
-sudo install -m644 contrib/99-whisrs.rules /etc/udev/rules.d/
+sudo install -Dm644 contrib/70-whisrs.rules /etc/udev/rules.d/70-whisrs.rules
 sudo udevadm control --reload-rules && sudo udevadm trigger
 sudo usermod -aG input $USER
 ```
@@ -29,7 +29,7 @@ skipped when the path does not exist, so on distributions that put `setfacl`
 elsewhere (NixOS, Guix) rewrite it after copying:
 
 ```bash
-command -v setfacl >/dev/null && sudo sed -i "s|/usr/bin/setfacl|$(command -v setfacl)|g" /etc/udev/rules.d/99-whisrs.rules
+command -v setfacl >/dev/null && sudo sed -i "s|/usr/bin/setfacl|$(command -v setfacl)|g" /etc/udev/rules.d/70-whisrs.rules
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
