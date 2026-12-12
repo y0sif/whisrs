@@ -895,33 +895,12 @@ mod tests {
         assert!(script.contains("[ -n \"$_val\" ] && export DISPLAY=\"$_val\""));
     }
 
-    /// `openrc-run` parses the whole script at start, so a syntax error means
-    /// the service never starts. Nothing else here executes it.
-    #[test]
-    fn inline_openrc_fallback_is_valid_shell() {
-        let script = openrc_initd_contents("/usr/bin/whisrsd");
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("whisrs");
-        // Drop the openrc-run shebang: `sh -n` only checks syntax, and
-        // /sbin/openrc-run does not exist on non-OpenRC machines.
-        fs::write(&path, script.replacen("#!/sbin/openrc-run", "#!/bin/sh", 1)).unwrap();
-        let out = std::process::Command::new("sh")
-            .arg("-n")
-            .arg(&path)
-            .output()
-            .expect("failed to run sh -n");
-        assert!(
-            out.status.success(),
-            "inline OpenRC fallback is not valid shell: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
     /// A compositor with file capabilities is not dumpable, so even its own
     /// user cannot read its `/proc/<pid>/environ`. A process it started is
     /// readable and inherited its environment, so the session D-Bus address
     /// comes from that child. Both scripts run their recovery under `sh` with
-    /// a stub `pgrep` and nothing of the host session in the environment.
+    /// a stub `pgrep` and nothing of the host session in the environment,
+    /// which also catches a syntax error that would stop the service starting.
     #[test]
     fn openrc_scripts_read_session_env_from_a_compositor_child() {
         const BUS: &str = "unix:path=/tmp/test-session-bus";
