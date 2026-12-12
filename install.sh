@@ -111,10 +111,43 @@ elif command -v zypper &>/dev/null; then
     sudo zypper install -y alsa libxkbcommon0 ca-certificates curl tar
 
 else
-    warn "Could not detect package manager."
-    echo "  Please install manually: alsa-lib (or libasound2), libxkbcommon, curl, tar."
-    echo "  Then re-run this script."
-    exit 1
+    # No known package manager: carry on when what the prebuilt binaries need
+    # is already installed. ldconfig sits in /sbin, off a normal user's PATH
+    # on some distros; without it, look in the usual lib dirs.
+    ld_cache=""
+    for ldconfig in ldconfig /sbin/ldconfig /usr/sbin/ldconfig; do
+        if command -v "$ldconfig" &>/dev/null; then
+            ld_cache=$("$ldconfig" -p 2>/dev/null || true)
+            break
+        fi
+    done
+    have_lib() {
+        if [ -n "$ld_cache" ]; then
+            [[ "$ld_cache" == *"$1 ("* ]]
+            return
+        fi
+        for dir in /lib64 /usr/lib64 /lib /usr/lib /lib/*-linux-gnu /usr/lib/*-linux-gnu; do
+            [ -e "$dir/$1" ] && return 0
+        done
+        return 1
+    }
+    missing=()
+    have_lib libc.so.6 || missing+=("libc.so.6 (glibc: the prebuilt binaries do not run on musl)")
+    have_lib libasound.so.2 || missing+=("libasound.so.2 (alsa-lib)")
+    have_lib libxkbcommon.so.0 || missing+=("libxkbcommon.so.0 (libxkbcommon)")
+    have_lib libstdc++.so.6 || missing+=("libstdc++.so.6 (gcc's libstdc++)")
+    for cmd in curl tar sudo; do
+        command -v "$cmd" &>/dev/null || missing+=("$cmd")
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        error "No known package manager, and these are missing:"
+        for item in "${missing[@]}"; do
+            echo "    $item"
+        done
+        echo "  Install them with your package manager and re-run this script."
+        exit 1
+    fi
+    info "Detected:" "no known package manager; the needed libraries are present"
 fi
 
 # ── Step 2: Resolve the release tag ─────────────────────────────────────
