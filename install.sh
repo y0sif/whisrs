@@ -132,10 +132,11 @@ else
         return 1
     }
     missing=()
+    have_lib libc.so.6 || missing+=("libc.so.6 (glibc: the prebuilt binaries do not run on musl)")
     have_lib libasound.so.2 || missing+=("libasound.so.2 (alsa-lib)")
     have_lib libxkbcommon.so.0 || missing+=("libxkbcommon.so.0 (libxkbcommon)")
     have_lib libstdc++.so.6 || missing+=("libstdc++.so.6 (gcc's libstdc++)")
-    for cmd in curl tar; do
+    for cmd in curl tar sudo; do
         command -v "$cmd" &>/dev/null || missing+=("$cmd")
     done
     if [ ${#missing[@]} -gt 0 ]; then
