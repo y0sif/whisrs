@@ -46,7 +46,7 @@ pub const NIXOS_FIX: &str = "In your NixOS configuration, set hardware.uinput.en
     and users.users.<name>.extraGroups = [ \"uinput\" ]; (replace <name> with your user). \
     Run sudo nixos-rebuild switch, then log out and back in.";
 
-/// The udev rule written when `contrib/99-whisrs.rules` is not on disk
+/// The udev rule written when `contrib/70-whisrs.rules` is not on disk
 /// (`cargo install`): its two rules, without the comments.
 pub const UDEV_RULE: &str = "KERNEL==\"uinput\", SUBSYSTEM==\"misc\", MODE=\"0660\", GROUP=\"input\", TAG+=\"uaccess\", OPTIONS+=\"static_node=uinput\"\nKERNEL==\"uinput\", SUBSYSTEM==\"misc\", TEST==\"/usr/bin/setfacl\", RUN+=\"/usr/bin/setfacl -m g:input:rw /dev/$name\"";
 
@@ -75,7 +75,7 @@ fn fix_commands_for_platform(rule: Option<&Path>, user: &str, nixos: bool) -> Ve
             "sudo".to_string(),
             "bash".to_string(),
             "-c".to_string(),
-            format!("echo '{UDEV_RULE}' > /etc/udev/rules.d/99-whisrs.rules"),
+            format!("echo '{UDEV_RULE}' > /etc/udev/rules.d/70-whisrs.rules"),
         ],
     };
     vec![
@@ -88,7 +88,7 @@ fn fix_commands_for_platform(rule: Option<&Path>, user: &str, nixos: bool) -> Ve
 
 /// The same fix, for someone who runs it by hand.
 pub const MANUAL_FIX: &[&str] = &[
-    "sudo cp contrib/99-whisrs.rules /etc/udev/rules.d/",
+    "sudo cp contrib/70-whisrs.rules /etc/udev/rules.d/",
     "sudo udevadm control --reload-rules",
     "sudo udevadm trigger",
     "sudo usermod -aG input $USER",
@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn the_fix_installs_the_rule_and_joins_the_group() {
         let shipped = fix_commands_for_platform(
-            Some(Path::new("/src/contrib/99-whisrs.rules")),
+            Some(Path::new("/src/contrib/70-whisrs.rules")),
             "ada",
             false,
         );
@@ -144,14 +144,14 @@ mod tests {
             [
                 "sudo",
                 "cp",
-                "/src/contrib/99-whisrs.rules",
+                "/src/contrib/70-whisrs.rules",
                 "/etc/udev/rules.d/"
             ]
         );
         assert_eq!(shipped[3], ["sudo", "usermod", "-aG", "input", "ada"]);
         let inline = fix_commands_for_platform(None, "ada", false);
         assert!(inline[0][3].contains("static_node=uinput"));
-        assert!(inline[0][3].ends_with("> /etc/udev/rules.d/99-whisrs.rules"));
+        assert!(inline[0][3].ends_with("> /etc/udev/rules.d/70-whisrs.rules"));
         for command in shipped.iter().chain(&inline) {
             let line = command.join(" ");
             assert!(!line.contains("systemd-udevd"), "{line}");
@@ -162,8 +162,8 @@ mod tests {
     /// The inline rule is the shipped one, comments off.
     #[test]
     fn the_inline_rule_matches_the_shipped_file() {
-        let src = crate::config::setup::find_contrib_file("99-whisrs.rules")
-            .expect("contrib/99-whisrs.rules is on disk");
+        let src = crate::config::setup::find_contrib_file("70-whisrs.rules")
+            .expect("contrib/70-whisrs.rules is on disk");
         let shipped = std::fs::read_to_string(src).unwrap();
         let rules: Vec<&str> = shipped
             .lines()
