@@ -26,6 +26,8 @@
 //! sent to a terminal. The decision itself is not here — see
 //! `daemon/injection.rs`, which knows what is focused.
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -99,7 +101,8 @@ pub struct LlmCommandConfig {
 struct ChatRequest {
     model: String,
     messages: Vec<ChatMessage>,
-    temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
 }
 
 /// One message of a chat request ([`chat`]).
@@ -476,8 +479,20 @@ fn resolve_api_key(config: &LlmConfig) -> anyhow::Result<String> {
 /// How much of an error answer's body an error carries.
 const ERROR_BODY_CHARS: usize = 300;
 
+/// The `(api_url, model)` pairs that refused a temperature, so that later
+/// requests to them leave it out.
+static NO_TEMPERATURE: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+
+/// Whether an HTTP 400 body refuses `temperature`, as OpenAI's reasoning
+/// models do for any value but the default.
+fn is_temperature_refusal(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|value| value["error"]["param"] == "temperature")
+}
+
 /// POST a prepared messages array to the configured `/chat/completions`
-/// endpoint.
+/// endpoint. An endpoint that refuses the temperature gets the request again
+/// without it.
 ///
 /// `temperature` stays at 0.3: the preamble problem was a formatting habit,
 /// not sampling noise, and it is addressed by the few-shot turns. Lowering it
@@ -488,40 +503,42 @@ async fn chat_with_key(
     api_key: &str,
     messages: Vec<ChatMessage>,
 ) -> anyhow::Result<ChatReply> {
-    let request = ChatRequest {
+    let endpoint = (config.api_url.clone(), config.model.clone());
+    let refused = NO_TEMPERATURE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&endpoint);
+    let mut request = ChatRequest {
         model: config.model.clone(),
         messages,
-        temperature: 0.3,
+        temperature: (!refused).then_some(0.3),
     };
 
     let client = reqwest::Client::new();
-    let response = client
-        .post(&config.api_url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json")
-        .json(&request)
-        .send()
-        .await
-        // Without the URL, which some endpoints carry a key in: the error
-        // reaches recording.json when the LLM names speakers.
-        .map_err(reqwest::Error::without_url)
-        .context("failed to reach the LLM API; check your internet connection")?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        let message = if status.as_u16() == 401 {
-            "LLM API: invalid API key; check [llm] api_key in config.toml".to_string()
-        } else {
-            let detail: String = body.trim().chars().take(ERROR_BODY_CHARS).collect();
-            format!("LLM API error ({status}): {detail}")
-        };
-        return Err(crate::transcription::HttpStatusError {
-            status: status.as_u16(),
-            message,
+    let response = loop {
+        let response = post_chat(&client, config, api_key, &request).await?;
+        let status = response.status();
+        if status.is_success() {
+            break response;
         }
-        .into());
-    }
+        let body = response.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && request.temperature.is_some()
+            && is_temperature_refusal(&body)
+        {
+            warn!(
+                "llm: model {} refuses the temperature; using its default",
+                config.model
+            );
+            NO_TEMPERATURE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(endpoint.clone());
+            request.temperature = None;
+            continue;
+        }
+        return Err(status_error(status, &body));
+    };
 
     let chat_response: ChatResponse = response
         .json()
@@ -544,6 +561,39 @@ async fn chat_with_key(
 
     info!("llm: LLM returned {} chars", reply.content.len());
     Ok(reply)
+}
+
+async fn post_chat(
+    client: &reqwest::Client,
+    config: &LlmConfig,
+    api_key: &str,
+    request: &ChatRequest,
+) -> anyhow::Result<reqwest::Response> {
+    client
+        .post(&config.api_url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Content-Type", "application/json")
+        .json(request)
+        .send()
+        .await
+        // Without the URL, which some endpoints carry a key in: the error
+        // reaches recording.json when the LLM names speakers.
+        .map_err(reqwest::Error::without_url)
+        .context("failed to reach the LLM API; check your internet connection")
+}
+
+fn status_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let message = if status.as_u16() == 401 {
+        "LLM API: invalid API key; check [llm] api_key in config.toml".to_string()
+    } else {
+        let detail: String = body.trim().chars().take(ERROR_BODY_CHARS).collect();
+        format!("LLM API error ({status}): {detail}")
+    };
+    crate::transcription::HttpStatusError {
+        status: status.as_u16(),
+        message,
+    }
+    .into()
 }
 
 #[cfg(test)]
@@ -623,6 +673,48 @@ mod tests {
             "LLM API: invalid API key; check [llm] api_key in config.toml"
         );
         server.await.unwrap();
+    }
+
+    /// Any other 400 is an error, sent once.
+    #[tokio::test]
+    async fn a_refused_temperature_is_dropped_for_that_endpoint() {
+        use crate::transcription::test_server::serve_responses;
+        const REFUSAL: &str = r#"{"error":{"message":"Unsupported value: 'temperature' does not support 0.3 with this model.","type":"invalid_request_error","param":"temperature","code":"unsupported_value"}}"#;
+        const OTHER: &str =
+            r#"{"error":{"message":"Unknown model.","param":"model","code":"model_not_found"}}"#;
+        const OK: &str = r#"{"choices":[{"message":{"role":"assistant","content":"done"}}]}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(serve_responses(
+            listener,
+            vec![(400, REFUSAL), (200, OK), (200, OK), (400, OTHER)],
+        ));
+        let refusing = local(url.clone());
+        let other = LlmConfig {
+            model: "other-model".into(),
+            ..local(url)
+        };
+        let send = |config| chat(config, Vec::new(), Duration::from_secs(10));
+        assert_eq!(send(&refusing).await.unwrap(), "done");
+        assert_eq!(send(&refusing).await.unwrap(), "done");
+        let err = send(&other).await.unwrap_err();
+        assert_eq!(crate::transcription::http_status(&err), Some(400));
+        let temperatures: Vec<Option<serde_json::Value>> = server
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| {
+                serde_json::from_slice::<serde_json::Value>(&request.body)
+                    .unwrap()
+                    .get("temperature")
+                    .cloned()
+            })
+            .collect();
+        let sent = Some(serde_json::json!(0.3));
+        assert_eq!(temperatures, [sent.clone(), None, None, sent]);
     }
 
     /// A server that never answers ends in a clear error at the timeout.
