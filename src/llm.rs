@@ -495,32 +495,12 @@ async fn chat_with_key(
     };
 
     let client = reqwest::Client::new();
-    let response = client
-        .post(&config.api_url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json")
-        .json(&request)
-        .send()
-        .await
-        // Without the URL, which some endpoints carry a key in: the error
-        // reaches recording.json when the LLM names speakers.
-        .map_err(reqwest::Error::without_url)
-        .context("failed to reach the LLM API; check your internet connection")?;
+    let response = post_chat(&client, config, api_key, &request).await?;
 
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        let message = if status.as_u16() == 401 {
-            "LLM API: invalid API key; check [llm] api_key in config.toml".to_string()
-        } else {
-            let detail: String = body.trim().chars().take(ERROR_BODY_CHARS).collect();
-            format!("LLM API error ({status}): {detail}")
-        };
-        return Err(crate::transcription::HttpStatusError {
-            status: status.as_u16(),
-            message,
-        }
-        .into());
+        return Err(status_error(status, &body));
     }
 
     let chat_response: ChatResponse = response
@@ -544,6 +524,39 @@ async fn chat_with_key(
 
     info!("llm: LLM returned {} chars", reply.content.len());
     Ok(reply)
+}
+
+async fn post_chat(
+    client: &reqwest::Client,
+    config: &LlmConfig,
+    api_key: &str,
+    request: &ChatRequest,
+) -> anyhow::Result<reqwest::Response> {
+    client
+        .post(&config.api_url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Content-Type", "application/json")
+        .json(request)
+        .send()
+        .await
+        // Without the URL, which some endpoints carry a key in: the error
+        // reaches recording.json when the LLM names speakers.
+        .map_err(reqwest::Error::without_url)
+        .context("failed to reach the LLM API; check your internet connection")
+}
+
+fn status_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let message = if status.as_u16() == 401 {
+        "LLM API: invalid API key; check [llm] api_key in config.toml".to_string()
+    } else {
+        let detail: String = body.trim().chars().take(ERROR_BODY_CHARS).collect();
+        format!("LLM API error ({status}): {detail}")
+    };
+    crate::transcription::HttpStatusError {
+        status: status.as_u16(),
+        message,
+    }
+    .into()
 }
 
 #[cfg(test)]
