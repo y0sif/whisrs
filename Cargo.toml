@@ -41,7 +41,7 @@ include = [
     "/contrib/whisrs.service",
     "/contrib/openrc/whisrs.initd",
     "/contrib/openrc/whisrs.confd",
-    "/contrib/99-whisrs.rules",
+    "/contrib/70-whisrs.rules",
     "/contrib/gnome-shell-extension/**",
 ]
 

@@ -731,7 +731,10 @@ impl App {
                         format!("not all of it worked: {}", failed.join("; ")),
                     )
                 });
-                self.setup.as_mut()?.fixed();
+                let setup = self.setup.as_mut()?;
+                if failed.is_empty() {
+                    setup.fixed();
+                }
                 Some(Effect::Checks)
             }
             Msg::SetupReady(Ok(load)) => {

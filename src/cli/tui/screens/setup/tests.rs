@@ -334,6 +334,24 @@ fn the_checks_fix_what_they_can() {
     assert!(press(&mut fixture.app, "n").is_empty());
     assert_eq!(status(&fixture), "not added");
 
+    // A fix that failed names the failure and keeps Space on the row.
+    assert_eq!(
+        fixture
+            .app
+            .update(Msg::Fixed(vec!["sudo install (exit status: 1)".into()])),
+        Some(Effect::Checks)
+    );
+    fixture.app.update(Msg::Checked(Box::new(checks())));
+    assert!(
+        status(&fixture).contains("sudo install"),
+        "{}",
+        status(&fixture)
+    );
+    assert!(!drawn(&fixture, 90, 30)
+        .iter()
+        .any(|r| r.contains("log out and back in")));
+    assert_eq!(press(&mut fixture.app, "kk "), [Effect::FixUinput]);
+
     // After the fix, a still-denied uinput needs a new login.
     assert_eq!(
         fixture.app.update(Msg::Fixed(Vec::new())),
