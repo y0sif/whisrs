@@ -78,18 +78,27 @@ _setvar() {
 	export "$1=$2"
 }
 
-# Harvest session vars from a live process's /proc/<pid>/environ.
+# Harvest session vars from a live process's /proc/<pid>/environ; fails when
+# that cannot be read.
 #
-# Note this cannot be the compositor itself: /proc/<pid>/environ is the
-# exec-time snapshot, and a compositor setenv()s WAYLAND_DISPLAY and
-# HYPRLAND_INSTANCE_SIGNATURE only after it starts, so they never appear
-# there. A process the compositor launched does carry them.
+# /proc/<pid>/environ is the exec-time snapshot: a compositor setenv()s
+# WAYLAND_DISPLAY and HYPRLAND_INSTANCE_SIGNATURE only after it starts, so
+# they never appear in its own. A process the compositor launched does carry
+# them.
 _harvest_from() {
-	_env=$(tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null) || return 1
+	_env=$(tr '\0' '\n' 2>/dev/null < "/proc/$1/environ") || return 1
 	for _v in $session_vars; do
 		_isset "$_v" && continue
 		_setvar "$_v" "$(printf '%s\n' "$_env" | sed -n "s/^$_v=//p" | head -1)"
 	done
+}
+
+# Harvest from the first process $1 started whose environ can be read.
+_harvest_from_child() {
+	for _c in $(pgrep -P "$1" 2>/dev/null); do
+		_harvest_from "$_c" && return 0
+	done
+	return 1
 }
 
 # Populate the session environment.
@@ -100,16 +109,24 @@ _harvest_from() {
 # a DBUS_SESSION_BUS_ADDRESS for the wrong bus, which silently costs you the
 # tray. Split by origin instead:
 #
-#   inherited by the compositor  -> read the compositor's environ
+#   inherited by the compositor  -> read the compositor's environ, or a child's
 #   created by the compositor    -> derive from its runtime files
 #
 # conf.d / whisrsd_env_file always win; _setvar never overwrites.
 import_session_env() {
 	# Vars the compositor inherited at exec, so its environ has them and they
-	# are correct by construction — it *is* the current session.
+	# are correct by construction — it *is* the current session. A compositor
+	# with file capabilities is not dumpable, so its own user cannot read its
+	# environ; the processes it started can be read and carry the same vars.
 	for _p in $(pgrep -u "$(id -u)" -x 'Hyprland|sway|niri|umbriel|gnome-shell|kwin_wayland|labwc|river' 2>/dev/null); do
 		_compositor_pid="$_p"
-		_harvest_from "$_p"
+		if ! _harvest_from "$_p" && ! _harvest_from_child "$_p" &&
+			! _isset DBUS_SESSION_BUS_ADDRESS; then
+			ewarn "Could not read the session environment of the compositor or"
+			ewarn "the processes it started, so the tray and notifications may use"
+			ewarn "the wrong D-Bus. Set whisrsd_env_file in ~/.config/rc/conf.d/whisrs"
+			ewarn "to supply the variables explicitly."
+		fi
 		break
 	done
 
@@ -151,8 +168,8 @@ import_session_env() {
 	done
 
 	# DBUS_SESSION_BUS_ADDRESS normally came from the compositor's environ
-	# above. Only if there was no compositor to read do we guess at the
-	# conventional socket path.
+	# above. Only if there was none to read do we guess at the conventional
+	# socket path.
 	if ! _isset DBUS_SESSION_BUS_ADDRESS && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
 		_setvar DBUS_SESSION_BUS_ADDRESS "unix:path=$XDG_RUNTIME_DIR/bus"
 	fi

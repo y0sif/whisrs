@@ -444,11 +444,23 @@ fn openrc_initd_contents(whisrsd_path: &str) -> String {
          \n\
          \t# OpenRC scrubs the environment, so recover the session vars the\n\
          \t# daemon needs. The compositor's environ holds what it inherited;\n\
-         \t# what it created after exec is derived from the runtime dir.\n\
+         \t# what it created after exec is derived from the runtime dir. A\n\
+         \t# compositor with file capabilities is not dumpable, so its own user\n\
+         \t# cannot read its environ; the processes it started carry the same.\n\
          \tfor _p in $(pgrep -u \"$(id -u)\" -x 'Hyprland|sway|niri|umbriel|gnome-shell|kwin_wayland|labwc|river' 2>/dev/null); do\n\
+         \t\tif ! _env=$(tr '\\0' '\\n' 2>/dev/null < \"/proc/$_p/environ\"); then\n\
+         \t\t\tfor _c in $(pgrep -P \"$_p\" 2>/dev/null); do\n\
+         \t\t\t\t_env=$(tr '\\0' '\\n' 2>/dev/null < \"/proc/$_c/environ\") && break\n\
+         \t\t\tdone\n\
+         \t\t\t[ -n \"$_env\" ] || {{\n\
+         \t\t\t\tewarn \"Could not read the session environment of the compositor or\"\n\
+         \t\t\t\tewarn \"the processes it started, so the tray and notifications may use\"\n\
+         \t\t\t\tewarn \"the wrong D-Bus.\"\n\
+         \t\t\t}}\n\
+         \t\tfi\n\
          \t\tfor _v in DBUS_SESSION_BUS_ADDRESS XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XAUTHORITY; do\n\
          \t\t\teval \"[ -n \\\"\\${{$_v}}\\\" ]\" && continue\n\
-         \t\t\t_val=$(tr '\\0' '\\n' < \"/proc/$_p/environ\" 2>/dev/null | sed -n \"s/^$_v=//p\" | head -1)\n\
+         \t\t\t_val=$(printf '%s\\n' \"$_env\" | sed -n \"s/^$_v=//p\" | head -1)\n\
          \t\t\t[ -n \"$_val\" ] && export \"$_v=$_val\"\n\
          \t\tdone\n\
          \t\tbreak\n\
@@ -883,26 +895,80 @@ mod tests {
         assert!(script.contains("[ -n \"$_val\" ] && export DISPLAY=\"$_val\""));
     }
 
-    /// `openrc-run` parses the whole script at start, so a syntax error means
-    /// the service never starts. Nothing else here executes it.
+    /// A compositor with file capabilities is not dumpable, so even its own
+    /// user cannot read its `/proc/<pid>/environ`. A process it started is
+    /// readable and inherited its environment, so the session D-Bus address
+    /// comes from that child. Both scripts run their recovery under `sh` with
+    /// a stub `pgrep` and nothing of the host session in the environment,
+    /// which also catches a syntax error that would stop the service starting.
     #[test]
-    fn inline_openrc_fallback_is_valid_shell() {
-        let script = openrc_initd_contents("/usr/bin/whisrsd");
+    fn openrc_scripts_read_session_env_from_a_compositor_child() {
+        const BUS: &str = "unix:path=/tmp/test-session-bus";
+        // Above the kernel's PID limit, so its environ never exists: the same
+        // failed read as a compositor that is not dumpable.
+        const COMPOSITOR: &str = "999999999";
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("whisrs");
-        // Drop the openrc-run shebang: `sh -n` only checks syntax, and
-        // /sbin/openrc-run does not exist on non-OpenRC machines.
-        fs::write(&path, script.replacen("#!/sbin/openrc-run", "#!/bin/sh", 1)).unwrap();
-        let out = std::process::Command::new("sh")
-            .arg("-n")
-            .arg(&path)
-            .output()
-            .expect("failed to run sh -n");
-        assert!(
-            out.status.success(),
-            "inline OpenRC fallback is not valid shell: {}",
-            String::from_utf8_lossy(&out.stderr)
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .env("DBUS_SESSION_BUS_ADDRESS", BUS)
+            .spawn()
+            .unwrap();
+        let pgrep = dir.path().join("pgrep");
+        fs::write(
+            &pgrep,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*sway*) echo {COMPOSITOR} ;;\n\
+                 \"-P {COMPOSITOR}\") echo {} ;;\nesac\n",
+                child.id()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&pgrep, fs::Permissions::from_mode(0o755)).unwrap();
+        let inline = dir.path().join("inline-whisrs");
+        fs::write(&inline, openrc_initd_contents("/usr/bin/whisrsd")).unwrap();
+        // The source tree's copy: under a shared target dir, find_contrib_file
+        // walks up from the test binary and may land in another checkout.
+        let contrib = Path::new(env!("CARGO_MANIFEST_DIR")).join("contrib/openrc/whisrs.initd");
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
         );
+        // openrc-run's functions as stubs, then the script's own recovery.
+        let driver = "ewarn() { echo \"$*\" >&2; }; eerror() { echo \"$*\" >&2; }; \
+                      checkpath() { :; }; vebegin() { :; }; veend() { :; }; \
+                      . \"$1\"; $2; printf %s \"$DBUS_SESSION_BUS_ADDRESS\"";
+        let runs: Vec<_> = [
+            ("contrib", &contrib, "import_session_env"),
+            ("inline", &inline, "start_pre"),
+        ]
+        .into_iter()
+        .map(|(row, script, recover)| {
+            let out = std::process::Command::new("sh")
+                .env_clear()
+                .env("PATH", &path)
+                .env("HOME", dir.path())
+                .env("XDG_RUNTIME_DIR", dir.path())
+                .args(["-c", driver, "sh"])
+                .arg(script)
+                .arg(recover)
+                .output()
+                .unwrap_or_else(|e| panic!("{row}: failed to run sh: {e}"));
+            (row, out)
+        })
+        .collect();
+        let _ = child.kill();
+        let _ = child.wait();
+        for (row, out) in runs {
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                BUS,
+                "{row} OpenRC script: the D-Bus address must come from a process \
+                 the compositor started when the compositor's environ cannot be \
+                 read; stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     /// What a recorder was asked, one line per run.
