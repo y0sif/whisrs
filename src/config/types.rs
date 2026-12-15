@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::config::catalog::{find_transcribe_model, TranscribeModel};
 use crate::hotkey;
 use crate::ipc::validate_language_override;
 use crate::llm;
@@ -42,6 +43,8 @@ pub struct Config {
     pub local_vosk: Option<LocalVoskConfig>,
     #[serde(default, rename = "local-parakeet")]
     pub local_parakeet: Option<LocalParakeetConfig>,
+    #[serde(default, rename = "local-transcribe")]
+    pub local_transcribe: Option<LocalTranscribeConfig>,
     #[serde(default, rename = "asr-sidecar", alias = "asr", alias = "vibevoice")]
     pub asr_sidecar: Option<AsrSidecarConfig>,
     #[serde(default, rename = "openai-compatible-realtime")]
@@ -1195,6 +1198,98 @@ pub struct LocalParakeetConfig {
     pub model_path: String,
 }
 
+/// `[local-transcribe]`: the transcribe-cpp model the `whisrs-engine`
+/// worker runs, and where.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LocalTranscribeConfig {
+    /// A catalog id ([`catalog::TRANSCRIBE_MODELS`]), whose file `whisrs
+    /// setup` downloads into the models folder, or the path of any `.gguf`
+    /// transcribe-cpp loads (not checksummed). Unset or blank:
+    /// [`default_transcribe_model`] for `[general] language`.
+    ///
+    /// [`catalog::TRANSCRIBE_MODELS`]: crate::config::catalog::TRANSCRIBE_MODELS
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Where the model runs.
+    #[serde(default)]
+    pub device: TranscribeDevice,
+}
+
+/// `[local-transcribe] device`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TranscribeDevice {
+    /// The GPU when this build has a GPU backend and the machine a GPU,
+    /// else the CPU.
+    #[default]
+    Auto,
+    Cpu,
+    /// The GPU, or an error.
+    Gpu,
+}
+
+/// The model file `[local-transcribe]` loads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscribeModelFile {
+    /// The file: in the models folder for a catalog id, downloaded or
+    /// not; else the path as written.
+    pub path: PathBuf,
+    /// The catalog entry, for a catalog id; `None` for a path.
+    pub entry: Option<&'static TranscribeModel>,
+}
+
+impl LocalTranscribeConfig {
+    /// The file `model` names: a catalog id is its file in the models
+    /// folder (where `whisrs setup` downloads it, beside the whisper
+    /// models), anything else a path, as written. With `model` unset or
+    /// blank, [`default_transcribe_model`] for `language`; `None` when no
+    /// catalog model lists that language.
+    pub fn model_file(&self, language: &str) -> Option<TranscribeModelFile> {
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        let entry = match model {
+            Some(model) => match find_transcribe_model(model) {
+                Some(entry) => entry,
+                None => {
+                    return Some(TranscribeModelFile {
+                        path: PathBuf::from(model),
+                        entry: None,
+                    })
+                }
+            },
+            None => default_transcribe_model(language)?,
+        };
+        Some(TranscribeModelFile {
+            path: crate::config::setup::default_model_dir().join(entry.file),
+            entry: Some(entry),
+        })
+    }
+}
+
+/// The catalog model `[local-transcribe]` runs when `model` is unset, and
+/// the one `whisrs setup` writes, for `language` (`[general] language`):
+/// Parakeet Unified for English, Cohere Transcribe 2 Nano for `auto` (it
+/// detects the language), else the first of Nano and Parakeet TDT v3 that
+/// lists it. A tag (`pt-BR`) counts as its primary subtag. `None` when
+/// neither lists it: that language needs `local-whisper`.
+pub fn default_transcribe_model(language: &str) -> Option<&'static TranscribeModel> {
+    let language = language.trim();
+    if language.is_empty() || language.eq_ignore_ascii_case("auto") {
+        return find_transcribe_model("cohere-2-nano");
+    }
+    let english = find_transcribe_model("parakeet-unified-en")?;
+    if english.lists_language(language) {
+        return Some(english);
+    }
+    ["cohere-2-nano", "parakeet-v3"]
+        .into_iter()
+        .filter_map(find_transcribe_model)
+        .find(|model| model.lists_language(language))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AsrSidecarConfig {
     #[serde(default = "default_asr_sidecar_url")]
@@ -1309,9 +1404,8 @@ fn default_backend() -> String {
 /// this function so the pin is a shared reference and not a fourth copy of the
 /// literal, which is the divergence the pin exists to catch.
 pub fn default_whisper_model_path() -> String {
-    dirs::data_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("~/.local/share"))
-        .join("whisrs/models/ggml-base.en.bin")
+    crate::config::setup::default_model_dir()
+        .join("ggml-base.en.bin")
         .to_string_lossy()
         .to_string()
 }
@@ -2090,6 +2184,11 @@ const BACKEND_NAMES: &[BackendName] = &[
     },
     BackendName {
         name: "local-whisper",
+        kind: BackendNameKind::Primary,
+        takes_upload_format: false,
+    },
+    BackendName {
+        name: "local-transcribe",
         kind: BackendNameKind::Primary,
         takes_upload_format: false,
     },
@@ -3197,6 +3296,15 @@ impl Config {
             .as_ref()
             .map(|o| o.model.clone())
             .unwrap_or_else(|| "gpt-realtime-whisper".to_string())
+    }
+
+    /// The model file `local-transcribe` loads: [`LocalTranscribeConfig::model_file`]
+    /// for `[general] language`, an absent section at its defaults.
+    pub fn local_transcribe_model(&self) -> Option<TranscribeModelFile> {
+        self.local_transcribe
+            .clone()
+            .unwrap_or_default()
+            .model_file(&self.general.language)
     }
 
     /// Whether dictation with `backend` takes the streaming path, which
@@ -4895,6 +5003,7 @@ mod tests {
             local_whisper: None,
             local_vosk: None,
             local_parakeet: None,
+            local_transcribe: None,
             asr_sidecar: None,
             openai_compatible_realtime: Some(OpenAiCompatibleRealtimeConfig {
                 url: "ws://localhost:1234/realtime".to_string(),

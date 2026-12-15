@@ -1545,6 +1545,10 @@ mod tests {
             local_parakeet: Some(LocalParakeetConfig {
                 model_path: "p".into(),
             }),
+            local_transcribe: Some(LocalTranscribeConfig {
+                model: some("m"),
+                device: TranscribeDevice::Gpu,
+            }),
             asr_sidecar: Some(AsrSidecarConfig {
                 url: "u".into(),
                 model: "m".into(),
