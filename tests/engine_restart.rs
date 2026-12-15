@@ -51,34 +51,37 @@ fn frame(json: &str) -> String {
     format!("printf '\\000\\000\\000\\{:03o}%s' '{json}'", json.len())
 }
 
-/// A stand-in engine: a shell script that says hello with `protocol`,
-/// then runs `then`.
-fn fake_engine(name: &str, protocol: u32, then: &str) -> PathBuf {
+/// A stand-in engine: a shell script that runs `before`, says hello with
+/// `protocol`, then runs `then`.
+fn fake_engine(name: &str, before: &str, protocol: u32, then: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let hello = format!(
         r#"{{"event":"hello","protocol":{protocol},"engine":"0.0.0","transcribe_cpp":"0.0.0","gpu":[]}}"#
     );
-    let script = format!("#!/bin/sh\n{}\n{then}\n", frame(&hello));
+    let script = format!("#!/bin/sh\n{before}\n{}\n{then}\n", frame(&hello));
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fake-engine-{name}.sh"));
     std::fs::write(&path, script).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
 
-/// Wait until process `pid` has died (a zombie, or reaped).
+/// Wait until process `pid` has died: reaped, or a zombie with no other
+/// thread left (a zombie leader's threads still hold its pipes, and
+/// `waitpid` does not report it until they are gone).
 fn wait_dead(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat)
-                if !stat
-                    .rsplit_once(") ")
-                    .is_some_and(|(_, s)| s.starts_with('Z')) =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => return,
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return;
+        };
+        let zombie = stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, s)| s.starts_with('Z'));
+        let threads = std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, Iterator::count);
+        if zombie && threads <= 1 {
+            return;
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
     panic!("process {pid} did not die");
 }
@@ -94,8 +97,9 @@ fn kill(pid: u32) {
 /// runs on a new worker. A worker that dies during a job fails that job
 /// with how it ended and its last warnings and errors, and the job after
 /// starts a new worker; one that never answers a run is killed once the
-/// run's wait is over. A request refused before it is sent costs only its
-/// job.
+/// run's wait is over. A worker that stopped reading is replaced once per
+/// job, so one that stops at every start fails the job instead of
+/// looping. A request refused before it is sent costs only its job.
 #[tokio::test]
 async fn a_dead_engine_fails_one_job_and_the_next_restarts_it() {
     let _serial = SERIAL.lock().await;
@@ -128,6 +132,7 @@ async fn a_dead_engine_fails_one_job_and_the_next_restarts_it() {
     let _ = std::fs::remove_file(&answered);
     let answers = fake_engine(
         "answers",
+        "",
         PROTOCOL_VERSION,
         &format!(
             "echo $$ >>'{pids}'\n{}\ncase $(($(wc -l <'{pids}'))) in\n1) {} ;;\n2) {} ;;\nesac\nexec cat 3>&1 >/dev/null",
@@ -154,6 +159,7 @@ async fn a_dead_engine_fails_one_job_and_the_next_restarts_it() {
     // crash quotes the error only.
     let dies = fake_engine(
         "dies",
+        "",
         PROTOCOL_VERSION,
         "head -c 4 >/dev/null\necho 'ERROR the GPU fell over' >&2\n\
          echo 'DEBUG decoder: 12 ms' >&2\nexit 3",
@@ -173,12 +179,50 @@ async fn a_dead_engine_fails_one_job_and_the_next_restarts_it() {
     );
     assert!(!err.to_string().contains("DEBUG"), "{err}");
 
+    // Closes its stdin before its hello and stays, so the load request
+    // breaks on it, and on its replacement too: the job fails instead of
+    // starting a third. Each start appends its pid.
+    let started = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-engine-deaf.pids");
+    let _ = std::fs::remove_file(&started);
+    let deaf = fake_engine(
+        "deaf",
+        &format!("exec 0<&-\necho $$ >>'{}'", started.display()),
+        PROTOCOL_VERSION,
+        "exec sleep 30",
+    );
+    let engine = Engine::new(Some(deaf), missing_model(), Device::Cpu);
+    let job = tokio::time::timeout(Duration::from_secs(10), one_second(&engine)).await;
+    let pids = std::fs::read_to_string(&started).unwrap_or_default();
+    let err = job
+        .unwrap_or_else(|_| {
+            panic!(
+                "the job never ended: {} workers started",
+                pids.lines().count()
+            )
+        })
+        .unwrap_err();
+    match &err {
+        EngineError::Crashed { status, .. } => {
+            assert!(status.starts_with("it stopped reading"), "{err}")
+        }
+        other => panic!("not a crash: {other:?}"),
+    }
+    assert_eq!(pids.lines().count(), 2, "one replacement: {pids}");
+    assert_eq!(engine.worker_pid(), None, "no worker is kept");
+    for pid in pids.lines() {
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "worker {pid} was killed and reaped"
+        );
+    }
+
     // Loads, then reads every request and answers none, its stdout held
     // open on fd 3; each start appends its pid.
     let spawned = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-engine-hangs.pids");
     let _ = std::fs::remove_file(&spawned);
     let hangs = fake_engine(
         "hangs",
+        "",
         PROTOCOL_VERSION,
         &format!(
             "echo $$ >>'{}'\n{}\nexec cat 3>&1 >/dev/null",
@@ -232,7 +276,7 @@ async fn a_dead_engine_fails_one_job_and_the_next_restarts_it() {
 #[tokio::test]
 async fn an_engine_of_another_build_is_refused() {
     let _serial = SERIAL.lock().await;
-    let other = fake_engine("other-build", 999, "cat >/dev/null");
+    let other = fake_engine("other-build", "", 999, "cat >/dev/null");
     let refusal = format!(
         "whisrs-engine at {} speaks protocol 999, this whisrsd needs {PROTOCOL_VERSION}: \
          reinstall so both come from one build",

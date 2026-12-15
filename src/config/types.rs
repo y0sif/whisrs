@@ -3307,7 +3307,7 @@ impl Config {
                 if let Some(why) = section.model_refusal() {
                     return Some(format!(
                         "[recording] backend = \"{backend}\" cannot transcribe: {why} Recordings \
-                         will capture audio but fail to transcribe until it is set."
+                         will capture audio but fail to transcribe until it is fixed."
                     ));
                 }
                 match self.local_transcribe_model() {

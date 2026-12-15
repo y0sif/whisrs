@@ -13,18 +13,19 @@
 //!   loaded, then runs. A load the engine refuses (no file, a file it cannot
 //!   load) fails that job with [`EngineError::Load`], and the next job tries
 //!   again.
-//! - A job fails with [`EngineError::Crashed`] only when the worker dies,
-//!   closes its output, garbles a reply or does not answer within
-//!   [`run_timeout`] after the job's request (a load, or a transcription)
-//!   went out whole. The error quotes how the worker ended and its last
-//!   warnings and errors; it is killed and reaped, and the next job starts
-//!   a new one.
-//! - A worker found gone before that costs no job: one that exited while
-//!   idle (checked as each job starts, which reaps it), or whose stdin
-//!   broke while the job's request was being written. It is reaped, how it
-//!   ended is logged, and the job runs on a new worker. Once per job: a job
-//!   that finds its new worker gone too fails with [`EngineError::Crashed`],
-//!   so an engine that dies at every start does not loop.
+//! - Once the job's request (a load, or a transcription) went out whole, a
+//!   worker that dies, closes its output, garbles a reply or does not
+//!   answer within its wait ([`run_timeout`] for a run, `LOAD_TIMEOUT` for
+//!   a load) fails the job with [`EngineError::Crashed`]. The error quotes
+//!   how the worker ended and its last warnings and errors; it is killed
+//!   and reaped, and the next job starts a new one.
+//! - A worker found gone before that costs no job the first time: one that
+//!   exited while idle (checked as each job starts, which reaps it), or
+//!   whose stdin broke while the job's request was being written. It is
+//!   reaped, how it ended is logged, and the job runs on a new worker. A
+//!   job that finds that new worker gone too fails with
+//!   [`EngineError::Crashed`], so an engine that dies at every start does
+//!   not loop.
 //! - A request refused before a byte of it went out (it does not encode,
 //!   or is past its frame's cap) fails only its job: the worker stays.
 //! - A job whose caller stopped waiting before it started is skipped.
@@ -201,7 +202,8 @@ impl Engine {
 
     /// Ready the worker now, without waiting: start it (replacing one found
     /// gone) and load the model, so the next job does not pay for it. A
-    /// failure is logged, and the next job meets it again.
+    /// failure is logged, and the next job meets it again. Queues nothing
+    /// while another warm-up still waits.
     pub fn warm(&self) {
         self.enqueue(Priority::Live, Work::Load, None);
     }
@@ -263,6 +265,12 @@ impl Engine {
         reply: Option<oneshot::Sender<Result<Done, EngineError>>>,
     ) {
         let mut jobs = lock(&self.shared.jobs);
+        // A warm-up already waiting does this one's work: a dictation that
+        // starts again and again during a slow load queues one, not one
+        // per start ahead of its phrases.
+        if reply.is_none() && jobs.live.iter().any(|job| job.reply.is_none()) {
+            return;
+        }
         if !jobs.started {
             let shared = Arc::clone(&self.shared);
             let started = std::thread::Builder::new()
@@ -576,30 +584,47 @@ fn no_reply_reason(no_reply: NoReply, waited: Duration) -> String {
 mod tests {
     use super::*;
 
-    /// Every live job goes before any background one, and a job whose
-    /// caller stopped waiting is skipped.
+    /// Every live job goes before any background one, a job whose caller
+    /// stopped waiting is skipped, and a warm-up is not queued while
+    /// another waits.
     #[test]
     fn the_next_job_is_live_first_and_still_awaited() {
         let engine = Engine::new(None, PathBuf::new(), Device::Cpu);
         // No supervisor: the test takes the jobs itself.
         lock(&engine.shared.jobs).started = true;
-        // (row, jobs queued in turn: their queue, their length and whether
-        // their caller waits; the lengths served, in order)
+        // (row, jobs queued in turn: a warm-up (`None`), or a
+        // transcription's queue, length and whether its caller waits; what
+        // is served, in order: a load (`None`) or a transcription's length)
         let rows = [
             (
                 "a background job, then a live one",
-                vec![(Priority::Background, 1, true), (Priority::Live, 2, true)],
-                vec![2, 1],
+                vec![
+                    Some((Priority::Background, 1, true)),
+                    Some((Priority::Live, 2, true)),
+                ],
+                vec![Some(2), Some(1)],
             ),
             (
                 "a live job nobody waits for",
-                vec![(Priority::Live, 1, false), (Priority::Background, 2, true)],
-                vec![2],
+                vec![
+                    Some((Priority::Live, 1, false)),
+                    Some((Priority::Background, 2, true)),
+                ],
+                vec![Some(2)],
+            ),
+            (
+                "warm-ups while one waits",
+                vec![None, None, Some((Priority::Live, 1, true)), None],
+                vec![None, Some(1)],
             ),
         ];
         for (row, queued, served) in rows {
             let mut waiting = Vec::new();
-            for (priority, len, waits) in queued {
+            for job in queued {
+                let Some((priority, len, waits)) = job else {
+                    engine.warm();
+                    continue;
+                };
                 let (tx, rx) = oneshot::channel();
                 if waits {
                     waiting.push(rx);
@@ -611,14 +636,20 @@ mod tests {
                 };
                 engine.enqueue(priority, work, Some(tx));
             }
-            let got: Vec<usize> = served
+            let got: Vec<Option<usize>> = served
                 .iter()
                 .map(|_| match next_job(&engine.shared).map(|job| job.work) {
-                    Some(Work::Transcribe { samples, .. }) => samples.len(),
-                    _ => panic!("{row}: no transcription"),
+                    Some(Work::Load) => None,
+                    Some(Work::Transcribe { samples, .. }) => Some(samples.len()),
+                    None => panic!("{row}: the handle closed"),
                 })
                 .collect();
             assert_eq!(got, served, "{row}");
+            let jobs = lock(&engine.shared.jobs);
+            assert!(
+                jobs.live.is_empty() && jobs.background.is_empty(),
+                "{row}: jobs left over"
+            );
         }
     }
 }
