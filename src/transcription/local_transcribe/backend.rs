@@ -8,6 +8,12 @@
 //!   is logged and the stream goes on; an engine that is down (missing,
 //!   crashed, no model) ends the stream with the error, so the daemon
 //!   reports it.
+//! - No phrase runs until the dictation holds speech by the rule that arms
+//!   auto-stop and passes the batch path's speech gate (160 ms of it,
+//!   [`DictationPhrases`]). These models have no notion of silence: they
+//!   type a word ("Yeah.") for any sound, such as the start cue the mic
+//!   picks up from the speakers or a noise switching on, audio the batch
+//!   path's gate never sends.
 //! - A batch call is one run when it fits ([`fits_one_run`]), else windows
 //!   of phrases of at most 28 s, joined into one text.
 //! - A recording chunk is cut into phrases with the open profile, grouped
@@ -35,7 +41,7 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use audio_silence_gate::VadConfig;
+use audio_silence_gate::{AutoStopDetector, Vad, VadConfig};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
@@ -153,6 +159,53 @@ impl LocalTranscribeBackend {
                 Ok(())
             }
         }
+    }
+}
+
+/// A dictation cut into the phrases its model runs: the splitter's (the
+/// close profile, one user near the mic, so a TV under them is not typed),
+/// each kept only once the dictation holds speech by the rule that arms
+/// auto-stop and passes the batch path's speech gate. A phrase that ends
+/// before then is a sound, not words: the start cue the mic picked up, a
+/// click, a noise switching on. With `[audio] vad = "rms"` every phrase
+/// holds speech by that rule, so it changes nothing.
+struct DictationPhrases {
+    splitter: PhraseSplitter,
+    /// Never stops anything (a timeout of 0): it only says when the
+    /// dictation first held speech.
+    speech: AutoStopDetector,
+}
+
+impl DictationPhrases {
+    fn new(vad: Vad, phrase_silence_ms: u64) -> Self {
+        let close = VadConfig::close(vad);
+        Self {
+            splitter: PhraseSplitter::new(SAMPLE_RATE, close, phrase_silence_ms),
+            speech: AutoStopDetector::with_vad(close, 0, SAMPLE_RATE as u32),
+        }
+    }
+
+    /// The phrases `chunk` completes that hold speech.
+    fn feed(&mut self, chunk: &[i16]) -> Vec<Phrase> {
+        self.speech.feed(chunk);
+        let phrases = self.splitter.feed(chunk);
+        phrases.into_iter().filter(|p| self.keeps(p)).collect()
+    }
+
+    /// The phrase in progress at the end of the stream, if it holds speech.
+    fn flush(&mut self) -> Option<Phrase> {
+        self.splitter.flush().filter(|p| self.keeps(p))
+    }
+
+    fn keeps(&self, phrase: &Phrase) -> bool {
+        let keep = self.speech.has_speech();
+        if !keep {
+            debug!(
+                "local-transcribe: skipped a {:.2}s phrase: no speech in the dictation yet",
+                phrase.samples.len() as f64 / SAMPLE_RATE as f64
+            );
+        }
+        keep
     }
 }
 
@@ -356,19 +409,13 @@ impl TranscriptionBackend for LocalTranscribeBackend {
         // Ready the engine while the user speaks: nothing to do when its
         // worker runs with the model loaded.
         engine.warm();
-        // The close profile: one user near the mic, so a TV under them is
-        // not typed.
-        let mut splitter = PhraseSplitter::new(
-            SAMPLE_RATE,
-            VadConfig::close(config.vad),
-            self.phrase_silence_ms,
-        );
+        let mut phrases = DictationPhrases::new(config.vad, self.phrase_silence_ms);
         while let Some(chunk) = audio_rx.recv().await {
-            for phrase in splitter.feed(&chunk) {
+            for phrase in phrases.feed(&chunk) {
                 self.stream_phrase(engine, phrase, config, &text_tx).await?;
             }
         }
-        if let Some(phrase) = splitter.flush() {
+        if let Some(phrase) = phrases.flush() {
             self.stream_phrase(engine, phrase, config, &text_tx).await?;
         }
         Ok(())
@@ -571,6 +618,126 @@ mod tests {
                     .map(|s| (s.start_ms, s.end_ms, s.text))
                     .collect();
             assert_eq!(placed, want, "{row}");
+        }
+    }
+
+    /// `secs` of a quiet room: seeded noise at -73 dBFS RMS, one-pole
+    /// low-passed so most of its energy sits low, as a room's does.
+    fn room(secs: f64) -> Vec<f64> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut low = 0.0;
+        let raw: Vec<f64> = (0..(secs * SAMPLE_RATE as f64) as usize)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let white = (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+                low = 0.9 * low + 0.1 * white;
+                low
+            })
+            .collect();
+        let rms = (raw.iter().map(|x| x * x).sum::<f64>() / raw.len() as f64).sqrt();
+        let gain = 10f64.powf(-73.0 / 20.0) / rms;
+        raw.iter().map(|x| x * gain).collect()
+    }
+
+    /// The start cue as `audio::feedback::play_start` plays it (an 800 to
+    /// 1200 Hz sweep, 150 ms, 20 ms fades), reaching the mic at a -25 dBFS
+    /// peak.
+    fn start_cue() -> Vec<f64> {
+        let n = SAMPLE_RATE * 15 / 100;
+        let fade = SAMPLE_RATE / 50;
+        let peak = 10f64.powf(-25.0 / 20.0);
+        (0..n)
+            .map(|i| {
+                let t = i as f64 / SAMPLE_RATE as f64;
+                let freq = 800.0 + 400.0 * i as f64 / n as f64;
+                let envelope = (i.min(n - i) as f64 / fade as f64).min(1.0);
+                peak * envelope * (2.0 * std::f64::consts::PI * freq * t).sin()
+            })
+            .collect()
+    }
+
+    /// `secs` of a voice: a 120 Hz pulse train through the formants of two
+    /// vowels in turn, 0.2 s syllables, at a -40 dBFS RMS.
+    fn voice(secs: f64) -> Vec<f64> {
+        use std::f64::consts::PI;
+        let rate = SAMPLE_RATE as f64;
+        let vowels = [[700.0, 1220.0, 2600.0], [300.0, 2300.0, 3000.0]];
+        let bandwidths = [80.0, 100.0, 150.0];
+        let mut phase = 0.0;
+        let mut past = [[0.0f64; 2]; 3];
+        let raw: Vec<f64> = (0..(secs * rate) as usize)
+            .map(|i| {
+                let t = i as f64 / rate;
+                phase += 120.0 / rate;
+                let mut y = if phase >= 1.0 {
+                    phase -= 1.0;
+                    1.0
+                } else {
+                    0.0
+                };
+                for ((past, f), bandwidth) in past
+                    .iter_mut()
+                    .zip(vowels[(t / 0.2) as usize % 2])
+                    .zip(bandwidths)
+                {
+                    let r: f64 = (-PI * bandwidth / rate).exp();
+                    let v = y + 2.0 * r * (2.0 * PI * f / rate).cos() * past[0] - r * r * past[1];
+                    *past = [v, past[0]];
+                    y = v;
+                }
+                y
+            })
+            .collect();
+        let rms = (raw.iter().map(|x| x * x).sum::<f64>() / raw.len() as f64).sqrt();
+        let gain = 10f64.powf(-40.0 / 20.0) / rms;
+        raw.iter().map(|x| x * gain).collect()
+    }
+
+    /// `secs` of the room with each `(at, sound)` added from `at` seconds.
+    fn take(secs: f64, sounds: &[(f64, Vec<f64>)]) -> Vec<i16> {
+        let mut audio = room(secs);
+        for (at, sound) in sounds {
+            let start = (at * SAMPLE_RATE as f64) as usize;
+            for (out, s) in audio[start..].iter_mut().zip(sound) {
+                *out += s;
+            }
+        }
+        audio
+            .iter()
+            .map(|x| (x * f64::from(i16::MAX)).round() as i16)
+            .collect()
+    }
+
+    /// A dictation runs no phrase before it holds speech, so the start cue
+    /// the mic picks up from the speakers types nothing, alone or before
+    /// the first words; the words themselves run.
+    #[test]
+    fn a_dictation_runs_no_phrase_before_it_holds_speech() {
+        // (row, the take, the phrases run: their start in seconds)
+        let rows: [(&str, Vec<i16>, &[f64]); 4] = [
+            ("the start cue", take(1.9, &[(0.27, start_cue())]), &[]),
+            ("a short answer", take(2.0, &[(0.6, voice(0.4))]), &[0.5]),
+            (
+                "the start cue, then words",
+                take(3.5, &[(0.27, start_cue()), (1.2, voice(1.5))]),
+                &[1.1],
+            ),
+            ("a quiet room", take(3.0, &[]), &[]),
+        ];
+        for (row, audio, want) in rows {
+            let mut phrases = DictationPhrases::new(Vad::Earshot, 400);
+            let mut run: Vec<Phrase> = audio.chunks(800).flat_map(|c| phrases.feed(c)).collect();
+            run.extend(phrases.flush());
+            let starts: Vec<f64> = run
+                .iter()
+                .map(|p| p.start_sample as f64 / SAMPLE_RATE as f64)
+                .collect();
+            assert_eq!(starts.len(), want.len(), "{row}: {starts:?}");
+            for (start, want) in starts.iter().zip(want) {
+                assert!((start - want).abs() <= 0.1, "{row}: {starts:?}");
+            }
         }
     }
 
