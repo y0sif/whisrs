@@ -89,11 +89,13 @@ pub enum Kind {
     },
     /// A path, completed with `Tab` while typing. `tilde`: the daemon
     /// expands `~`, so a completion keeps it; else it writes the home
-    /// folder out. With `from`, picked like [`Kind::Suggest`].
+    /// folder out. With `from`, picked like [`Kind::Suggest`]; `check`
+    /// refuses a value, or returns it normalized.
     Path {
         unset: Option<&'static str>,
         tilde: bool,
         from: Option<Source>,
+        check: Option<Check>,
     },
     /// A hex colour, shown with a swatch of it (of the theme's while unset).
     Color,
@@ -151,6 +153,9 @@ pub enum Source {
     Monitors,
     /// `ggml-*.bin` in the models folder, on a worker.
     ModelFiles,
+    /// local-transcribe's catalog, each marked when downloaded, then the
+    /// other `.gguf` files in the models folder, on a worker.
+    TranscribeModels,
 }
 
 impl Source {
@@ -158,7 +163,7 @@ impl Source {
     pub fn list(self) -> Option<ListKind> {
         match self {
             Source::Inputs | Source::Monitors => Some(ListKind::Devices),
-            Source::ModelFiles => Some(ListKind::Models),
+            Source::ModelFiles | Source::TranscribeModels => Some(ListKind::Models),
             _ => None,
         }
     }
@@ -169,7 +174,7 @@ impl Source {
 pub enum ListKind {
     /// The sound server's input sources.
     Devices,
-    /// The whisper models in the models folder.
+    /// The model files in the models folder: whisper's and `.gguf`.
     Models,
 }
 
@@ -198,6 +203,7 @@ pub struct MapField {
 pub enum Gate {
     Recording,
     LocalWhisper,
+    LocalTranscribe,
     Tray,
     Overlay,
     Hooks,
@@ -208,6 +214,7 @@ impl Gate {
         match self {
             Gate::Recording => cfg!(feature = "recording"),
             Gate::LocalWhisper => cfg!(feature = "local-whisper"),
+            Gate::LocalTranscribe => cfg!(feature = "local-transcribe"),
             Gate::Tray => cfg!(feature = "tray"),
             Gate::Overlay => cfg!(feature = "overlay"),
             Gate::Hooks => cfg!(feature = "hooks"),
@@ -218,6 +225,7 @@ impl Gate {
         match self {
             Gate::Recording => "recording",
             Gate::LocalWhisper => "local-whisper",
+            Gate::LocalTranscribe => "local-transcribe",
             Gate::Tray => "tray",
             Gate::Overlay => "overlay",
             Gate::Hooks => "hooks",
@@ -283,18 +291,41 @@ pub const BACKENDS: &[Opt] = catalog::BACKENDS;
 /// Why `value` cannot be picked for a backend row in this build, short
 /// (`not built in`) and in full; `None` when it can.
 pub fn backend_refusal(value: &str) -> Option<(&'static str, String)> {
-    if matches!(value, "local-whisper" | "local") && !Gate::LocalWhisper.built() {
-        return Some((
-            "not built in",
-            "this whisrs was built without local-whisper: use a full release build (it needs \
-             AVX2, or dotprod on ARM), or build from source with cargo install whisrs --locked"
-                .to_string(),
-        ));
+    for (names, gate) in [
+        (&["local-whisper", "local"][..], Gate::LocalWhisper),
+        (&["local-transcribe"][..], Gate::LocalTranscribe),
+    ] {
+        if names.contains(&value) && !gate.built() {
+            return Some((
+                "not built in",
+                format!(
+                    "this whisrs was built without {}: use a full release build (it needs \
+                     AVX2, or dotprod on ARM), or build from source with cargo install whisrs \
+                     --locked",
+                    gate.name()
+                ),
+            ));
+        }
     }
     if catalog::STUB_BACKENDS.contains(&value) {
+        // Parakeet itself runs on local-transcribe.
+        let instead = match value {
+            "local-parakeet" => {
+                let parakeets: Vec<&str> = catalog::TRANSCRIBE_MODELS
+                    .iter()
+                    .map(|m| m.id)
+                    .filter(|id| id.starts_with("parakeet"))
+                    .collect();
+                format!(
+                    ": local-transcribe runs Parakeet ({})",
+                    parakeets.join(", ")
+                )
+            }
+            _ => String::new(),
+        };
         return Some((
             "coming soon",
-            format!("{value} is not implemented yet, so it cannot transcribe"),
+            format!("{value} is not implemented yet, so it cannot transcribe{instead}"),
         ));
     }
     None
@@ -339,6 +370,27 @@ fn check_expected_language(input: &str) -> Result<String, String> {
     }
     Ok(code)
 }
+
+/// `[local-transcribe] model`: a catalog id, or the full path of a model
+/// file of your own (a `.gguf`), stored trimmed.
+fn check_transcribe_model(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    if catalog::find_transcribe_model(input).is_some() || input.starts_with('/') {
+        return Ok(input.to_string());
+    }
+    Err(format!(
+        "{input} is neither a catalog model nor a full path: pick one from the list, or type \
+         the path of a .gguf file"
+    ))
+}
+
+/// Whether this build has a GPU backend, which `[local-transcribe] device
+/// = "gpu"` needs.
+pub const GPU_BUILD: bool = cfg!(any(
+    feature = "vulkan",
+    feature = "cuda",
+    feature = "hipblas"
+));
 
 /// A pill colour: `#RGB`, `#RRGGBB` or `#RRGGBBAA`.
 pub fn check_color(input: &str) -> Result<String, String> {
@@ -514,7 +566,8 @@ const BACKEND: &[Field] = &[
         "backend",
         Kind::Choice(BACKENDS),
         "The transcription backend. Its key or model is below. local-vosk and local-parakeet \
-         are not implemented yet; set their model_path in config.toml.",
+         are not implemented yet (local-transcribe runs Parakeet); set their model_path in \
+         config.toml.",
     ),
     field(
         "deepgram.api_key",
@@ -593,6 +646,7 @@ const BACKEND: &[Field] = &[
             unset: None,
             tilde: false,
             from: Some(Source::ModelFiles),
+            check: None,
         },
         "The ggml model file, as a full path. config.toml does not expand ~; whisrs config \
          expands it when it saves. whisrs setup downloads models into the models folder, and \
@@ -620,6 +674,27 @@ const BACKEND: &[Field] = &[
         Kind::Bool,
         "whisper.cpp flash attention. Only helps on some GPU builds.",
         Gate::LocalWhisper,
+    ),
+    gated(
+        "local-transcribe.model",
+        "transcribe model",
+        Kind::Path {
+            unset: Some("by language"),
+            tilde: false,
+            from: Some(Source::TranscribeModels),
+            check: Some(check_transcribe_model),
+        },
+        "The model local-transcribe runs: a catalog model, which whisrs setup downloads into \
+         the models folder and checks against its sha256, or the full path of a .gguf file of \
+         your own, used as it is. Unset, the catalog model for [general] language.",
+        Gate::LocalTranscribe,
+    ),
+    gated(
+        "local-transcribe.device",
+        "device",
+        Kind::Choice(catalog::TRANSCRIBE_DEVICES),
+        "Where the model runs. gpu needs a GPU build (vulkan, cuda or hipblas) and a GPU.",
+        Gate::LocalTranscribe,
     ),
     field(
         "asr-sidecar.url",
@@ -1119,6 +1194,7 @@ const AGENT_FIELDS: &[Field] = &[
             unset: None,
             tilde: true,
             from: None,
+            check: None,
         },
         "The directory the agent works in. It must exist.",
     ),
@@ -1261,6 +1337,7 @@ const RECORDING: &[Field] = &[
             unset: Some("~/.local/share/whisrs/recordings"),
             tilde: true,
             from: None,
+            check: None,
         },
         "Where recordings are kept.",
     ),
@@ -1723,8 +1800,8 @@ mod tests {
             stale.is_empty(),
             "rows for keys that do not exist: {stale:?}"
         );
-        // All 21 top-level entries have a home.
-        assert_eq!(table.len(), 21);
+        // All 22 top-level entries have a home.
+        assert_eq!(table.len(), 22);
     }
 
     /// The field names `T`'s `Deserialize` declares: every one, an `Option`
@@ -1793,6 +1870,7 @@ mod tests {
             ("local-whisper", fields_of::<LocalWhisperConfig>()),
             ("local-vosk", fields_of::<LocalVoskConfig>()),
             ("local-parakeet", fields_of::<LocalParakeetConfig>()),
+            ("local-transcribe", fields_of::<LocalTranscribeConfig>()),
             ("asr-sidecar", fields_of::<AsrSidecarConfig>()),
             (
                 "openai-compatible-realtime",
@@ -1845,7 +1923,9 @@ mod tests {
     }
 
     /// The backend choice offers exactly the backends `Config::validate`
-    /// routes, its aliases aside, and refuses the two stubs as coming soon.
+    /// routes, its aliases aside, refuses the two stubs as coming soon (local
+    /// Parakeet pointing at local-transcribe's), and the local ones a build
+    /// left out as not built in.
     #[test]
     fn the_backend_choice_is_every_primary_backend() {
         let offered: BTreeSet<&str> = BACKENDS
@@ -1858,11 +1938,28 @@ mod tests {
         for stub in catalog::STUB_BACKENDS {
             assert_eq!(backend_refusal(stub).map(|r| r.0), Some("coming soon"));
         }
-        assert_eq!(backend_refusal("groq"), None);
         assert_eq!(
-            backend_refusal("local-whisper").is_some(),
-            !cfg!(feature = "local-whisper")
+            backend_refusal("local-parakeet").map(|r| r.1).as_deref(),
+            Some(
+                "local-parakeet is not implemented yet, so it cannot transcribe: \
+                 local-transcribe runs Parakeet (parakeet-unified-en, parakeet-v3)"
+            )
         );
+        assert_eq!(backend_refusal("groq"), None);
+        for (backend, built) in [
+            ("local-whisper", cfg!(feature = "local-whisper")),
+            ("local-transcribe", cfg!(feature = "local-transcribe")),
+        ] {
+            let refusal = backend_refusal(backend);
+            assert_eq!(refusal.is_some(), !built, "{backend}");
+            if let Some((short, why)) = refusal {
+                assert_eq!(short, "not built in", "{backend}");
+                assert!(
+                    why.starts_with(&format!("this whisrs was built without {backend}:")),
+                    "{why}"
+                );
+            }
+        }
     }
 
     /// Every row with its path, entry fields under their list's path.
@@ -2040,6 +2137,17 @@ mod tests {
         assert!(check_expected_language("Multi").is_err());
         assert_eq!(check_color(" #abc "), Ok("#abc".into()));
         assert!(check_color("#é1").is_err());
+        // A catalog id, or a full path: a mistyped id is not a model.
+        assert_eq!(
+            check_transcribe_model(" cohere-2-nano "),
+            Ok("cohere-2-nano".into())
+        );
+        assert_eq!(
+            check_transcribe_model("/m/own.gguf"),
+            Ok("/m/own.gguf".into())
+        );
+        assert!(check_transcribe_model("cohere-3").is_err());
+        assert!(check_transcribe_model("own.gguf").is_err());
     }
 
     #[test]

@@ -18,10 +18,10 @@
    │   segmentation      silence                                                     │
    │   phrase silence    400 ms                                                      │
    │   flash_attn        off                                                         │
+   │   transcribe model  by language (parakeet-unified-en)                           │
+   │   device            auto                                                        │
    │   sidecar url       http://127.0.0.1:8765/transcribe                            │
    │   sidecar model     microsoft/VibeVoice-ASR-HF                                  │
-   │   sidecar api_key   not set, optional                                           │
-   │   realtime url      empty                                                       │
    │                                                                                 │
    │   API key for the deepgram backends. WHISRS_DEEPGRAM_API_KEY wins over it.      │
    │                                                                                 │

@@ -377,6 +377,7 @@ pub const SECTION_DEFAULTS: &str = "\
 [local-whisper]
 [local-vosk]
 [local-parakeet]
+[local-transcribe]
 [asr-sidecar]
 [openai-compatible-realtime]
 [llm]

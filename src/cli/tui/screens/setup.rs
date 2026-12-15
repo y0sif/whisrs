@@ -22,11 +22,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use toml::Value;
-use whisrs::config::catalog::{self, WhisperModel};
+use whisrs::config::catalog::{self, TranscribeModel, WhisperModel};
 use whisrs::config::keys::{self, KeySummary};
 use whisrs::config::setup::key_test::{Provider, Target, Tested};
 use whisrs::config::setup::keybind::{self, Binding, Compositor};
-use whisrs::config::setup::model::{self, DownloadError};
+use whisrs::config::setup::model::{self, DownloadError, Source as ModelSource};
 use whisrs::config::setup::uinput::Uinput;
 use whisrs::config::setup::unit::UnitFile;
 use whisrs::service::ServiceManager;
@@ -214,14 +214,25 @@ pub struct Existing {
 pub struct Downloading {
     /// Its id, for its `.part` (`model::part_path`) and its news.
     pub id: u64,
-    pub name: String,
+    pub source: ModelSource,
     pub done: u64,
     pub total: Option<u64>,
-    /// `[local-whisper] model_path` and the model picked before it, put
-    /// back when the download does not finish.
-    before: (Option<Value>, usize),
+    /// A whisper model's: `[local-whisper] model_path` and the model picked
+    /// before it, put back when the download is cancelled. A catalog
+    /// model's download changes no answer.
+    before: Option<(Option<Value>, usize)>,
     /// Started by `Enter`: the wizard goes on once it is done.
     go_on: bool,
+}
+
+impl Downloading {
+    /// The model, as the screen names it: whisper's name, a catalog id.
+    pub fn name(&self) -> &str {
+        match &self.source {
+            ModelSource::Whisper(name) => name,
+            ModelSource::Transcribe(model) => model.id,
+        }
+    }
 }
 
 /// What the machine looks like for the last step.
@@ -522,6 +533,9 @@ impl Setup {
                     f("asr-sidecar.model"),
                     f("asr-sidecar.api_key"),
                 ],
+                "local-transcribe" => {
+                    vec![f("local-transcribe.model"), f("local-transcribe.device")]
+                }
                 // local-whisper: the model row of setup's own.
                 _ => Vec::new(),
             },
@@ -808,6 +822,106 @@ impl Setup {
         self.step == Step::Key && matches!(self.backend().as_str(), "local-whisper" | "local")
     }
 
+    /// The step is local-transcribe's model and device.
+    pub fn transcribe_step(&self) -> bool {
+        self.step == Step::Key && self.backend() == "local-transcribe"
+    }
+
+    /// The catalog model `[local-transcribe] model` names; `None` for a
+    /// path, or none set.
+    fn transcribe_model(&self) -> Option<&'static TranscribeModel> {
+        let model = self
+            .editor
+            .form
+            .effective("local-transcribe.model")?
+            .as_str()?;
+        catalog::find_transcribe_model(model.trim())
+    }
+
+    /// The catalog model of local-transcribe's step that is not in the
+    /// models folder, as last listed: what `Enter` downloads.
+    fn transcribe_missing(&self) -> Option<&'static TranscribeModel> {
+        if !self.transcribe_step() {
+            return None;
+        }
+        self.transcribe_model().filter(|m| !self.has_file(m.file))
+    }
+
+    /// On local-transcribe's step, its catalog model's file in the models
+    /// folder, and whether it is there, as last listed.
+    pub fn transcribe_file(&self) -> Option<(PathBuf, bool)> {
+        if !self.transcribe_step() {
+            return None;
+        }
+        let m = self.transcribe_model()?;
+        Some((self.models.join(m.file), self.has_file(m.file)))
+    }
+
+    /// `[local-transcribe] model` unset: the catalog model for `[general]
+    /// language`, set so the write names it.
+    fn preselect_transcribe_model(&mut self) {
+        let path = "local-transcribe.model";
+        let set = self
+            .editor
+            .form
+            .effective(path)
+            .and_then(Value::as_str)
+            .is_some_and(|model| !model.trim().is_empty());
+        if set {
+            return;
+        }
+        let language = self.editor.form.config().general.language.clone();
+        if let Some(model) = whisrs::default_transcribe_model(&language) {
+            let _ = self.editor.form.set(path, Some(Value::from(model.id)));
+        }
+    }
+
+    /// Why local-transcribe's catalog model cannot go with the language
+    /// picked, which the write would refuse, and the way out.
+    fn language_refused(&self) -> Option<String> {
+        if self.backend() != "local-transcribe" {
+            return None;
+        }
+        let model = self.transcribe_model()?;
+        let language = self
+            .editor
+            .form
+            .config()
+            .general
+            .language
+            .trim()
+            .to_string();
+        if language.is_empty()
+            || language.eq_ignore_ascii_case("auto")
+            || model.lists_language(&language)
+        {
+            return None;
+        }
+        let takers: Vec<&str> = catalog::TRANSCRIBE_MODELS
+            .iter()
+            .filter(|m| m.lists_language(&language))
+            .map(|m| m.id)
+            .collect();
+        Some(match takers.split_last() {
+            None => format!(
+                "{} does not take {language}, and no catalog model does: pick another \
+                 language, or backspace twice and pick local-whisper",
+                model.id
+            ),
+            Some((last, [])) => format!(
+                "{} does not take {language}: pick another language, or backspace to the model \
+                 step and pick {last}",
+                model.id
+            ),
+            Some((last, rest)) => format!(
+                "{} does not take {language}: pick another language, or backspace to the model \
+                 step and pick {} or {last}",
+                model.id,
+                rest.join(", ")
+            ),
+        })
+    }
+
     /// The key the step tests with `t`.
     pub fn target(&self) -> Option<Target> {
         match self.step {
@@ -954,6 +1068,22 @@ impl Setup {
                     _ => self.download_model(name, true),
                 }
             }
+            Step::Key if self.transcribe_step() => {
+                match (self.transcribe_missing(), &self.editor.lists.models) {
+                    (Some(_), Listed::NotAsked | Listed::Looking) => Reply::say(
+                        Tone::Muted,
+                        "looking for the models already downloaded: enter again in a moment",
+                    ),
+                    (Some(missing), _) => {
+                        self.start_download(ModelSource::Transcribe(missing), None, true)
+                    }
+                    (None, _) => self.go_after(),
+                }
+            }
+            Step::Language => match self.language_refused() {
+                Some(why) => Reply::say(Tone::Warn, why),
+                None => self.go_after(),
+            },
             Step::Review => Reply::effect(Effect::WriteSetup { overwrite: false }),
             Step::Checks => Reply {
                 finish: true,
@@ -1028,6 +1158,10 @@ impl Setup {
         match self.step {
             Step::Key if self.model_step() => {
                 self.set_model();
+                reply.effects.push(Effect::List(ListKind::Models));
+            }
+            Step::Key if self.transcribe_step() => {
+                self.preselect_transcribe_model();
                 reply.effects.push(Effect::List(ListKind::Models));
             }
             Step::Key if self.backend() == "openai-compatible-realtime" => {
@@ -1615,12 +1749,18 @@ impl Setup {
         &catalog::WHISPER_MODELS[self.model]
     }
 
-    /// Whether model `name` is in the models folder, as last listed.
+    /// Whether whisper model `name` is in the models folder, as last
+    /// listed.
     pub fn has_model(&self, name: &str) -> bool {
+        self.has_file(&model::file_name(name))
+    }
+
+    /// Whether the models folder has `file`, as last listed.
+    fn has_file(&self, file: &str) -> bool {
         match &self.editor.lists.models {
-            Listed::Ready(files) => files.iter().any(|file| {
-                file.path.file_name().and_then(|n| n.to_str()) == Some(&model::file_name(name))
-            }),
+            Listed::Ready(files) => files
+                .iter()
+                .any(|f| f.path.file_name().and_then(|n| n.to_str()) == Some(file)),
             _ => false,
         }
     }
@@ -1714,8 +1854,8 @@ impl Setup {
         self.download_model(name, false)
     }
 
-    /// Download model `name`, set as the model; with `go_on`, the wizard
-    /// goes on once it is done.
+    /// Download whisper model `name`, set as the model; with `go_on`, the
+    /// wizard goes on once it is done.
     fn download_model(&mut self, name: &str, go_on: bool) -> Reply {
         let before = (
             self.editor
@@ -1728,24 +1868,33 @@ impl Setup {
             self.model = at;
         }
         self.set_model();
+        self.start_download(ModelSource::Whisper(name.to_string()), Some(before), go_on)
+    }
+
+    /// Start downloading `source`; `before`, a whisper model's answers to
+    /// put back on a cancel.
+    fn start_download(
+        &mut self,
+        source: ModelSource,
+        before: Option<(Option<Value>, usize)>,
+        go_on: bool,
+    ) -> Reply {
         self.test = None;
         let id = model::next_id();
+        let file = source.file();
         self.download = Some(Downloading {
             id,
-            name: name.to_string(),
+            source: source.clone(),
             done: 0,
             total: None,
             before,
             go_on,
         });
         Reply {
-            effects: vec![Effect::Download {
-                name: name.to_string(),
-                id,
-            }],
+            effects: vec![Effect::Download { source, id }],
             status: Some(Notice::new(
                 Tone::Muted,
-                format!("downloading {} from Hugging Face", model::file_name(name)),
+                format!("downloading {file} from Hugging Face"),
             )),
             ..Reply::default()
         }
@@ -1758,9 +1907,11 @@ impl Setup {
         let Some(download) = self.download.take() else {
             return Reply::default();
         };
-        let part = model::part_path(&self.models, &download.name, download.id);
-        let name = model::file_name(&download.name);
-        self.put_back_model(download.before);
+        let part = model::part_path(&self.models, &download.source, download.id);
+        let name = download.source.file();
+        if let Some(before) = download.before {
+            self.put_back_model(before);
+        }
         Reply {
             effects: vec![Effect::CancelDownload(download.id)],
             status: Some(Notice::new(
@@ -1794,11 +1945,13 @@ impl Setup {
             }
             Download::Done { result, .. } => {
                 let download = self.download.take().expect("the running download");
-                let name = download.name.clone();
+                let file = download.source.file();
                 // A failed one stays the choice, for Enter to try again;
                 // only a cancelled one gives way to the model before it.
                 if matches!(result, Err(DownloadError::Cancelled)) {
-                    self.put_back_model(download.before);
+                    if let Some(before) = download.before.clone() {
+                        self.put_back_model(before);
+                    }
                 }
                 let mut reply = Reply::effect(Effect::List(ListKind::Models));
                 let status = match result {
@@ -1815,20 +1968,21 @@ impl Setup {
                         if download.go_on {
                             reply.absorb(self.go_after());
                         }
+                        let checked = match download.source {
+                            ModelSource::Transcribe(_) => ", its sha256 checked",
+                            ModelSource::Whisper(_) => "",
+                        };
                         Notice::new(
                             Tone::Ok,
                             format!(
-                                "downloaded {}",
+                                "downloaded {}{checked}",
                                 tilde(&path, self.env.get("HOME")).display()
                             ),
                         )
                     }
                     Err(DownloadError::Cancelled) => Notice::new(
                         Tone::Muted,
-                        format!(
-                            "cancelled {}: nothing was left behind",
-                            model::file_name(&name)
-                        ),
+                        format!("cancelled {file}: nothing was left behind"),
                     ),
                     Err(DownloadError::Failed(why)) => Notice::new(
                         Tone::Error,
@@ -1846,7 +2000,7 @@ impl Setup {
     pub fn partial(&self) -> Option<(u64, PathBuf)> {
         self.download
             .as_ref()
-            .map(|d| (d.id, model::part_path(&self.models, &d.name, d.id)))
+            .map(|d| (d.id, model::part_path(&self.models, &d.source, d.id)))
     }
 
     /// The answers were written; `again` is the file as it reads now, to
@@ -2235,6 +2389,14 @@ impl Setup {
                      half a second of silence."
                         .to_string(),
                 ),
+                "local-transcribe" => (
+                    "Offline model".to_string(),
+                    "Parakeet or Cohere Transcribe runs on this machine, offline. Space on model \
+                     lists them with their languages and sizes (or takes the path of a .gguf \
+                     file of your own); enter downloads one not on disk yet, checks its sha256 \
+                     and goes on once it is done. device picks the CPU or the GPU."
+                        .to_string(),
+                ),
                 _ => (
                     "Whisper model".to_string(),
                     "whisper.cpp runs on this machine, offline. h/l changes the model, space \
@@ -2348,6 +2510,33 @@ impl Setup {
                     Shown::plain(name).then("not downloaded", Tone::Warn)
                 };
                 rows.push(("model".to_string(), have));
+            }
+            "local-transcribe" => {
+                let model = self
+                    .editor
+                    .form
+                    .effective("local-transcribe.model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                let shown = match self.transcribe_model() {
+                    Some(m) if self.has_file(m.file) => {
+                        Shown::plain(m.id).then("downloaded", Tone::Ok)
+                    }
+                    Some(m) => Shown::plain(m.id).then("not downloaded", Tone::Warn),
+                    None if model.is_empty() => Shown::of("not set", Tone::Error),
+                    None => Shown::plain(model),
+                };
+                rows.push(("model".to_string(), shown));
+                let device = self
+                    .editor
+                    .form
+                    .effective("local-transcribe.device")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                    .to_string();
+                rows.push(("device".to_string(), Shown::plain(device)));
             }
             "openai-compatible-realtime" => {
                 let url = config
@@ -2482,14 +2671,22 @@ impl Setup {
     /// What the write will do, and what it would refuse.
     pub fn review_notes(&self) -> Vec<Notice> {
         let mut notes = Vec::new();
-        let local = matches!(self.backend().as_str(), "local-whisper" | "local");
-        if local && !self.has_model(self.whisper_model().name) {
+        let missing = match self.backend().as_str() {
+            "local-whisper" | "local" => Some(self.whisper_model().name)
+                .filter(|name| !self.has_model(name))
+                .map(model::file_name),
+            "local-transcribe" => self
+                .transcribe_model()
+                .filter(|m| !self.has_file(m.file))
+                .map(|m| m.file.to_string()),
+            _ => None,
+        };
+        if let Some(file) = missing {
             notes.push(Notice::new(
                 Tone::Warn,
                 format!(
-                    "{} is not downloaded, and the daemon cannot start without it: backspace \
-                     back to the model step, where enter downloads it",
-                    model::file_name(self.whisper_model().name)
+                    "{file} is not downloaded, and the daemon cannot start without it: \
+                     backspace back to the model step, where enter downloads it"
                 ),
             ));
         }
@@ -2885,22 +3082,29 @@ impl Setup {
                 let flash = app.flash.as_deref() == Some("model");
                 lines.push(row("model", value, true, true, flash));
                 let path = model::path(&self.models, m.name);
-                let file = Shown::muted(tilde(&path, self.env.get("HOME")).display().to_string());
-                let file = if self.has_model(m.name) {
-                    file.then(format!("{sep} downloaded"), Tone::Ok)
-                } else {
-                    file.then(format!("{sep} not downloaded"), Tone::Warn)
-                };
-                lines.push(row("file", file, false, false, false));
-                if let Some(download) = &self.download {
-                    let mut spans = vec![Span::raw("  ")];
-                    spans.push(Span::styled(
-                        format!("{:<LABEL_WIDTH$}", "download"),
-                        ui.theme.muted,
-                    ));
-                    spans.extend(progress::line(download.done, download.total, ui).spans);
-                    lines.push(Line::from(spans));
+                lines.push(row(
+                    "file",
+                    self.file_shown(&path, self.has_model(m.name), ui),
+                    false,
+                    false,
+                    false,
+                ));
+                lines.extend(self.download_line(LABEL_WIDTH, ui));
+                lines.push(self.test_line(width, ui));
+            }
+            Step::Key if self.transcribe_step() => {
+                // Whether it is there first: the catalog's paths are long.
+                if let Some((path, have)) = self.transcribe_file() {
+                    let file = if have {
+                        Shown::of("downloaded", Tone::Ok)
+                    } else {
+                        Shown::of("not downloaded", Tone::Warn)
+                    };
+                    let path = tilde(&path, self.env.get("HOME")).display().to_string();
+                    let file = file.then(format!("{} {path}", ui.glyphs.separator), Tone::Muted);
+                    lines.push(row("file", file, false, false, false));
                 }
+                lines.extend(self.download_line(labels, ui));
                 lines.push(self.test_line(width, ui));
             }
             step if step.optional() && !self.filling => {
@@ -3034,6 +3238,30 @@ impl Setup {
         lines
     }
 
+    /// A model file as its line shows it: where it goes, and whether it is
+    /// there.
+    fn file_shown(&self, path: &Path, have: bool, ui: &Ui) -> Shown {
+        let sep = ui.glyphs.separator;
+        let file = Shown::muted(tilde(path, self.env.get("HOME")).display().to_string());
+        if have {
+            file.then(format!("{sep} downloaded"), Tone::Ok)
+        } else {
+            file.then(format!("{sep} not downloaded"), Tone::Warn)
+        }
+    }
+
+    /// The running download's progress bar, its label `labels` wide.
+    fn download_line(&self, labels: usize, ui: &Ui) -> Option<Line<'static>> {
+        let download = self.download.as_ref()?;
+        let mut spans = vec![Span::raw("  ")];
+        spans.push(Span::styled(
+            format!("{:<labels$}", "download"),
+            ui.theme.muted,
+        ));
+        spans.extend(progress::line(download.done, download.total, ui).spans);
+        Some(Line::from(spans))
+    }
+
     /// The label column: the editor's, where its rows are on screen, so
     /// setup's own lines line up under them.
     fn label_width(&self) -> usize {
@@ -3059,6 +3287,7 @@ impl Setup {
                 "t sends the sidecar half a second of silence"
             }
             (_, "local-whisper" | "local") => "t checks the model file",
+            (_, "local-transcribe") => "t checks the model file and whisrs-engine",
             (_, "openai-compatible-realtime") => "t says what can be tested",
             _ => "t tests the key, sending no audio",
         }
@@ -3171,7 +3400,11 @@ impl Setup {
                     if let Some((field, _)) = self.editor.focused() {
                         hints.extend(self.verbs(field, ui));
                     }
-                    hints.push(pair("enter", "next"));
+                    if self.transcribe_missing().is_some() {
+                        hints.push(pair("enter", "download and go on"));
+                    } else {
+                        hints.push(pair("enter", "next"));
+                    }
                 }
             }
             // The ones to go first when narrow come last but the way out.

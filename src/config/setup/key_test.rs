@@ -5,8 +5,10 @@
 //! Groq and OpenAI are asked for their model list (`GET /models`, Bearer),
 //! Deepgram for the key's projects (`GET /v1/projects`, `Token`, as
 //! `transcription/deepgram.rs` sends it). An ASR sidecar gets half a second
-//! of silence, a local whisper model is checked for the GGML magic, and an
-//! OpenAI-compatible realtime server is not testable without a session.
+//! of silence, a local whisper model is checked for the GGML magic, a
+//! `local-transcribe` model for the GGUF magic and its `whisrs-engine` for a
+//! hello in this build's protocol, and an OpenAI-compatible realtime server
+//! is not testable without a session.
 //! OpenRouter, as the ASR sidecar, the `[llm] api_url` or the tts-sidecar
 //! `[tts] url`, is asked about the key itself (`GET /api/v1/key`, Bearer),
 //! since a transcription there is billed.
@@ -17,12 +19,14 @@
 
 use std::fmt;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 
 use crate::config::catalog::is_openrouter;
+use crate::config::types::TranscribeDevice;
+use crate::transcription::local_transcribe::{engine_not_found, locate_engine, probe_engine};
 use crate::Config;
 
 /// How long a test waits for an answer.
@@ -84,6 +88,9 @@ pub struct Endpoints {
     /// OpenRouter's key endpoint, which answers for any of its keys.
     pub openrouter: String,
     pub timeout: Duration,
+    /// The `whisrs-engine` local-transcribe asks for its hello; `None`
+    /// finds it as whisrsd does ([`locate_engine`]).
+    pub engine: Option<PathBuf>,
 }
 
 impl Default for Endpoints {
@@ -94,6 +101,7 @@ impl Default for Endpoints {
             deepgram: "https://api.deepgram.com/v1/projects".to_string(),
             openrouter: "https://openrouter.ai/api/v1/key".to_string(),
             timeout: TIMEOUT,
+            engine: None,
         }
     }
 }
@@ -136,13 +144,14 @@ pub enum Outcome {
     NoKey,
     /// The key holds characters no key has (a space, a line break).
     Malformed,
-    /// The local whisper model file, checked.
+    /// The local model file (and for local-transcribe its engine), checked.
     Model(Model),
     /// Nothing here can be tested, and why.
     NotTestable(&'static str),
 }
 
-/// What is at `[local-whisper] model_path`.
+/// What is at `[local-whisper] model_path`, or how `[local-transcribe]`
+/// stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Model {
     /// A GGML file this long.
@@ -151,12 +160,20 @@ pub enum Model {
     NotGgml,
     /// Not there, or not readable, and why.
     Missing(String),
+    /// local-transcribe: a GGUF file this long, and the engine that said
+    /// hello, summed up.
+    Ready { bytes: u64, engine: String },
+    /// local-transcribe: what stops it, and what to do.
+    Unusable(String),
 }
 
 impl Outcome {
     /// Whether the test passed.
     pub fn passed(&self) -> bool {
-        matches!(self, Outcome::Valid { .. } | Outcome::Model(Model::Ggml(_)))
+        matches!(
+            self,
+            Outcome::Valid { .. } | Outcome::Model(Model::Ggml(_) | Model::Ready { .. })
+        )
     }
 }
 
@@ -176,7 +193,15 @@ impl fmt::Display for Outcome {
                 write!(f, "a whisper.cpp model, {} MB", bytes / 1_000_000)
             }
             Outcome::Model(Model::NotGgml) => f.write_str("not a whisper.cpp model file"),
-            Outcome::Model(Model::Missing(why)) => f.write_str(why),
+            Outcome::Model(Model::Missing(why) | Model::Unusable(why)) => f.write_str(why),
+            // Rounded, as the model pickers show sizes.
+            Outcome::Model(Model::Ready { bytes, engine }) => {
+                write!(
+                    f,
+                    "a GGUF model, {} MB; {engine}",
+                    (bytes + 500_000) / 1_000_000
+                )
+            }
             Outcome::NotTestable(why) => write!(f, "not testable: {why}"),
         }
     }
@@ -217,6 +242,10 @@ pub fn check(
             "asr-sidecar" | "asr" | "vibevoice" => sidecar(config, &env, endpoints),
             "local-whisper" | "local" => Tested {
                 outcome: Outcome::Model(model_file(&model_path(config))),
+                source: Source::None,
+            },
+            "local-transcribe" => Tested {
+                outcome: Outcome::Model(transcribe(config, endpoints)),
                 source: Source::None,
             },
             "openai-compatible-realtime" => {
@@ -497,6 +526,80 @@ fn model_path(config: &Config) -> String {
         .unwrap_or_else(crate::config::types::default_whisper_model_path)
 }
 
+/// local-transcribe as the daemon would start it: its model file is there
+/// and starts with the GGUF magic, its `whisrs-engine` is found and says
+/// hello in this build's protocol, and a GPU is there for `device = "gpu"`.
+/// The first that fails says what to do.
+fn transcribe(config: &Config, endpoints: &Endpoints) -> Model {
+    let Some(file) = config.local_transcribe_model() else {
+        return Model::Unusable(format!(
+            "no catalog model takes [general] language = \"{}\": pick another language, or \
+             set model to the path of a .gguf file that takes it",
+            config.general.language.trim()
+        ));
+    };
+    let path = file.path.display();
+    let mut magic = [0u8; 4];
+    let read = std::fs::File::open(&file.path).and_then(|mut f| {
+        f.read_exact(&mut magic)?;
+        f.metadata()
+    });
+    let bytes = match (read, file.entry) {
+        (Ok(meta), _) if &magic == b"GGUF" => meta.len(),
+        (Err(e), Some(entry)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Model::Unusable(format!(
+                "{} is not downloaded yet ({path}): whisrs setup downloads it",
+                entry.id
+            ))
+        }
+        (Err(e), None) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Model::Unusable(format!(
+                "no model at {path}: set model to a .gguf file, or pick a catalog model"
+            ))
+        }
+        (Err(e), _) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+            return Model::Unusable(format!("cannot read {path}: {e}"))
+        }
+        (_, Some(entry)) => {
+            return Model::Unusable(format!(
+                "{path} is not a GGUF model: delete it, and whisrs setup downloads {} again",
+                entry.id
+            ))
+        }
+        (_, None) => {
+            return Model::Unusable(format!(
+                "{path} is not a GGUF model: set model to a .gguf file, or pick a catalog model"
+            ))
+        }
+    };
+    let Some(engine) = endpoints.engine.clone().or_else(locate_engine) else {
+        return Model::Unusable(engine_not_found());
+    };
+    let hello = match probe_engine(&engine) {
+        Ok(hello) => hello,
+        Err(why) => return Model::Unusable(why),
+    };
+    let device = config.local_transcribe.clone().unwrap_or_default().device;
+    if device == TranscribeDevice::Gpu && hello.gpu.is_empty() {
+        return Model::Unusable(
+            "device = \"gpu\", but whisrs-engine finds no GPU here: set device to auto or cpu"
+                .to_string(),
+        );
+    }
+    let runs_on = if hello.gpu.is_empty() {
+        "CPU only".to_string()
+    } else {
+        format!("GPU {}", hello.gpu.join(", "))
+    };
+    Model::Ready {
+        bytes,
+        engine: format!(
+            "whisrs-engine {} answers (transcribe-cpp {}, {runs_on})",
+            hello.engine, hello.transcribe_cpp
+        ),
+    }
+}
+
 /// Whether `path` is a whisper.cpp model: it starts with the GGML magic
 /// (`0x67676d6c` little-endian, `lmgg` on disk).
 pub fn model_file(path: &str) -> Model {
@@ -595,6 +698,7 @@ mod tests {
             deepgram: format!("{base}/v1/projects"),
             openrouter: format!("{base}/api/v1/key"),
             timeout: Duration::from_millis(800),
+            engine: None,
         }
     }
 
@@ -944,8 +1048,12 @@ mod tests {
         );
     }
 
+    /// A local model is checked as the daemon would load it: whisper's for
+    /// the GGML magic; local-transcribe's for the GGUF magic, then its
+    /// engine for a hello in this build's protocol and a GPU for `device =
+    /// "gpu"`, each failure saying what to do.
     #[test]
-    fn a_local_model_is_checked_for_the_ggml_magic() {
+    fn a_local_model_is_checked_before_a_dictation_needs_it() {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("ggml-base.en.bin");
         std::fs::write(&model, b"lmgg and the rest").unwrap();
@@ -974,5 +1082,106 @@ mod tests {
             &Endpoints::default(),
         );
         assert!(matches!(realtime.outcome, Outcome::NotTestable(_)));
+
+        // An engine that says hello in `protocol`, then waits for EOF.
+        let engine = |protocol: u32| {
+            let json = format!(
+                "{{\"event\":\"hello\",\"protocol\":{protocol},\"engine\":\"9.9.9\",\
+                 \"transcribe_cpp\":\"0.6.0\",\"gpu\":[]}}"
+            );
+            let mut frame = (json.len() as u32).to_be_bytes().to_vec();
+            frame.extend(json.bytes());
+            let octal: String = frame.iter().map(|b| format!("\\{b:03o}")).collect();
+            let path = dir.path().join(format!("engine-{protocol}"));
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\nprintf '{octal}'\nexec cat >/dev/null\n"),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let gguf = dir.path().join("m.gguf");
+        let transcribe = |model: &Path, device: &str, engine: PathBuf| {
+            let c = config(&format!(
+                "[local-transcribe]\nmodel = \"{}\"\ndevice = \"{device}\"\n",
+                model.display()
+            ));
+            let endpoints = Endpoints {
+                engine: Some(engine),
+                ..Endpoints::default()
+            };
+            check(
+                &c,
+                &Target::Backend("local-transcribe".into()),
+                no_env,
+                &endpoints,
+            )
+            .outcome
+        };
+        let shown = gguf.display().to_string();
+        let current = engine(crate::transcription::local_transcribe::protocol::PROTOCOL_VERSION);
+        let unusable = |why: String| Outcome::Model(Model::Unusable(why));
+        let cases: [(&str, &[u8], &str, Outcome); 4] = [
+            (
+                "no file",
+                b"",
+                "auto",
+                unusable(format!(
+                    "no model at {shown}: set model to a .gguf file, or pick a catalog model"
+                )),
+            ),
+            (
+                "not GGUF",
+                b"lmgg",
+                "auto",
+                unusable(format!(
+                    "{shown} is not a GGUF model: set model to a .gguf file, or pick a catalog \
+                     model"
+                )),
+            ),
+            (
+                "answers",
+                b"GGUF and the rest",
+                "auto",
+                Outcome::Model(Model::Ready {
+                    bytes: 17,
+                    engine: "whisrs-engine 9.9.9 answers (transcribe-cpp 0.6.0, CPU only)".into(),
+                }),
+            ),
+            (
+                "no GPU",
+                b"GGUF",
+                "gpu",
+                unusable(
+                    "device = \"gpu\", but whisrs-engine finds no GPU here: set device to auto \
+                     or cpu"
+                        .into(),
+                ),
+            ),
+        ];
+        for (row, bytes, device, want) in cases {
+            if bytes.is_empty() {
+                let _ = std::fs::remove_file(&gguf);
+            } else {
+                std::fs::write(&gguf, bytes).unwrap();
+            }
+            assert_eq!(transcribe(&gguf, device, current.clone()), want, "{row}");
+        }
+        // An engine that is not there, or from another build, is refused
+        // with why.
+        for (engine, said) in [
+            (
+                dir.path().join("no-engine"),
+                "cannot start whisrs-engine at ",
+            ),
+            (engine(99), "speaks protocol 99"),
+        ] {
+            let Outcome::Model(Model::Unusable(why)) = transcribe(&gguf, "auto", engine) else {
+                panic!("{said}: passed");
+            };
+            assert!(why.contains(said), "{why}");
+        }
     }
 }

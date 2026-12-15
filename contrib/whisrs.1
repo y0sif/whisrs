@@ -25,7 +25,13 @@ downloads one not on disk and goes on once it is done,
 .B Esc
 cancels it and leaves no partial file; a
 .B local\-transcribe
-model is checked against its sha256, and its device is asked next); the language; the microphone, with
+model is picked from its catalog, with its languages and size (or given as
+the path of a
+.I .gguf
+file of your own), a catalog one is kept only when its sha256 matches, and
+its device, auto, cpu or gpu, is on the same step); the language (with
+.BR local\-transcribe ,
+one its model takes); the microphone, with
 a live level meter; filler removal, tones, the overlay and its theme; the
 typing backend; then the optional modes, each asked first (Set it up or
 Skip): recording, command mode, read aloud and Jarvis (one
@@ -70,7 +76,12 @@ a
 variable wins over a backend's key in the file, and fills in for an empty
 .B [llm] api_key
 (an ASR sidecar is sent half a second of silence; a whisper model file is
-checked to be one); on read aloud it says a sample sentence with the voice
+checked to be one; a
+.B local\-transcribe
+model file is checked to be a GGUF one, and
+.B whisrs\-engine
+to answer in this build's protocol); on read aloud it says a sample
+sentence with the voice
 picked, and any key stops it,
 .B s
 skips an optional step, at its question or midway (none of a skipped
