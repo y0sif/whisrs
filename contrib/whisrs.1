@@ -19,11 +19,13 @@ subcommand runs an onboarding wizard and does not require the daemon.
 .B setup
 Open the onboarding wizard, a full\-screen TUI, one step at a time: the
 transcription backend; its API key (with a test, below), its server, or a
-whisper.cpp model to download with a progress bar
+local model to download with a progress bar
 .RB ( Enter
 downloads one not on disk and goes on once it is done,
 .B Esc
-cancels it and leaves no partial file); the language; the microphone, with
+cancels it and leaves no partial file; a
+.B local\-transcribe
+model is checked against its sha256, and its device is asked next); the language; the microphone, with
 a live level meter; filler removal, tones, the overlay and its theme; the
 typing backend; then the optional modes, each asked first (Set it up or
 Skip): recording, command mode, read aloud and Jarvis (one

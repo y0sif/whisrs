@@ -16,7 +16,7 @@
 
 **Voice for the Linux desktop: dictation, read-aloud, meeting transcription, voice-driven LLM commands and coding agents, with Groq, Deepgram, OpenAI or offline whisper.cpp.**
 
-Speech-to-text for Wayland, X11, Hyprland, Sway, Niri, GNOME, and KDE. Press a hotkey, speak, and your words appear at the cursor, in any app. Speech recognition runs in the cloud (Groq, Deepgram, OpenAI, OpenRouter), on your own speech server, or fully offline through whisper.cpp.
+Speech-to-text for Wayland, X11, Hyprland, Sway, Niri, GNOME, and KDE. Press a hotkey, speak, and your words appear at the cursor, in any app. Speech recognition runs in the cloud (Groq, Deepgram, OpenAI, OpenRouter), on your own speech server, or fully offline through whisper.cpp, Parakeet or Cohere Transcribe.
 
 Other hotkeys read selected text aloud, rewrite it with an LLM, or hand a task to a coding agent (Claude Code, OpenCode, Codex, GitHub Copilot) that answers out loud. Meeting transcription turns your mic and the system audio into one timestamped Markdown transcript with speaker names. A voice-to-text daemon written in Rust and a small CLI, open source under MIT.
 
@@ -25,7 +25,7 @@ Other hotkeys read selected text aloud, rewrite it with an LLM, or hand a task t
 ## Features
 
 - **Dictation**: text is typed while you talk on a streaming backend, or when you stop on a batch one, with your keyboard layout's own keys (AltGr and dead keys too). [Batch and streaming](docs/configuration.md#batch-and-streaming-backends)
-- **Offline, on CPU or GPU**: whisper.cpp runs on your machine; a Vulkan, CUDA or HIP build moves it to the GPU. [GPU acceleration](docs/gpu-acceleration.md)
+- **Offline, on CPU or GPU**: whisper.cpp, Parakeet and Cohere Transcribe models run on your machine; a Vulkan, CUDA or HIP build moves them to the GPU. [Offline models](docs/configuration.md#offline-models), [GPU acceleration](docs/gpu-acceleration.md)
 - **Read aloud**: select text and hear it, through Groq, Deepgram, or a local or OpenRouter speech server. [`[tts]`](docs/config-reference.md#tts)
 - **Voice + LLM**: rewrite the selection with a spoken instruction, give named instructions their own hotkeys, or clean up every dictation, with any OpenAI-compatible endpoint, local ones included. [LLM commands](docs/configuration.md#llm-commands)
 - **Voice + coding agents**: give Claude Code, OpenCode, Codex or GitHub Copilot a hotkey; it works in its project, answers in a short reply spoken through `[tts]`, and an optional overlay shows what it is doing. [Agent mode](docs/agents.md)
@@ -41,7 +41,7 @@ What changed in each release: [GitHub Releases](https://github.com/y0sif/whisrs/
 curl -sSf https://y0sif.github.io/whisrs/install.sh | bash
 ```
 
-The script installs the latest release for x86_64 or aarch64 in `/usr/local/bin`, with its runtime libraries, then runs `whisrs setup`. Run it again to upgrade. Put `WHISRS_VERSION=v0.2.4` before `bash` to pin a release, or `WHISRS_MINIMAL=1` for the build without whisper.cpp (cloud backends only).
+The script installs the latest release for x86_64 or aarch64 in `/usr/local/bin`, with its runtime libraries, then runs `whisrs setup`. Run it again to upgrade. Put `WHISRS_VERSION=v0.2.4` before `bash` to pin a release, or `WHISRS_MINIMAL=1` for the build without local models (cloud backends only).
 
 <details>
 <summary>Arch Linux (AUR)</summary>
@@ -63,7 +63,7 @@ yay -S whisrs-bin
 cargo install whisrs --locked
 ```
 
-It compiles whisper.cpp, so it needs a C++ toolchain, clang and cmake first; [CONTRIBUTING.md](CONTRIBUTING.md#prerequisites) lists the packages per distro. Add `--features vulkan` (or `cuda`, `hipblas`) for a [GPU build](docs/gpu-acceleration.md). Then run `whisrs setup`.
+It compiles whisper.cpp and transcribe.cpp, so it needs a C++ toolchain, clang and cmake first; [CONTRIBUTING.md](CONTRIBUTING.md#prerequisites) lists the packages per distro. Add `--features vulkan` (or `cuda`, `hipblas`) for a [GPU build](docs/gpu-acceleration.md). Then run `whisrs setup`.
 
 </details>
 
@@ -81,13 +81,13 @@ Or add `inputs.whisrs.url = "github:y0sif/whisrs";` to your flake. Then run `whi
 <details>
 <summary>Prebuilt tarball</summary>
 
-[GitHub Releases](https://github.com/y0sif/whisrs/releases/latest) has `whisrs-linux-x86_64.tar.gz` and `whisrs-linux-aarch64.tar.gz`, plus `-minimal` builds without whisper.cpp. Each holds `whisrs`, `whisrsd`, the man pages, the udev rule and the service files. Copy the two binaries onto your `PATH`, then run `whisrs setup`.
+[GitHub Releases](https://github.com/y0sif/whisrs/releases/latest) has `whisrs-linux-x86_64.tar.gz` and `whisrs-linux-aarch64.tar.gz`, plus `-minimal` builds without the local models. Each holds `whisrs`, `whisrsd` (the full build also `whisrs-engine`, which runs the local models), the man pages, the udev rule and the service files. Copy the binaries into one folder on your `PATH`, then run `whisrs setup`.
 
 </details>
 
 ### First run
 
-`whisrs setup`, a full-screen wizard that needs a terminal, picks a backend and tests its API key or downloads a whisper.cpp model, sets the language and microphone, and offers recording, command mode, read-aloud and a coding agent. Then it checks `/dev/uinput` access (for typing), the user service and a hotkey, fixing each with a keypress.
+`whisrs setup`, a full-screen wizard that needs a terminal, picks a backend and tests its API key or downloads a local model, sets the language and microphone, and offers recording, command mode, read-aloud and a coding agent. Then it checks `/dev/uinput` access (for typing), the user service and a hotkey, fixing each with a keypress.
 
 Press your hotkey, speak, and press it again: the text appears at your cursor. If something does not work, see [troubleshooting](docs/troubleshooting.md).
 
@@ -128,9 +128,10 @@ Pick a speech recognition backend in `whisrs setup` or `whisrs config`, or set `
 | OpenRouter (`asr-sidecar`) | When you stop | Cloud, many models behind one key | Paid |
 | `asr-sidecar` | When you stop | Your server (Parakeet, Nemotron, Moonshine, VibeVoice) | Free |
 | `openai-compatible-realtime` | While you talk | Your server (Lemonade or similar) | Free |
+| `local-transcribe` | While you talk, phrase by phrase | Your machine (Parakeet, Cohere Transcribe) | Free |
 | `local-whisper` | While you talk, phrase by phrase | Your machine (whisper.cpp) | Free |
 
-For OpenRouter, pick `asr-sidecar` and OpenRouter as its server in `whisrs setup` or `whisrs config`, which list each model with its price; by hand it is `[asr-sidecar] url = "https://openrouter.ai/api/v1/audio/transcriptions"` ([OpenRouter](docs/configuration.md#openrouter)). For offline use, pick `local-whisper` and setup downloads a model (`base.en` to start). Local server recipes are in [contrib/asr-sidecars/](contrib/asr-sidecars/). More: [batch and streaming backends](docs/configuration.md#batch-and-streaming-backends), [ASR sidecar servers](docs/configuration.md#asr-sidecar-servers).
+For OpenRouter, pick `asr-sidecar` and OpenRouter as its server in `whisrs setup` or `whisrs config`, which list each model with its price; by hand it is `[asr-sidecar] url = "https://openrouter.ai/api/v1/audio/transcriptions"` ([OpenRouter](docs/configuration.md#openrouter)). For offline use, pick `local-transcribe` or `local-whisper`, and setup downloads the model ([offline models](docs/configuration.md#offline-models)). Local server recipes are in [contrib/asr-sidecars/](contrib/asr-sidecars/). More: [batch and streaming backends](docs/configuration.md#batch-and-streaming-backends), [ASR sidecar servers](docs/configuration.md#asr-sidecar-servers).
 
 ## Supported Environments
 
@@ -156,13 +157,13 @@ whisrs is a background daemon and a CLI you bind to any hotkey, not a GUI app. I
 whisrs is an open-source Linux dictation tool and an alternative to Wispr Flow and Superwhisper. Press a hotkey, speak, and the text is typed at your cursor in any app, on Wayland or X11, with cloud or offline speech recognition. See [how it compares](docs/comparison.md).
 
 **Does whisrs work offline?**
-whisrs works fully offline with the `local-whisper` backend, which runs whisper.cpp on your machine: no API key, and no audio leaves it. `whisrs setup` downloads the model for you. Read-aloud and LLM commands can run on local servers too.
+whisrs works fully offline with the `local-transcribe` and `local-whisper` backends, which run Parakeet, Cohere Transcribe or whisper.cpp models on your machine: no API key, and no audio leaves it. `whisrs setup` downloads the model for you. Read-aloud and LLM commands can run on local servers too.
 
 **Does whisrs work on Wayland and GNOME?**
 whisrs works on every Wayland compositor, GNOME and KDE included, and on X11. On GNOME and KDE Wayland sessions everything works except window tracking; GNOME shows the recording pill through the bundled Shell extension and has no agent overlay. See [Supported Environments](#supported-environments).
 
 **Which transcription backend should I pick?**
-Groq, the default backend, is the easiest start: it has a free tier and needs only an API key. For text typed while you talk, pick `deepgram-streaming` or `openai-realtime`; for many hosted models behind one key, OpenRouter; for no cloud at all, `local-whisper`. See [Transcription Backends](#transcription-backends).
+Groq, the default backend, is the easiest start: it has a free tier and needs only an API key. For text typed while you talk, pick `deepgram-streaming` or `openai-realtime`; for many hosted models behind one key, OpenRouter; for no cloud at all, `local-transcribe` or `local-whisper`. See [Transcription Backends](#transcription-backends).
 
 **Can I talk to Claude Code by voice?**
 whisrs gives Claude Code, OpenCode, Codex or GitHub Copilot its own hotkey through an `[[agents]]` entry. Press it, say what you want, and the agent works in its project; when the turn ends, whisrs speaks a short reply through `[tts]` and shows it as a notification. See [agent mode](docs/agents.md).

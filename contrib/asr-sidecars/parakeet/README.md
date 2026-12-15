@@ -11,6 +11,10 @@ The default model is `nvidia/parakeet-tdt-0.6b-v3`, a NeMo ASR model with
 automatic punctuation, capitalization, and multilingual support for European
 languages.
 
+To run Parakeet without Python or a server, use the `local-transcribe` backend
+with `model = "parakeet-v3"` or `"parakeet-unified-en"`
+([offline models](../../../docs/configuration.md#offline-models)).
+
 ## Requirements
 
 - Python 3.11+

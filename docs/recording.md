@@ -47,10 +47,10 @@ unless its voices are told apart (see [Speaker names](#speaker-names)).
 ## Backends
 
 A recording is transcribed from its files, so it needs a backend that takes a file: `groq`,
-`openai`, `deepgram`, `asr-sidecar` or `local-whisper`. `[recording] backend` defaults to
-`[general] backend`; `deepgram-streaming` uses Deepgram's REST API here. The realtime
-backends cannot transcribe a recording: as `[recording] backend` they are a config error,
-and inherited from `[general]` they get a startup warning.
+`openai`, `deepgram`, `asr-sidecar`, `local-whisper` or `local-transcribe`.
+`[recording] backend` defaults to `[general] backend`; `deepgram-streaming` uses Deepgram's
+REST API here. The realtime backends cannot transcribe a recording: as `[recording] backend`
+they are a config error, and inherited from `[general]` they get a startup warning.
 
 - Only the stretches where someone speaks are sent.
 - With `openai`, the realtime-only models (`gpt-live-transcribe`, `gpt-realtime-whisper`)
@@ -58,6 +58,8 @@ and inherited from `[general]` they get a startup warning.
 - Recordings send `[general] vocabulary` as the hint, never `prompt`; `local-whisper` sends
   neither and always decodes in phrases of at most about 28 seconds, whatever its
   `segmentation`.
+- `local-transcribe` times each word, so each line of the transcript is one sentence. It
+  sends the vocabulary only to the [models that take it](configuration.md#offline-models).
 
 ## Languages
 
@@ -168,7 +170,7 @@ or `OLLAMA_CONTEXT_LENGTH=8192` for the server). On a CPU a summary can take min
 ## Diarization sidecar
 
 A diarization sidecar is a local server that only finds who speaks when, so speakers can be
-told apart offline or on a backend that cannot do it (Groq, OpenAI, `local-whisper`). Set
+told apart offline or on a backend that cannot do it (Groq, OpenAI, the local ones). Set
 `[recording] diarization_url`, and whisrs sends it each track's speech once, then gives each
 word of the transcript the voice it overlaps most. Two ready sidecars, and the contract a
 sidecar speaks, are in [`contrib/diarization-sidecars/`](../contrib/diarization-sidecars/).

@@ -36,9 +36,9 @@ enabled = true            # read-aloud is off by default; groq is its default ba
 ## Batch and streaming backends
 
 A streaming backend types text while you talk: `deepgram-streaming`, `openai-realtime`,
-`openai-compatible-realtime`, and `local-whisper` (phrase by phrase). A batch backend sends
-the audio when you stop and types the whole transcript at once: `groq`, `openai`,
-`deepgram`, `asr-sidecar`, and `local-whisper` with `[local-whisper] segmentation = "none"`.
+`openai-compatible-realtime`, and the [offline ones](#offline-models), phrase by phrase. A
+batch backend sends the audio when you stop and types the whole transcript at once: `groq`,
+`openai`, `deepgram`, `asr-sidecar`, and `local-whisper` with `segmentation = "none"`.
 They differ in:
 
 - **Auto-stop.** Streaming dictation stops after `[general] silence_timeout_ms` of silence
@@ -109,18 +109,11 @@ virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
   a keymap change all X clients see; whisrs makes one per stretch of text and undoes them
   after. A text that needs more distinct characters than there are empty keycodes pauses
   about 150 ms per extra stretch.
-- On X11, `xtest` is the fast choice. uinput waits at least 1 ms after every key event, so
-  a long dictation takes seconds to type; XTEST at `key_delay_ms = 0` types it almost at once:
-
-  ```toml
-  [input]
-  backend = "xtest"
-  key_delay_ms = 0
-  ```
-
-  With IBus 1.5.29 (Ubuntu 24.04, Mint 22), XTEST puts spaces and punctuation late when a
-  text mixes them with characters outside ASCII; 1.5.35 does not. A key delay is no fix:
-  stop IBus, set `GTK_IM_MODULE=gtk-im-context-simple`, or (batch only) `paste = true`.
+- On X11, `backend = "xtest"` with `key_delay_ms = 0` is the fast choice: uinput waits at
+  least 1 ms after every key event, so a long dictation takes seconds to type. With IBus
+  1.5.29 (Ubuntu 24.04, Mint 22), XTEST puts spaces and punctuation late when a text mixes
+  them with characters outside ASCII; 1.5.35 does not. A key delay is no fix: stop IBus,
+  set `GTK_IM_MODULE=gtk-im-context-simple`, or (batch only) `paste = true`.
 - `key_delay_ms` (default 2) is the pause between keys. Raise it to 4 to 10 when a terminal UI
   drops characters (some Ink-based ones, such as Claude Code, do); uinput treats 0 as 1.
 - `paste = true` pastes with Ctrl+V (Ctrl+Shift+V in a terminal) instead of typing, which
@@ -204,8 +197,7 @@ instruction = "Treat the following text as a request and output only what is ask
 ```
 
 Press `Super+Shift+B`, say "the command to install steam on arch linux", press again (or
-stop talking), and `sudo pacman -S steam` is typed. From a compositor keybind, run
-`whisrs llm-command ask` (Hyprland: `bind = $mainMod SHIFT, B, exec, whisrs llm-command ask`).
+stop talking), and `sudo pacman -S steam` is typed; a compositor can run `whisrs llm-command ask`.
 
 ### What happens to the LLM's reply
 
@@ -218,11 +210,33 @@ The reply of `whisrs command` and every `[[llm_commands]]` entry is typed at the
   break is an Enter that would run a command. The text goes to the history, so `whisrs log`
   prints it (with `[general] history = false` it is discarded). The "not typed"
   notification shows even with `[general] notify = false`.
-- The refusal holds with `[input] paste = true` too, since whisrs cannot see whether the
-  program takes a bracketed paste. With `clipboard_only = true` the reply is copied, line
-  breaks and all. Elsewhere, line breaks are kept.
+- The refusal holds with `[input] paste = true` (whisrs cannot see whether the program
+  takes a bracketed paste); `clipboard_only = true` copies the reply, line breaks and all.
 
 Control characters such as Escape are removed from all text whisrs types, pastes or copies.
+
+## Offline models
+
+`local-whisper` and `local-transcribe` transcribe on your machine, with no key and no audio
+sent; a [GPU build](gpu-acceleration.md) runs them on the GPU. `local-whisper` runs
+whisper.cpp in `whisrsd`, and `local-transcribe` runs the models below in `whisrs-engine`, a
+worker `whisrsd` starts beside itself ([errors](troubleshooting.md#local-transcribe-errors)).
+
+| `[local-transcribe] model` | Languages | Vocabulary | Size | License |
+|---|---|---|---|---|
+| `parakeet-unified-en` | en | Yes | 731 MB | NVIDIA Open Model License |
+| `cohere-2-nano` | ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh | No | 528 MB | Apache-2.0 |
+| `parakeet-v3` | bg, cs, da, de, el, en, es, et, fi, fr, hr, hu, it, lt, lv, mt, nl, pl, pt, ro, ru, sk, sl, sv, uk | Yes | 740 MB | CC-BY-4.0 |
+| `cohere-2` | the 14 of `cohere-2-nano` | No | 1.4 GB | Apache-2.0 |
+
+- `whisrs setup` downloads the model into `~/.local/share/whisrs/models/` and checks its
+  sha256. Any other `model` is the path of a `.gguf` file, used as it is.
+- Unset, `model` follows `[general] language`: `parakeet-unified-en` for `en`,
+  `cohere-2-nano` for `auto`, else the first of `cohere-2-nano` and `parakeet-v3` that lists
+  it. A language none of them lists needs `local-whisper`.
+- `[general] vocabulary` reaches only the models marked Yes; `prompt` reaches none of them.
+- `device` is `auto` (the GPU when the build and the machine have one, else the CPU), `cpu`
+  or `gpu` (an error without one).
 
 ## ASR sidecar servers
 
@@ -272,8 +286,7 @@ url = "https://openrouter.ai/api/v1/audio/speech"
 api_key = "sk-or-..."   # tts-sidecar sends no other key
 ```
 
-Each model has its own voices, and while `voice` is unset whisrs sends the model's own. The
-pickers in `whisrs config` list models with their voices and prices; any other can be typed.
+`whisrs config` lists each model with its voices and price; unset, `voice` is the model's own.
 
 ### Realtime servers
 
@@ -309,24 +322,11 @@ OpenAI-compatible `/v1/audio/speech` server, by default `http://127.0.0.1:8880/v
 
 ### Read-aloud in Arabic
 
-Groq's Orpheus also speaks Saudi Arabic. It needs a Groq key:
-`[tts] api_key`, `[groq] api_key` or `WHISRS_GROQ_API_KEY`.
-
-```toml
-[tts]
-enabled = true
-backend = "groq"
-model = "canopylabs/orpheus-arabic-saudi"
-voice = "noura"
-```
-
-Its voices are `abdullah`, `fahad` and `sultan` (male) and `lulwa`, `noura` and `aisha`
-(female), from [Groq's Orpheus docs](https://console.groq.com/docs/text-to-speech/orpheus).
-Set `voice` with the model: the default, `autumn`, is an English voice.
-
-The model needs a one-time step: an admin of your Groq organization accepts its terms at
-<https://console.groq.com/playground?model=canopylabs%2Forpheus-arabic-saudi>. Until then
-every request fails with a 400 `model_terms_required` error that holds that URL.
+Groq's `model = "canopylabs/orpheus-arabic-saudi"` speaks Saudi Arabic. Set `voice` with it,
+since the default, `autumn`, is English: `lulwa`, `noura` or `aisha` (female), `abdullah`,
+`fahad` or `sultan` (male). An admin of your Groq organization accepts the model's terms
+once, at <https://console.groq.com/playground?model=canopylabs%2Forpheus-arabic-saudi>;
+until then every request fails with a 400 `model_terms_required` error that holds that URL.
 
 ## Agent mode
 
@@ -357,7 +357,7 @@ picked; a name that matches nothing warns, lists the valid names and uses the de
 ## Speech detection
 
 `[audio] vad` decides what counts as speech: when auto-stop fires, whether a dictation,
-command or agent turn is worth sending, where local-whisper cuts phrases, and where a
+command or agent turn is worth sending, where the offline backends cut phrases, and where a
 recording holds speech.
 
 - `"earshot"` (the default): a small learned voice detector. A steady fan, a hum or a key
@@ -387,10 +387,10 @@ summaries and the MCP server are in [recording.md](recording.md).
 it free-form context, such as `"Speech is in English or Spanish. Transcribe in the language
 spoken; never translate."`, which helps keep whisper from translating mixed-language speech.
 With `language = "auto"`, a short clip can come back in another language: set `language`
-when you know it.
-Groq, OpenAI, local whisper, `asr-sidecar` and `openai-realtime` (with every model but
-`gpt-realtime-whisper`) get both as one prompt. Deepgram takes the vocabulary as keyterms
-(Nova-3 and Flux models only) and no prompt, and `openai-compatible-realtime` sends neither;
+when you know it. Groq, OpenAI, `local-whisper`, `asr-sidecar` and `openai-realtime` (with
+every model but `gpt-realtime-whisper`) get both as one prompt. Deepgram takes the
+vocabulary as keyterms (Nova-3 and Flux models only) and no prompt, `local-transcribe`
+[depends on the model](#offline-models), and `openai-compatible-realtime` sends neither;
 whisrs warns when a key goes to a backend that drops it.
 
 Vocabulary terms can also live in `~/.config/whisrs/vocabulary.txt`, for setups where

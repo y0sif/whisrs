@@ -168,15 +168,22 @@ Confirm what the daemon actually received:
 tr '\0' '\n' < /proc/$(pgrep -x whisrsd)/environ | grep -E 'WAYLAND|DISPLAY|DBUS'
 ```
 
-## Model download fails (local whisper)
+## Model download fails
 
-If automatic download during `whisrs setup` fails, download the model manually from HuggingFace:
+If the download in `whisrs setup` fails, fetch the file yourself into `~/.local/share/whisrs/models/`. For `local-whisper`, that is <https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin> (or another `ggml-*.bin`), named in `[local-whisper] model_path`. For `local-transcribe`, set `[local-transcribe] model` to the path of the `.gguf` file you fetched; a path is not checked against a sha256.
 
-```
-https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
-```
+## local-transcribe errors
 
-Place it in `~/.local/share/whisrs/models/` and update `model_path` in your config.
+`local-transcribe` runs its model in `whisrs-engine`, a worker that `whisrsd` starts beside itself ([Offline models](configuration.md#offline-models)). When a dictation fails, the notification says why:
+
+- **"whisrs-engine was not found beside this program or on PATH"**: install `whisrs-engine` in the same folder as `whisrsd`. The full release tarballs and `cargo install --locked whisrs` include it; the `-minimal` build has none, so it has no local models.
+- **"whisrs-engine at ... speaks protocol N, this whisrsd needs M"**: the engine and the daemon come from different builds. Reinstall both from one release or one build; `whisrs-engine --version` and `whisrsd --version` should match.
+- **"no local-transcribe model at ..."**: the model file is missing. Run `whisrs setup` to download it, or set `[local-transcribe] model`.
+- **"no local-transcribe model takes language ..."**: no catalog model lists `[general] language`. Set `[local-transcribe] model`, or use `local-whisper`.
+- **"whisrs-engine cannot load the model ... built without a GPU backend"**: `device = "gpu"` on a build without a GPU backend. Set `device = "auto"`, or install a [GPU build](gpu-acceleration.md).
+- **"whisrs-engine stopped (...); the next transcription restarts it"**: the worker crashed or hung, and the message quotes its last log lines. Only the job it was on fails (a dictation keeps the text it typed before; `whisrs recording retry` redoes a recording), and the next one starts a new worker.
+
+The daemon log (`journalctl --user -u whisrs`) says more. At startup, a `config:` line flags a model that does not take `[general] language`, `device = "gpu"` on a build without a GPU backend, or a missing model file. The engine's own lines follow, including the model it loaded and the device it runs on.
 
 ## Garbled output / wrong characters on non-US layouts
 
