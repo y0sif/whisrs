@@ -5,9 +5,15 @@
 //!   whisper does ([`PhraseSplitter`], the close profile), and runs each
 //!   phrase once, live, typing its text as it comes. A phrase that starts
 //!   at a forced cut is lowercased: it continues a sentence. A run that fails
-//!   is logged and the stream goes on; an engine that is down (missing,
-//!   crashed, no model) ends the stream with the error, so the daemon
-//!   reports it.
+//!   is logged and the stream goes on. An engine that is down (missing,
+//!   crashed, no model), or a run the model refuses outright (a language or
+//!   a request it does not take, which every later phrase would repeat),
+//!   ends the stream with the error, so the daemon reports it
+//!   ([`ends_the_stream`]).
+//! - A dictation, batch call or recording chunk in a language the model
+//!   does not list fails before any run, naming the catalog models that take
+//!   it ([`language_refusal`]): the language can come from the toggle (`-l`)
+//!   or the recording, which config validation never sees.
 //! - No phrase runs until the dictation holds speech by the rule that arms
 //!   auto-stop and passes the batch path's speech gate (160 ms of it,
 //!   [`DictationPhrases`]). These models have no notion of silence: they
@@ -38,7 +44,7 @@
 //!
 //! [`sends_prompt`]: TranscriptionBackend::sends_prompt
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use audio_silence_gate::{AutoStopDetector, Vad, VadConfig};
@@ -48,8 +54,8 @@ use tracing::{debug, warn};
 use super::engine::{Engine, EngineError, Priority};
 use super::protocol::{self, Capabilities, Device, FailKind, Run, Timestamps};
 use crate::audio::AudioChunk;
-use crate::config::catalog::transcribe_language;
-use crate::config::types::{TranscribeDevice, TranscribeModelFile};
+use crate::config::catalog::{transcribe_language, TranscribeModel};
+use crate::config::types::{transcribe_language_way_out, TranscribeDevice, TranscribeModelFile};
 use crate::transcription::phrase_split::{
     batch_windows, capped_phrases, decapitalize_first, decode_windows, i16_to_f32,
     join_window_texts, DecodeWindow, Phrase, PhraseSplitter, MAX_DECODE_WINDOW_SECS,
@@ -70,6 +76,9 @@ pub struct LocalTranscribeBackend {
     /// `None` when `[local-transcribe] model` is unset and no catalog model
     /// takes `[general] language`.
     engine: Option<Engine>,
+    /// The catalog entry of the model, `None` for a path: its languages are
+    /// known before it loads.
+    entry: Option<&'static TranscribeModel>,
     /// The pause that ends a dictation phrase.
     phrase_silence_ms: u64,
 }
@@ -88,8 +97,10 @@ impl LocalTranscribeBackend {
             TranscribeDevice::Cpu => Device::Cpu,
             TranscribeDevice::Gpu => Device::Gpu,
         };
+        let entry = model.as_ref().and_then(|file| file.entry);
         Self {
             engine: model.map(|file| Engine::new(program, file.path, device)),
+            entry,
             phrase_silence_ms: crate::default_phrase_silence_ms(),
         }
     }
@@ -107,14 +118,21 @@ impl LocalTranscribeBackend {
         self.engine.as_ref()
     }
 
+    /// The engine to run `config` on, or why it cannot: no model, or one
+    /// that does not take the request's language ([`language_refusal`]).
     fn engine_for(&self, config: &TranscriptionConfig) -> anyhow::Result<&Engine> {
-        self.engine.as_ref().ok_or_else(|| {
+        let engine = self.engine.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "no local-transcribe model for language {:?}: set [local-transcribe] model to a \
                  catalog model or the full path of a .gguf file, or use local-whisper",
                 config.language
             )
-        })
+        })?;
+        let caps = engine.loaded_caps();
+        match language_refusal(self.entry, caps.as_ref(), engine.model(), &config.language) {
+            Some(why) => Err(anyhow::anyhow!(why)),
+            None => Ok(engine),
+        }
     }
 
     /// Run one phrase of a stream and send its text.
@@ -153,13 +171,58 @@ impl LocalTranscribeBackend {
                 }
                 Ok(())
             }
-            Err(e) if e.is_engine_down() => Err(e.into()),
+            Err(e) if ends_the_stream(&e) => Err(e.into()),
             Err(e) => {
                 warn!("local-transcribe phrase failed: {e}");
                 Ok(())
             }
         }
     }
+}
+
+/// Why `model` cannot run a request in `language`: the model lists its
+/// languages and not that one, compared by primary subtag
+/// ([`transcribe_language`]; `auto` and unset ask for none). The list is the
+/// catalog entry's, else the loaded model's; a path model that has not
+/// loaded yet is not refused here, and the engine refuses its runs instead
+/// ([`ends_the_stream`]).
+fn language_refusal(
+    entry: Option<&TranscribeModel>,
+    caps: Option<&Capabilities>,
+    model: &Path,
+    language: &str,
+) -> Option<String> {
+    let code = transcribe_language(language)?;
+    let (name, takes) = match (entry, caps) {
+        (Some(entry), _) => (entry.id.to_string(), entry.lists_language(language)),
+        (None, Some(caps)) if !caps.languages.is_empty() => {
+            (model.display().to_string(), caps.languages.contains(&code))
+        }
+        _ => return None,
+    };
+    (!takes).then(|| {
+        format!(
+            "[local-transcribe] model = \"{name}\" does not take language \"{}\". {}",
+            language.trim(),
+            transcribe_language_way_out(language)
+        )
+    })
+}
+
+/// Whether a phrase that failed with `e` ends the stream: the engine is
+/// down, or the model refused the run itself (a language or a request it
+/// does not take, or no model loaded), which every later phrase would
+/// repeat. Any other failure is that phrase's alone, and the stream goes on:
+/// a phrase too short or too long for the model, a compute error, memory.
+fn ends_the_stream(e: &EngineError) -> bool {
+    e.is_engine_down()
+        || matches!(
+            e,
+            EngineError::Failed {
+                kind: FailKind::Unsupported | FailKind::BadRequest | FailKind::NotLoaded,
+                ..
+            }
+        )
 }
 
 /// A dictation cut into the phrases its model runs: the splitter's (the
@@ -788,27 +851,162 @@ mod tests {
         }
 
         // (row, how the run failed, whether text was decoded, whether it
-        // is kept)
+        // is kept, whether a phrase that failed so ends the stream)
         let rows = [
-            ("truncated", FailKind::Truncated, true, true),
-            ("repetition", FailKind::Repetition, true, true),
-            ("nothing decoded", FailKind::Truncated, false, false),
-            ("another failure", FailKind::Backend, true, false),
+            ("truncated", FailKind::Truncated, true, true, false),
+            ("repetition", FailKind::Repetition, true, true, false),
+            ("nothing decoded", FailKind::Truncated, false, false, false),
+            ("a compute error", FailKind::Backend, true, false, false),
+            ("out of memory", FailKind::OutOfMemory, false, false, false),
+            ("too short", FailKind::InputTooShort, false, false, false),
+            (
+                "a language refused",
+                FailKind::Unsupported,
+                false,
+                false,
+                true,
+            ),
+            ("a bad request", FailKind::BadRequest, false, false, true),
+            ("no model loaded", FailKind::NotLoaded, false, false, true),
         ];
-        for (row, kind, decoded, kept) in rows {
+        for (row, kind, decoded, kept, ends) in rows {
             let partial = decoded.then(|| {
                 Box::new(protocol::Transcript {
                     text: "so far".to_string(),
                     ..protocol::Transcript::default()
                 })
             });
-            let salvaged = salvage(Err(EngineError::Failed {
+            let failed = EngineError::Failed {
                 kind,
                 message: "stopped".to_string(),
                 partial,
-            }));
-            let text = salvaged.ok().map(|t| t.text);
+            };
+            assert_eq!(ends_the_stream(&failed), ends, "{row}");
+            let text = salvage(Err(failed)).ok().map(|t| t.text);
             assert_eq!(text.as_deref(), kept.then_some("so far"), "{row}");
+        }
+        // An engine that is down ends it too.
+        assert!(ends_the_stream(&EngineError::Crashed {
+            status: "killed".to_string(),
+            stderr: Vec::new(),
+        }));
+    }
+
+    /// A dictation, batch call or recording chunk in a language the model
+    /// does not list fails before any run, saying which catalog models take
+    /// it: by the catalog entry, else by the loaded model's list.
+    #[tokio::test]
+    async fn a_language_the_model_does_not_take_fails_before_a_run() {
+        use crate::config::catalog::find_transcribe_model;
+        let parakeet = find_transcribe_model("parakeet-unified-en");
+        let cohere = find_transcribe_model("cohere-2");
+        let caps = |languages: &[&str]| Capabilities {
+            languages: languages.iter().map(|l| l.to_string()).collect(),
+            ..Capabilities::default()
+        };
+        let model = Path::new("/models/own.gguf");
+        // What the refusal says; `None`: no refusal.
+        type Says = Option<&'static [&'static str]>;
+        // (row, entry, loaded caps, language, what the refusal says)
+        let rows: [(&str, _, Option<Capabilities>, &str, Says); 9] = [
+            (
+                "a catalog model",
+                parakeet,
+                None,
+                "de",
+                Some(&[
+                    "model = \"parakeet-unified-en\" does not take language \"de\"",
+                    "cohere-2-nano, parakeet-v3 or cohere-2, which take it",
+                ]),
+            ),
+            ("a region tag it takes", parakeet, None, "en-US", None),
+            ("auto", parakeet, None, "auto", None),
+            ("unset", parakeet, None, " ", None),
+            (
+                "one other model takes it",
+                cohere,
+                None,
+                "uk",
+                Some(&["parakeet-v3, which takes it"]),
+            ),
+            (
+                "no catalog model takes it",
+                cohere,
+                None,
+                "tr",
+                Some(&["No catalog model takes it", "backend = \"local-whisper\""]),
+            ),
+            (
+                "a loaded path model",
+                None,
+                Some(caps(&["en"])),
+                "de",
+                Some(&["model = \"/models/own.gguf\" does not take language \"de\""]),
+            ),
+            ("a path model not loaded yet", None, None, "de", None),
+            (
+                "a path model that lists none",
+                None,
+                Some(caps(&[])),
+                "de",
+                None,
+            ),
+        ];
+        for (row, entry, caps, language, want) in rows {
+            let refusal = language_refusal(entry, caps.as_ref(), model, language);
+            match (refusal, want) {
+                (None, None) => {}
+                (Some(why), Some(parts)) => {
+                    for part in parts {
+                        assert!(why.contains(part), "{row}: {why}");
+                    }
+                }
+                (got, _) => panic!("{row}: {got:?}"),
+            }
+        }
+
+        // Each way in refuses before it starts the engine (there is none at
+        // this path), and one the model takes gets as far as the engine.
+        let backend = LocalTranscribeBackend::new(
+            Some(TranscribeModelFile {
+                path: model.to_path_buf(),
+                entry: parakeet,
+            }),
+            TranscribeDevice::Cpu,
+            Some("/nonexistent/whisrs-engine".into()),
+        );
+        let config = |language: &str| TranscriptionConfig {
+            language: language.to_string(),
+            model: String::new(),
+            prompt: None,
+            keyterms: Vec::new(),
+            diarize: false,
+            vad: Vad::Earshot,
+            soft_voices: true,
+            upload: None,
+        };
+        let wav = crate::audio::wav::encode_wav(&vec![0i16; SAMPLE_RATE]).unwrap();
+        for language in ["de", "en"] {
+            let config = config(language);
+            let (audio_tx, audio_rx) = mpsc::channel(1);
+            let (text_tx, _text_rx) = mpsc::channel(1);
+            drop(audio_tx);
+            let errors = [
+                backend
+                    .transcribe_stream(audio_rx, text_tx, &config)
+                    .await
+                    .err(),
+                backend.transcribe(&wav, &config).await.err(),
+                backend.transcribe_segments(&wav, &config).await.err(),
+            ];
+            for (way, error) in ["stream", "batch", "recording"].iter().zip(errors) {
+                let error = error.map(|e| format!("{e:#}")).unwrap_or_default();
+                assert_eq!(
+                    error.contains("does not take language"),
+                    language == "de",
+                    "{way}, {language}: {error}"
+                );
+            }
         }
     }
 }

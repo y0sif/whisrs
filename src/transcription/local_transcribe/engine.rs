@@ -208,6 +208,11 @@ impl Engine {
         self.enqueue(Priority::Live, Work::Load, None);
     }
 
+    /// The model file it runs.
+    pub fn model(&self) -> &Path {
+        &self.shared.model
+    }
+
     /// The loaded model's capabilities, once a load succeeded.
     pub fn loaded_caps(&self) -> Option<Capabilities> {
         lock(&self.shared.caps).clone()

@@ -2290,6 +2290,23 @@ fn transcribe_models_taking(language: &str, vocabulary: bool) -> Vec<&'static st
         .collect()
 }
 
+/// What to do when a `local-transcribe` model does not take `language`:
+/// the catalog models that do, or `local-whisper` when none does. The end
+/// of [`Config::validate`]'s error, and of the backend's when a dictation
+/// or a recording asks for such a language.
+pub(crate) fn transcribe_language_way_out(language: &str) -> String {
+    let takers = transcribe_models_taking(language, false);
+    if takers.is_empty() {
+        "No catalog model takes it: use backend = \"local-whisper\" for this language.".to_string()
+    } else {
+        format!(
+            "Set [local-transcribe] model to {}, which {} it.",
+            or_list(&takers),
+            if takers.len() == 1 { "takes" } else { "take" }
+        )
+    }
+}
+
 /// `["a", "b", "c"]` as "a, b or c".
 fn or_list(items: &[&str]) -> String {
     match items {
@@ -3416,22 +3433,11 @@ impl Config {
         };
         if let Some(entry) = file.entry {
             if transcribe_language(language).is_some() && !entry.lists_language(language) {
-                let takers = transcribe_models_taking(language, false);
-                let way_out = if takers.is_empty() {
-                    "No catalog model takes it: use backend = \"local-whisper\" for this \
-                     language."
-                        .to_string()
-                } else {
-                    format!(
-                        "Set [local-transcribe] model to {}, which {} it.",
-                        or_list(&takers),
-                        if takers.len() == 1 { "takes" } else { "take" }
-                    )
-                };
                 return Err(WhisrsError::Config(format!(
                     "[local-transcribe] model = \"{}\" does not take [general] language = \
-                     \"{language}\". {way_out}",
-                    entry.id
+                     \"{language}\". {}",
+                    entry.id,
+                    transcribe_language_way_out(language)
                 )));
             }
         }
