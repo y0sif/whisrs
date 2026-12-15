@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::config::catalog::{find_transcribe_model, TranscribeModel};
+use crate::config::catalog::{find_transcribe_model, TranscribeModel, TRANSCRIBE_MODELS};
 use crate::hotkey;
 use crate::ipc::validate_language_override;
 use crate::llm;
@@ -874,9 +874,10 @@ pub struct InputConfig {
     /// dictation and command-mode output (`whisrs command` injects its LLM
     /// result with a single injection call, so it honors this regardless of
     /// the configured backend). The streaming *dictation* path is the
-    /// exception: streaming backends (including `local-whisper`, unless its
-    /// `segmentation` is `"none"`) type incrementally as text arrives and
-    /// ignore this setting. [`Config::validate`] warns when
+    /// exception: streaming backends (including `local-transcribe`, and
+    /// `local-whisper` unless its `segmentation` is `"none"`) type
+    /// incrementally as text arrives and ignore this setting.
+    /// [`Config::validate`] warns when
     /// this is set alongside one of those backends.
     #[serde(default)]
     pub paste: bool,
@@ -2230,12 +2231,56 @@ pub const MAX_RECORDING_DURATION_MINUTES: u32 = 2160;
 
 /// The backends the recording feature can transcribe with, as named in messages.
 #[cfg(feature = "recording")]
-const RECORDING_BATCH_BACKENDS: &str = "groq, openai, deepgram, asr-sidecar, local-whisper";
+const RECORDING_BATCH_BACKENDS: &str =
+    "groq, openai, deepgram, asr-sidecar, local-whisper, local-transcribe";
 
 /// Backends that only stream live audio and cannot transcribe a recording.
 #[cfg(feature = "recording")]
 fn is_realtime_backend(backend: &str) -> bool {
     matches!(backend, "openai-realtime" | "openai-compatible-realtime")
+}
+
+/// Whether this build links a GPU backend, which `[local-transcribe] device
+/// = "gpu"` needs: the engine is built with the same features.
+const GPU_BUILD: bool = cfg!(any(
+    feature = "vulkan",
+    feature = "cuda",
+    feature = "hipblas"
+));
+
+/// Whether a `[local-transcribe] model` that is not a catalog id reads as a
+/// model file: a path, or a `.gguf` file name. Anything else is a mistyped id.
+fn names_a_model_file(model: &str) -> bool {
+    model.contains('/') || model.to_ascii_lowercase().ends_with(".gguf")
+}
+
+/// Whether `[general] language` leaves the language to the model.
+fn is_auto_language(language: &str) -> bool {
+    let language = language.trim();
+    language.is_empty() || language.eq_ignore_ascii_case("auto")
+}
+
+/// The catalog models that list `language`, in picker order; with
+/// `vocabulary`, only those that take `[general] vocabulary` too. None for
+/// `auto`.
+fn transcribe_models_taking(language: &str, vocabulary: bool) -> Vec<&'static str> {
+    if is_auto_language(language) {
+        return Vec::new();
+    }
+    TRANSCRIBE_MODELS
+        .iter()
+        .filter(|m| (m.vocabulary || !vocabulary) && m.lists_language(language))
+        .map(|m| m.id)
+        .collect()
+}
+
+/// `["a", "b", "c"]` as "a, b or c".
+fn or_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.to_string(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
 }
 
 /// The backends [`Config::validate`] routes, aliases and stubs left out, in
@@ -2403,6 +2448,7 @@ impl Config {
                     });
                 }
             }
+            "local-transcribe" => warnings.extend(self.validate_local_transcribe()?),
             "local-vosk" => {
                 let model_path = self
                     .local_vosk
@@ -2601,8 +2647,8 @@ impl Config {
         warnings.extend(self.openrouter_prompt_warnings());
         warnings.extend(self.openai_languages_warnings(backend));
 
-        // Streaming backends (including local-whisper, unless its
-        // `segmentation` is "none") type dictated text
+        // Streaming backends (including local-transcribe, and local-whisper
+        // unless its `segmentation` is "none") type dictated text
         // incrementally as it arrives and never go through the
         // paste-injection path, so `[input] paste` does not apply to
         // dictation with them. Command mode is unaffected whatever backend
@@ -2620,8 +2666,8 @@ impl Config {
                 message: format!(
                     "[input] paste = true does not apply to dictation with backend = \
                      \"{backend}\": streaming backends (deepgram-streaming, openai-realtime, \
-                     openai-compatible-realtime, local-whisper) type text incrementally as it \
-                     arrives and never use the paste path. Command mode output is injected in \
+                     openai-compatible-realtime, local-whisper, local-transcribe) type text \
+                     incrementally as it arrives and never use the paste path. Command mode output is injected in \
                      one shot, so it still uses paste where that mode is configured. Switch to \
                      a non-streaming backend (deepgram, groq, openai, asr-sidecar) to use \
                      paste injection for dictation too.{}",
@@ -2682,10 +2728,11 @@ impl Config {
             // the matched set and the recommended replacements, and for the
             // same reasons (see the note there on the unimplemented stubs).
             // With these, dictation never reaches the batch path, so there is
-            // never a whole transcript to post-process. local-whisper belongs
-            // here even though its `transcribe()` is a real batch path (which
-            // is why the llm_commands warning below excludes it) — dictation
-            // with it streams unless `segmentation = "none"`. Unlike
+            // never a whole transcript to post-process. local-whisper and
+            // local-transcribe belong here even though their `transcribe()` is
+            // a real batch path (which is why the llm_commands warning below
+            // excludes them) — dictation with them streams (local-whisper's
+            // unless `segmentation = "none"`). Unlike
             // llm_commands there is no degraded mode: the flag does nothing
             // at all.
             if self.dictation_streams(backend) {
@@ -2693,12 +2740,12 @@ impl Config {
                     message: format!(
                         "[general] llm_post_process = true does not apply to dictation with \
                          backend = \"{backend}\": streaming backends (deepgram-streaming, \
-                         openai-realtime, openai-compatible-realtime, local-whisper) type text \
-                         incrementally as it arrives, so there is never a whole transcript to \
-                         post-process. Nothing runs — dictation is typed unmodified. Switch to \
-                         a non-streaming backend (deepgram, groq, openai, asr-sidecar) to \
-                         post-process dictation, or use an [[llm_commands]] hotkey, which \
-                         works whatever the backend.{}",
+                         openai-realtime, openai-compatible-realtime, local-whisper, \
+                         local-transcribe) type text incrementally as it arrives, so there is \
+                         never a whole transcript to post-process. Nothing runs — dictation is \
+                         typed unmodified. Switch to a non-streaming backend (deepgram, groq, \
+                         openai, asr-sidecar) to post-process dictation, or use an \
+                         [[llm_commands]] hotkey, which works whatever the backend.{}",
                         Self::local_whisper_batch_hint(backend)
                     ),
                 });
@@ -2721,7 +2768,8 @@ impl Config {
             // push the whole WAV through their websocket in one shot. Not a
             // failure — the transcript still comes back — but none of the
             // streaming behavior the user configured applies. (local-whisper
-            // is excluded: its `transcribe()` is a real batch path.)
+            // and local-transcribe are excluded: their `transcribe()` is a real
+            // batch path.)
             if matches!(
                 backend,
                 "deepgram-streaming" | "openai-realtime" | "openai-compatible-realtime"
@@ -3238,6 +3286,12 @@ impl Config {
                 (!std::path::Path::new(&model_path).exists())
                     .then_some("a whisper model file (run 'whisrs setup' to download one)")
             }
+            "local-transcribe" => match self.local_transcribe_model() {
+                Some(file) => (!file.path.exists()).then_some(
+                    "a local-transcribe model file (run 'whisrs setup' to download one)",
+                ),
+                None => Some("a [local-transcribe] model that takes [general] language"),
+            },
             _ => None,
         }?;
         Some(format!(
@@ -3307,14 +3361,98 @@ impl Config {
             .model_file(&self.general.language)
     }
 
+    /// What [`Config::validate`] says about `[general] backend =
+    /// "local-transcribe"`. An error for a config that never transcribes: a
+    /// `model` that is neither a catalog id nor a `.gguf` path, `device =
+    /// "gpu"` in a build without a GPU backend (the engine refuses to load),
+    /// no catalog model for `[general] language`, or a catalog model that
+    /// does not list it (every run fails). A warning for a model file that is
+    /// not there, as for local-whisper: `whisrs setup` downloads it.
+    fn validate_local_transcribe(&self) -> Result<Option<ConfigWarning>, WhisrsError> {
+        let section = self.local_transcribe.clone().unwrap_or_default();
+        let model = section
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        if let Some(model) = model {
+            if find_transcribe_model(model).is_none() && !names_a_model_file(model) {
+                let ids: Vec<&str> = TRANSCRIBE_MODELS.iter().map(|m| m.id).collect();
+                return Err(WhisrsError::Config(format!(
+                    "[local-transcribe] model = \"{model}\" is neither a catalog model nor a \
+                     .gguf file. Use one of {}, or the path of a .gguf file.",
+                    ids.join(", ")
+                )));
+            }
+        }
+        if section.device == TranscribeDevice::Gpu && !GPU_BUILD {
+            return Err(WhisrsError::Config(
+                "[local-transcribe] device = \"gpu\", but this whisrs was built without a GPU \
+                 backend (vulkan, cuda or hipblas), so the model cannot load. Set device = \
+                 \"auto\" or \"cpu\"."
+                    .to_string(),
+            ));
+        }
+        let language = self.general.language.trim();
+        let Some(file) = section.model_file(language) else {
+            return Err(WhisrsError::Config(format!(
+                "No local-transcribe model takes [general] language = \"{language}\". Set \
+                 [local-transcribe] model to a .gguf file of your own that does, or use \
+                 backend = \"local-whisper\" for this language."
+            )));
+        };
+        if let Some(entry) = file.entry {
+            if !is_auto_language(language) && !entry.lists_language(language) {
+                let takers = transcribe_models_taking(language, false);
+                let way_out = if takers.is_empty() {
+                    "No catalog model takes it: use backend = \"local-whisper\" for this \
+                     language."
+                        .to_string()
+                } else {
+                    format!(
+                        "Set [local-transcribe] model to {}, which {} it.",
+                        or_list(&takers),
+                        if takers.len() == 1 { "takes" } else { "take" }
+                    )
+                };
+                return Err(WhisrsError::Config(format!(
+                    "[local-transcribe] model = \"{}\" does not take [general] language = \
+                     \"{language}\". {way_out}",
+                    entry.id
+                )));
+            }
+        }
+        if file.path.exists() {
+            return Ok(None);
+        }
+        let path = file.path.display();
+        let message = match file.entry {
+            Some(entry) => format!(
+                "Local transcribe backend selected but model file not found: {path}\n\
+                 Run 'whisrs setup' to download {}.",
+                entry.id
+            ),
+            None => format!(
+                "Local transcribe backend selected but model file not found: {path}\n\
+                 Check [local-transcribe] model, or run 'whisrs setup' to download a catalog \
+                 model."
+            ),
+        };
+        Ok(Some(ConfigWarning { message }))
+    }
+
     /// Whether dictation with `backend` takes the streaming path, which
     /// ignores `[input] paste` and `[general] llm_post_process`.
     ///
     /// local-whisper streams unless `[local-whisper] segmentation = "none"`;
     /// a missing section means the default, `"silence"`, which streams.
+    /// local-transcribe always streams, phrase by phrase.
     fn dictation_streams(&self, backend: &str) -> bool {
         match backend {
-            "deepgram-streaming" | "openai-realtime" | "openai-compatible-realtime" => true,
+            "deepgram-streaming"
+            | "openai-realtime"
+            | "openai-compatible-realtime"
+            | "local-transcribe" => true,
             "local-whisper" | "local" => !self
                 .local_whisper
                 .as_ref()
@@ -3625,6 +3763,17 @@ impl Config {
     /// unsupported, trimming the list when nothing fits, and the vocabulary
     /// itself only when it would actually carry terms.
     ///
+    /// `local-transcribe` is per-model too, resolved through
+    /// [`Config::local_transcribe_model`]. No catalog model takes a prompt (one
+    /// that did would need a flag on [`TranscribeModel`], as `vocabulary` is,
+    /// and this gate would read it), so the prompt warns on every one. The
+    /// vocabulary rides a channel of its own there, the run's terms rather
+    /// than the prompt, which only a model without vocabulary support (the
+    /// Cohere models) drops; only those get the vocabulary warning. A `.gguf`
+    /// of the user's own gets neither: what it takes is known once the engine
+    /// loads it, and `sends_prompt` answers false before then for want of an
+    /// answer, not because the prompt is dropped.
+    ///
     /// `local-vosk` and `local-parakeet` answer `false` as well, but their
     /// `transcribe()` bails with "not yet implemented" — nothing is discarded
     /// because nothing is transcribed. They get no warning, and like every
@@ -3642,6 +3791,9 @@ impl Config {
     /// the name from the whole message rather than from the recommendation
     /// sentences alone: a message here has no other reason to say it, so
     /// there is nothing to lose by refusing every phrasing at once.
+    /// `local-transcribe` is left out of those builds too, so it is never a
+    /// destination either: its own messages name it only as the backend in
+    /// use, and their way out within it is another `[local-transcribe] model`.
     fn inert_prompt_warnings(&self, backend: &str) -> Vec<ConfigWarning> {
         /// Which promptless backend the two messages below are describing.
         ///
@@ -3676,6 +3828,16 @@ impl Config {
             /// do send the prompt and the message has to name which one the
             /// user is on.
             OpenAiRealtimePromptless { model: String },
+            /// `local-transcribe` on a catalog model, none of which takes a
+            /// prompt. The vocabulary goes to the engine as terms of their
+            /// own, which only a model without vocabulary support drops.
+            /// Carries the entry, and how the message names it: the
+            /// `[local-transcribe] model` the user set, or the default for
+            /// `[general] language`.
+            LocalTranscribe {
+                entry: &'static TranscribeModel,
+                named: String,
+            },
         }
 
         let mut warnings = Vec::new();
@@ -3696,6 +3858,28 @@ impl Config {
                 } else {
                     return warnings;
                 }
+            }
+            "local-transcribe" => {
+                // No entry: a `.gguf` of the user's own, unknown until it
+                // loads, or no model at all, which `validate` refuses.
+                let Some(entry) = self.local_transcribe_model().and_then(|file| file.entry) else {
+                    return warnings;
+                };
+                let set = self
+                    .local_transcribe
+                    .as_ref()
+                    .and_then(|s| s.model.as_deref())
+                    .is_some_and(|m| !m.trim().is_empty());
+                let named = if set {
+                    format!("[local-transcribe] model = \"{}\"", entry.id)
+                } else {
+                    format!(
+                        "model \"{}\" (the default for [general] language = \"{}\")",
+                        entry.id,
+                        self.general.language.trim()
+                    )
+                };
+                InertPromptCase::LocalTranscribe { entry, named }
             }
             _ => return warnings,
         };
@@ -3798,6 +3982,21 @@ impl Config {
                          [openai] model to gpt-live-transcribe or gpt-4o-transcribe to send it, \
                          or to a backend that always does (groq, openai, asr-sidecar)."
                     ),
+                    // A model that takes vocabulary has a hint channel left.
+                    InertPromptCase::LocalTranscribe { entry, named } if entry.vocabulary => {
+                        format!(
+                            "[general] prompt is ignored with backend = \"{backend}\" on \
+                             {named}: {} takes no prompt, so the hint never reaches the model. \
+                             Use [general] vocabulary instead, which it does take.",
+                            entry.label
+                        )
+                    }
+                    InertPromptCase::LocalTranscribe { entry, named } => format!(
+                        "[general] prompt is ignored with backend = \"{backend}\" on {named}: \
+                         {} takes no prompt, so the hint never reaches the model. Switch to a \
+                         backend that sends it (groq, openai, asr-sidecar) to use a prompt.",
+                        entry.label
+                    ),
                 },
             });
         }
@@ -3848,6 +4047,33 @@ impl Config {
                      Switch [openai] model to gpt-live-transcribe or gpt-4o-transcribe, or to a \
                      backend that always sends the prompt (groq, openai, asr-sidecar)."
                 )),
+                // The terms go to the engine on their own, not in the
+                // prompt: only a model that takes no vocabulary drops them.
+                // The way out is a model for `[general] language` that takes
+                // them, else `[replacements]`, which works on any model.
+                InertPromptCase::LocalTranscribe { entry, named } => {
+                    (!entry.vocabulary).then(|| {
+                        let takers = transcribe_models_taking(&self.general.language, true);
+                        let way_out = if takers.is_empty() {
+                            "Use [replacements] to fix words after transcription, or switch to a \
+                         backend that sends the prompt (groq, openai, asr-sidecar)."
+                                .to_string()
+                        } else {
+                            format!(
+                                "Switch [local-transcribe] model to {}, which {} it, or use \
+                             [replacements] to fix words after transcription.",
+                                or_list(&takers),
+                                if takers.len() == 1 { "takes" } else { "take" }
+                            )
+                        };
+                        format!(
+                            "[general] vocabulary is ignored with backend = \"{backend}\" on \
+                         {named}: {} takes no vocabulary, so the {terms} term(s) reach nothing. \
+                         {way_out}",
+                            entry.label
+                        )
+                    })
+                }
             };
             if let Some(message) = message {
                 warnings.push(ConfigWarning { message });
@@ -3887,6 +4113,7 @@ impl Config {
                 .unwrap_or(false);
 
         let has_local = self.local_whisper.is_some()
+            || self.local_transcribe.is_some()
             || self.local_vosk.is_some()
             || self.local_parakeet.is_some();
 
@@ -4329,7 +4556,12 @@ mod tests {
 
     #[test]
     fn config_validate_paste_with_streaming_backend_warns() {
-        for backend in ["deepgram-streaming", "openai-realtime", "local-whisper"] {
+        for backend in [
+            "deepgram-streaming",
+            "openai-realtime",
+            "local-whisper",
+            "local-transcribe",
+        ] {
             let mut config = bare_config(backend);
             config.input.paste = true;
             config.deepgram = Some(DeepgramConfig {
@@ -4460,10 +4692,13 @@ mod tests {
     /// stands in for it bails with "local-whisper feature not enabled". Half
     /// the artifacts this project ships cannot act on the advice, and the
     /// warning has no way to tell which binary it is running in.
+    /// `local-transcribe` is left out of the same builds, so it is the fourth;
+    /// a sentence may still name its `[local-transcribe]` section, which only
+    /// a user already on it is told to change.
     ///
     /// Checked per recommendation sentence rather than over the whole message,
-    /// because unlike the two stubs, local-whisper is legitimately *described*
-    /// by two of the warnings this helper guards.
+    /// because unlike the two stubs, local-whisper and local-transcribe are
+    /// legitimately *described* by some of the warnings this helper guards.
     fn assert_no_stub_backend_advice(message: &str) {
         for stub in ["local-vosk", "local-parakeet"] {
             assert!(
@@ -4489,6 +4724,13 @@ mod tests {
                  --no-default-features: recommending it hands half the users a backend that \
                  bails with \"local-whisper feature not enabled\". Name groq, openai or \
                  asr-sidecar instead: {sentence}"
+            );
+            assert!(
+                !sentence
+                    .replace("[local-transcribe]", "")
+                    .contains("local-transcribe"),
+                "local-transcribe is left out of the minimal release artifacts too: name \
+                 groq, openai or asr-sidecar instead: {sentence}"
             );
         }
     }
@@ -4931,13 +5173,123 @@ mod tests {
         }
     }
 
+    /// `[local-transcribe]` is checked against the catalog and the build:
+    /// a model that is neither a catalog id nor a `.gguf` path, `device =
+    /// "gpu"` without a GPU backend, and a language no catalog model (or not
+    /// the chosen one) takes are errors that name the way out; a model file
+    /// that is not there warns. A `.gguf` of the user's own has its file
+    /// checked, and neither its languages nor the prompt warning: a catalog
+    /// model takes no prompt, one's own may.
     #[test]
-    fn has_any_backend_configured_counts_openai_compatible_realtime_url() {
-        let config: Config = toml::from_str(
+    fn config_validate_checks_the_local_transcribe_section() {
+        use TranscribeDevice::{Auto, Cpu, Gpu};
+        const OWN: &str = "/nonexistent/whisrs-test/own.gguf";
+        // Ok(Some(path)): valid, with the missing-file warning naming path.
+        type Expect = Result<Option<&'static str>, &'static [&'static str]>;
+        let gpu: Expect = if GPU_BUILD {
+            Ok(Some(OWN))
+        } else {
+            Err(&["device = \"gpu\"", "built without a GPU backend"])
+        };
+        let rows: [(Option<&str>, TranscribeDevice, &str, Expect); 10] = [
+            (
+                Some("cohere-3"),
+                Auto,
+                "en",
+                Err(&[
+                    "model = \"cohere-3\" is neither a catalog model nor a .gguf file",
+                    "parakeet-unified-en, cohere-2-nano, parakeet-v3, cohere-2",
+                ]),
+            ),
+            (Some(OWN), Gpu, "en", gpu),
+            (
+                None,
+                Auto,
+                "tr",
+                Err(&["language = \"tr\"", "backend = \"local-whisper\""]),
+            ),
+            (
+                Some("parakeet-unified-en"),
+                Auto,
+                "de",
+                Err(&[
+                    "model = \"parakeet-unified-en\" does not take [general] language = \"de\"",
+                    "cohere-2-nano, parakeet-v3 or cohere-2, which take it",
+                ]),
+            ),
+            (
+                Some("cohere-2"),
+                Auto,
+                "uk",
+                Err(&["parakeet-v3, which takes it"]),
+            ),
+            (
+                Some("cohere-2"),
+                Auto,
+                "tr",
+                Err(&["backend = \"local-whisper\""]),
+            ),
+            (Some("parakeet-unified-en"), Cpu, "auto", Ok(None)),
+            (Some("parakeet-v3"), Auto, "pt-BR", Ok(None)),
+            (None, Auto, "de", Ok(None)),
+            (Some(OWN), Cpu, "tr", Ok(Some(OWN))),
+        ];
+        for (model, device, language, expect) in rows {
+            let mut config = bare_config("local-transcribe");
+            config.general.language = language.to_string();
+            config.general.prompt = Some("Transcribe technical dictation.".to_string());
+            config.local_transcribe = Some(LocalTranscribeConfig {
+                model: model.map(str::to_string),
+                device,
+            });
+            let row = format!("model {model:?}, device {device:?}, language {language}");
+            let warnings = match expect {
+                Err(needles) => {
+                    let err = config.validate().expect_err(&row).to_string();
+                    for needle in needles {
+                        assert!(err.contains(needle), "{row}: {err}");
+                    }
+                    continue;
+                }
+                Ok(missing) => {
+                    let warnings: Vec<String> = config
+                        .validate()
+                        .unwrap_or_else(|e| panic!("{row}: {e}"))
+                        .into_iter()
+                        .map(|w| w.message)
+                        .collect();
+                    if let Some(path) = missing {
+                        assert!(
+                            warnings
+                                .iter()
+                                .any(|w| w.contains("model file not found") && w.contains(path)),
+                            "{row}: {warnings:?}"
+                        );
+                    }
+                    warnings
+                }
+            };
+            let catalog = model.is_none_or(|m| find_transcribe_model(m).is_some());
+            assert_eq!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("[general] prompt is ignored")),
+                catalog,
+                "{row}: {warnings:?}"
+            );
+        }
+    }
+
+    /// A section of a backend that needs no key counts as configured.
+    #[test]
+    fn has_any_backend_configured_counts_keyless_sections() {
+        for section in [
             "[openai-compatible-realtime]\nurl = \"ws://localhost:1234/realtime\"\n",
-        )
-        .unwrap();
-        assert!(config.has_any_backend_configured());
+            "[local-transcribe]\n",
+        ] {
+            let config: Config = toml::from_str(section).unwrap();
+            assert!(config.has_any_backend_configured(), "{section}");
+        }
     }
 
     /// Each mistake in `[[llm_commands]]` warns: entries with no `[llm]` to
@@ -6018,13 +6370,35 @@ mod tests {
 
         #[test]
         fn recording_backend_without_credentials_warns() {
-            let mut config = validatable_config("groq");
-            config.recording = recording_config(|m| m.backend = Some("asr-sidecar".to_string()));
-            let warnings = recording_warnings(&config);
-            assert!(
-                warnings.iter().any(|w| w.contains("[asr-sidecar] url")),
-                "{warnings:?}"
-            );
+            // (backend, [local-transcribe] model, [general] language, needle)
+            for (backend, model, language, needle) in [
+                ("asr-sidecar", None, "en", "[asr-sidecar] url"),
+                (
+                    "local-transcribe",
+                    Some("/nonexistent/whisrs-test/own.gguf"),
+                    "en",
+                    "a local-transcribe model file",
+                ),
+                (
+                    "local-transcribe",
+                    None,
+                    "tr",
+                    "a [local-transcribe] model that takes [general] language",
+                ),
+            ] {
+                let mut config = validatable_config("groq");
+                config.general.language = language.to_string();
+                config.local_transcribe = Some(LocalTranscribeConfig {
+                    model: model.map(str::to_string),
+                    ..Default::default()
+                });
+                config.recording = recording_config(|m| m.backend = Some(backend.to_string()));
+                let warnings = recording_warnings(&config);
+                assert!(
+                    warnings.iter().any(|w| w.contains(needle)),
+                    "{backend} on {model:?}, language {language}: {warnings:?}"
+                );
+            }
         }
 
         /// `[recording] system_device` warns when it is the mic itself, or a
@@ -6301,15 +6675,17 @@ mod tests {
 
     #[test]
     fn config_validate_warns_llm_post_process_with_streaming_backend() {
-        // local-whisper is in this list even though it is absent from the
-        // llm_commands one: its transcribe() is a real batch path, but
-        // dictation with it streams by default (no [local-whisper] section
-        // here), so the flag no-ops there too.
+        // local-whisper and local-transcribe are in this list even though
+        // they are absent from the llm_commands one: their transcribe() is a
+        // real batch path, but dictation with them streams (local-whisper by
+        // default, with no [local-whisper] section here), so the flag no-ops
+        // there too.
         for backend in [
             "deepgram-streaming",
             "openai-realtime",
             "openai-compatible-realtime",
             "local-whisper",
+            "local-transcribe",
         ] {
             let mut config = validatable_config(backend);
             config.general.llm_post_process = true;
@@ -6484,9 +6860,10 @@ mod tests {
 
     #[test]
     fn config_validate_no_streaming_warning_for_batch_backend_llm_commands() {
-        // local-whisper is deliberately absent from the streaming list here
-        // (unlike the paste warning): its transcribe() is a real batch path.
-        for backend in ["groq", "local-whisper"] {
+        // local-whisper and local-transcribe are deliberately absent from the
+        // streaming list here (unlike the paste warning): their transcribe()
+        // is a real batch path.
+        for backend in ["groq", "local-whisper", "local-transcribe"] {
             let mut config = validatable_config(backend);
             config
                 .llm_commands
@@ -6510,12 +6887,14 @@ mod tests {
     /// The backends whose `sends_prompt` is false for a reason that matters:
     /// they transcribe for real, and the prompt is dropped on the way to the
     /// wire. `local-vosk`/`local-parakeet` also answer false but transcribe
-    /// nothing, so they are deliberately absent.
-    const PROMPTLESS_BACKENDS: [&str; 4] = [
+    /// nothing, so they are deliberately absent. `local-transcribe` runs the
+    /// default model for `[general] language` ("en"), Parakeet Unified.
+    const PROMPTLESS_BACKENDS: [&str; 5] = [
         "deepgram",
         "deepgram-streaming",
         "openai-realtime",
         "openai-compatible-realtime",
+        "local-transcribe",
     ];
 
     /// A config on `backend` with a prompt and a vocabulary that both have
@@ -6574,6 +6953,12 @@ mod tests {
             // another backend entirely.
             "openai-realtime" => &["gpt-live-transcribe", "gpt-4o-transcribe", "groq"],
             "openai-compatible-realtime" => &["groq"],
+            // The vocabulary is a hint channel of its own on a model that
+            // takes it; on one that does not, another backend.
+            "local-transcribe" => match config.local_transcribe_model().and_then(|f| f.entry) {
+                Some(entry) if entry.vocabulary => &["Use [general] vocabulary"],
+                _ => &["groq"],
+            },
             other => panic!(
                 "backend {other} warns that [general] prompt is ignored, but this assertion does \
                  not know what it should offer instead. Add the shape here rather than letting a \
@@ -6917,13 +7302,13 @@ mod tests {
     }
 
     #[test]
-    fn config_inert_prompt_never_warns_about_vocabulary_on_deepgram() {
-        // Deepgram is promptless, so
-        // warning A fires — but the vocabulary rides as `keyterm` query params
-        // and really does bias transcription, so warning B must not. Telling a
-        // Deepgram user their vocabulary is ignored would push them off the one
-        // hint that works.
-        for backend in ["deepgram", "deepgram-streaming"] {
+    fn config_inert_prompt_never_warns_about_vocabulary_where_it_rides_its_own_channel() {
+        // Deepgram and local-transcribe on Parakeet are promptless, so
+        // warning A fires — but the vocabulary rides on its own (`keyterm`
+        // query params, the engine run's terms) and really does bias
+        // transcription, so warning B must not. Telling such a user their
+        // vocabulary is ignored would push them off the one hint that works.
+        for backend in ["deepgram", "deepgram-streaming", "local-transcribe"] {
             let config = inert_prompt_config(backend);
             let warnings = config.inert_prompt_warnings(backend);
 
@@ -6938,17 +7323,47 @@ mod tests {
                 warnings.iter().all(|w| !w
                     .message
                     .contains("[general] vocabulary is ignored with backend")),
-                "backend {backend} sends [general] vocabulary as keyterm query params — it is \
-                 not ignored, and saying so would send the user away from the hint that works: \
-                 {warnings:?}"
+                "backend {backend} sends [general] vocabulary on its own — it is not ignored, \
+                 and saying so would send the user away from the hint that works: {warnings:?}"
             );
         }
     }
 
     #[test]
-    fn config_inert_prompt_warns_vocabulary_on_realtime_backends_with_the_term_count() {
-        for backend in ["openai-realtime", "openai-compatible-realtime"] {
-            let config = inert_prompt_config(backend);
+    fn config_inert_prompt_warns_vocabulary_where_it_is_dropped_with_the_term_count() {
+        // (backend, [local-transcribe] model, [general] language, what the
+        // warning must say). A Cohere model takes no vocabulary: the way out
+        // is a model for the language that does, else [replacements]. Unset,
+        // the model is the language's default, and the message says so.
+        for (backend, model, language, needle) in [
+            ("openai-realtime", None, "en", "groq"),
+            ("openai-compatible-realtime", None, "en", "groq"),
+            (
+                "local-transcribe",
+                Some("cohere-2-nano"),
+                "en",
+                "Switch [local-transcribe] model to parakeet-unified-en or parakeet-v3, which \
+                 take it",
+            ),
+            (
+                "local-transcribe",
+                Some("cohere-2"),
+                "ja",
+                "Use [replacements]",
+            ),
+            (
+                "local-transcribe",
+                None,
+                "auto",
+                "\"cohere-2-nano\" (the default for [general] language = \"auto\")",
+            ),
+        ] {
+            let mut config = inert_prompt_config(backend);
+            config.general.language = language.to_string();
+            config.local_transcribe = Some(LocalTranscribeConfig {
+                model: model.map(str::to_string),
+                ..Default::default()
+            });
             let warnings = config.inert_prompt_warnings(backend);
             let warning = warnings
                 .iter()
@@ -6958,8 +7373,8 @@ mod tests {
                 })
                 .unwrap_or_else(|| {
                     panic!(
-                        "backend {backend} folds the vocabulary into a prompt it never sends; \
-                         expected a warning, got: {warnings:?}"
+                        "backend {backend} on {model:?} drops the vocabulary; expected a \
+                         warning, got: {warnings:?}"
                     )
                 });
             assert!(
@@ -6976,8 +7391,9 @@ mod tests {
                 warning.message
             );
             assert!(
-                warning.message.contains("groq"),
-                "the warning must name a backend the user can actually switch to: {}",
+                warning.message.contains(needle),
+                "backend {backend} on {model:?}, language {language}: expected {needle:?} \
+                 (the way out that works, or the model it is about) in: {}",
                 warning.message
             );
             assert_inert_prompt_advice_is_reachable(&warning.message);
@@ -7129,13 +7545,17 @@ mod tests {
     /// [`BACKEND_NAMES`]' own doc records what the hand-written case list this
     /// replaced let through.
     ///
-    /// Two limits, stated rather than implied. The daemon's `create_backend`
+    /// Three limits, stated rather than implied. The daemon's `create_backend`
     /// lives in a separate binary crate and cannot be called from here, so
     /// what is proved is agreement for every name `validate` routes; a backend
     /// wired into the factory and nowhere else is not covered, but it is also
-    /// not reachable, because `validate` rejects its name first. And the two
+    /// not reachable, because `validate` rejects its name first. The two
     /// local-whisper names are skipped when the feature is off, where the real
     /// impl is not compiled in at all — the default-feature run covers them.
+    /// And `local-transcribe` answers from the model it has loaded, so the
+    /// case here is a catalog model, whose answer is known before it loads; a
+    /// `.gguf` of the user's own is left out of the gate on purpose (see
+    /// `inert_prompt_warnings`).
     #[test]
     fn config_inert_prompt_gate_agrees_with_every_sends_prompt_impl() {
         use crate::transcription::asr_sidecar::AsrSidecarBackend;
@@ -7219,6 +7639,24 @@ mod tests {
                     .expect("the same values validatable_config carries"),
                 ),
             },
+            // The model the config below resolves, built lazily: nothing
+            // starts, so `sends_prompt` answers before any load, as at
+            // config load.
+            SendsPromptCase {
+                name: "local-transcribe",
+                model: "cohere-2-nano",
+                backend: Box::new(
+                    crate::transcription::local_transcribe::LocalTranscribeBackend::new(
+                        LocalTranscribeConfig {
+                            model: Some("cohere-2-nano".to_string()),
+                            ..Default::default()
+                        }
+                        .model_file("en"),
+                        Default::default(),
+                        None,
+                    ),
+                ),
+            },
         ];
         // The aliases are names `validate()` routes too, so the gate has to
         // answer for them as well — `asr`/`vibevoice` reach the sidecar and
@@ -7294,6 +7732,12 @@ mod tests {
                     }
                     "openai" | "openai-realtime" => {
                         config.openai.as_mut().unwrap().model = case.model.to_string();
+                    }
+                    "local-transcribe" => {
+                        config.local_transcribe = Some(LocalTranscribeConfig {
+                            model: Some(case.model.to_string()),
+                            ..Default::default()
+                        });
                     }
                     _ => {}
                 }
