@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::config::catalog::{find_transcribe_model, TranscribeModel, TRANSCRIBE_MODELS};
+use crate::config::catalog::{
+    find_transcribe_model, transcribe_language, TranscribeModel, TRANSCRIBE_MODELS,
+};
 use crate::hotkey;
 use crate::ipc::validate_language_override;
 use crate::llm;
@@ -1269,27 +1271,46 @@ impl LocalTranscribeConfig {
             entry: Some(entry),
         })
     }
+
+    /// Why `model` names no file at all: it is set, and neither a catalog
+    /// id nor a full path. `None` when it is unset or names one.
+    fn model_refusal(&self) -> Option<String> {
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())?;
+        if find_transcribe_model(model).is_some() || transcribe_model_path(model).is_some() {
+            return None;
+        }
+        let ids: Vec<&str> = TRANSCRIBE_MODELS.iter().map(|m| m.id).collect();
+        Some(format!(
+            "[local-transcribe] model = \"{model}\" is neither a catalog model nor a full path. \
+             Use one of {}, or the full path of a .gguf file (from / or ~/).",
+            ids.join(", ")
+        ))
+    }
 }
 
 /// The catalog model `[local-transcribe]` runs when `model` is unset, and
 /// the one `whisrs setup` writes, for `language` (`[general] language`):
 /// Parakeet Unified for English, Cohere Transcribe 2 Nano for `auto` (it
 /// detects the language), else the first of Nano and Parakeet TDT v3 that
-/// lists it. A tag (`pt-BR`) counts as its primary subtag. `None` when
-/// neither lists it: that language needs `local-whisper`.
+/// lists it. A tag (`pt-BR`) counts as its primary subtag
+/// ([`transcribe_language`]). `None` when neither lists it: that language
+/// needs `local-whisper`.
 pub fn default_transcribe_model(language: &str) -> Option<&'static TranscribeModel> {
-    let language = language.trim();
-    if language.is_empty() || language.eq_ignore_ascii_case("auto") {
+    let Some(language) = transcribe_language(language) else {
         return find_transcribe_model("cohere-2-nano");
-    }
+    };
     let english = find_transcribe_model("parakeet-unified-en")?;
-    if english.lists_language(language) {
+    if english.lists_language(&language) {
         return Some(english);
     }
     ["cohere-2-nano", "parakeet-v3"]
         .into_iter()
         .filter_map(find_transcribe_model)
-        .find(|model| model.lists_language(language))
+        .find(|model| model.lists_language(&language))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2258,19 +2279,10 @@ fn transcribe_model_path(model: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-/// Whether `[general] language` leaves the language to the model.
-fn is_auto_language(language: &str) -> bool {
-    let language = language.trim();
-    language.is_empty() || language.eq_ignore_ascii_case("auto")
-}
-
 /// The catalog models that list `language`, in picker order; with
 /// `vocabulary`, only those that take `[general] vocabulary` too. None for
 /// `auto`.
 fn transcribe_models_taking(language: &str, vocabulary: bool) -> Vec<&'static str> {
-    if is_auto_language(language) {
-        return Vec::new();
-    }
     TRANSCRIBE_MODELS
         .iter()
         .filter(|m| (m.vocabulary || !vocabulary) && m.lists_language(language))
@@ -3290,12 +3302,21 @@ impl Config {
                 (!std::path::Path::new(&model_path).exists())
                     .then_some("a whisper model file (run 'whisrs setup' to download one)")
             }
-            "local-transcribe" => match self.local_transcribe_model() {
-                Some(file) => (!file.path.exists()).then_some(
-                    "a local-transcribe model file (run 'whisrs setup' to download one)",
-                ),
-                None => Some("a [local-transcribe] model that takes [general] language"),
-            },
+            "local-transcribe" => {
+                let section = self.local_transcribe.clone().unwrap_or_default();
+                if let Some(why) = section.model_refusal() {
+                    return Some(format!(
+                        "[recording] backend = \"{backend}\" cannot transcribe: {why} Recordings \
+                         will capture audio but fail to transcribe until it is set."
+                    ));
+                }
+                match self.local_transcribe_model() {
+                    Some(file) => (!file.path.exists()).then_some(
+                        "a local-transcribe model file (run 'whisrs setup' to download one)",
+                    ),
+                    None => Some("a [local-transcribe] model that takes [general] language"),
+                }
+            }
             _ => None,
         }?;
         Some(format!(
@@ -3374,20 +3395,8 @@ impl Config {
     /// not there, as for local-whisper: `whisrs setup` downloads it.
     fn validate_local_transcribe(&self) -> Result<Option<ConfigWarning>, WhisrsError> {
         let section = self.local_transcribe.clone().unwrap_or_default();
-        let model = section
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty());
-        if let Some(model) = model {
-            if find_transcribe_model(model).is_none() && transcribe_model_path(model).is_none() {
-                let ids: Vec<&str> = TRANSCRIBE_MODELS.iter().map(|m| m.id).collect();
-                return Err(WhisrsError::Config(format!(
-                    "[local-transcribe] model = \"{model}\" is neither a catalog model nor a \
-                     full path. Use one of {}, or the full path of a .gguf file (from / or ~/).",
-                    ids.join(", ")
-                )));
-            }
+        if let Some(why) = section.model_refusal() {
+            return Err(WhisrsError::Config(why));
         }
         if section.device == TranscribeDevice::Gpu && !GPU_BUILD {
             return Err(WhisrsError::Config(
@@ -3406,7 +3415,7 @@ impl Config {
             )));
         };
         if let Some(entry) = file.entry {
-            if !is_auto_language(language) && !entry.lists_language(language) {
+            if transcribe_language(language).is_some() && !entry.lists_language(language) {
                 let takers = transcribe_models_taking(language, false);
                 let way_out = if takers.is_empty() {
                     "No catalog model takes it: use backend = \"local-whisper\" for this \
@@ -6399,6 +6408,12 @@ mod tests {
                     None,
                     "tr",
                     "a [local-transcribe] model that takes [general] language",
+                ),
+                (
+                    "local-transcribe",
+                    Some("models/own.gguf"),
+                    "en",
+                    "model = \"models/own.gguf\" is neither a catalog model nor a full path",
                 ),
             ] {
                 let mut config = validatable_config("groq");

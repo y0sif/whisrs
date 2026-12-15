@@ -17,6 +17,12 @@
 //!   A model without timestamps runs each phrase alone instead, one line per
 //!   phrase.
 //! - Every run is padded to at least a second of audio.
+//! - A run asks for `[general] language` by its primary subtag, lowercased
+//!   (`pt-BR` is `pt`; [`transcribe_language`]): the engine compares codes
+//!   exactly. `auto` asks for none.
+//! - A stream readies the engine as it starts ([`Engine::warm`]): the model
+//!   loads while the user speaks, and a worker that died since the last
+//!   job is replaced then, not at the first phrase.
 //! - `[general] vocabulary` goes to a model that takes vocabulary, the
 //!   prompt only to one that takes a context prompt
 //!   ([`Capabilities::context_prompt`]); [`sends_prompt`] answers from the
@@ -36,6 +42,7 @@ use tracing::{debug, warn};
 use super::engine::{Engine, EngineError, Priority};
 use super::protocol::{self, Capabilities, Device, FailKind, Run, Timestamps};
 use crate::audio::AudioChunk;
+use crate::config::catalog::transcribe_language;
 use crate::config::types::{TranscribeDevice, TranscribeModelFile};
 use crate::transcription::phrase_split::{
     batch_windows, capped_phrases, decapitalize_first, decode_windows, i16_to_f32,
@@ -160,11 +167,11 @@ fn fits_one_run(samples: usize, caps: &Capabilities) -> bool {
         && (caps.long_form || samples_to_ms(samples as u64) <= caps.max_audio_ms.min(window_ms))
 }
 
-/// The run a request asks for, with `timestamps`: the language unless it
-/// is `auto` (or unset), the vocabulary to a model that takes it, the
-/// prompt to one that takes a context prompt.
+/// The run a request asks for, with `timestamps`: the language as
+/// [`transcribe_language`] reads it (none for `auto` or unset), the
+/// vocabulary to a model that takes it, the prompt to one that takes a
+/// context prompt.
 fn run_for(config: &TranscriptionConfig, caps: &Capabilities, timestamps: Timestamps) -> Run {
-    let language = config.language.trim();
     let vocabulary = if caps.vocabulary {
         config
             .keyterms
@@ -177,8 +184,7 @@ fn run_for(config: &TranscriptionConfig, caps: &Capabilities, timestamps: Timest
         Vec::new()
     };
     Run {
-        language: (!language.is_empty() && !language.eq_ignore_ascii_case("auto"))
-            .then(|| language.to_string()),
+        language: transcribe_language(&config.language),
         timestamps,
         vocabulary,
         prompt: prompt_sent(config, caps).map(str::to_string),
@@ -347,10 +353,9 @@ impl TranscriptionBackend for LocalTranscribeBackend {
         config: &TranscriptionConfig,
     ) -> anyhow::Result<()> {
         let engine = self.engine_for(config)?;
-        // Load while the user speaks, if the daemon's warm-up did not.
-        if engine.loaded_caps().is_none() {
-            engine.warm();
-        }
+        // Ready the engine while the user speaks: nothing to do when its
+        // worker runs with the model loaded.
+        engine.warm();
         // The close profile: one user near the mic, so a TV under them is
         // not typed.
         let mut splitter = PhraseSplitter::new(
@@ -569,10 +574,11 @@ mod tests {
         }
     }
 
-    /// A run carries what the model takes: the language unless it is auto
-    /// or unset, the vocabulary to a model that takes it, the prompt to one
-    /// that takes a context prompt. What comes back keeps the text decoded
-    /// before a length or repetition stop, and fails on anything else.
+    /// A run carries what the model takes: the language's primary subtag
+    /// unless it is auto or unset, the vocabulary to a model that takes it,
+    /// the prompt to one that takes a context prompt. What comes back keeps
+    /// the text decoded before a length or repetition stop, and fails on
+    /// anything else.
     #[test]
     fn a_run_carries_what_the_model_takes_and_keeps_a_stopped_decode() {
         let config = |language: &str| TranscriptionConfig {
@@ -589,6 +595,8 @@ mod tests {
         // run's language)
         let rows = [
             ("a language", "de", false, false, Some("de")),
+            ("a region tag", "pt-BR", false, false, Some("pt")),
+            ("a tag in any case", "PT_br", false, false, Some("pt")),
             ("auto", "AUTO", true, false, None),
             ("unset", " ", false, true, None),
             ("both taken", "en", true, true, Some("en")),

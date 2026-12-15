@@ -170,7 +170,7 @@ tr '\0' '\n' < /proc/$(pgrep -x whisrsd)/environ | grep -E 'WAYLAND|DISPLAY|DBUS
 
 ## Model download fails
 
-If the download in `whisrs setup` fails, fetch the file yourself into `~/.local/share/whisrs/models/`. For `local-whisper`, that is <https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin> (or another `ggml-*.bin`), named in `[local-whisper] model_path`. For `local-transcribe`, set `[local-transcribe] model` to the path of the `.gguf` file you fetched; a path is not checked against a sha256.
+If the download in `whisrs setup` fails, fetch the file yourself into `~/.local/share/whisrs/models/`. For `local-whisper`, that is <https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin> (or another `ggml-*.bin`), named in `[local-whisper] model_path`. For `local-transcribe`, set `[local-transcribe] model` to the full path of the `.gguf` file you fetched (from `/` or `~/`: a relative path is refused); a path is not checked against a sha256.
 
 ## local-transcribe errors
 
@@ -181,7 +181,7 @@ If the download in `whisrs setup` fails, fetch the file yourself into `~/.local/
 - **"no local-transcribe model at ..."**: the model file is missing. Run `whisrs setup` to download it, or set `[local-transcribe] model`.
 - **"no local-transcribe model for language ..."**: no catalog model lists `[general] language`, or `model` is neither a catalog model nor a full path. Set `[local-transcribe] model`, or use `local-whisper`.
 - **"whisrs-engine cannot load the model ... built without a GPU backend"**: `device = "gpu"` on a build without a GPU backend. Set `device = "auto"`, or install a [GPU build](gpu-acceleration.md).
-- **"whisrs-engine stopped (...); the next transcription restarts it"**: the worker crashed or hung, and the message quotes its last log lines. Only the job it was on fails (a dictation keeps the text it typed before; `whisrs recording retry` redoes a recording), and the next one starts a new worker.
+- **"whisrs-engine stopped (...); the next transcription restarts it"**: the worker crashed or hung during a transcription, and the message quotes its last warnings and errors (the daemon log has every line). Only the job it was on fails (a dictation keeps the text it typed before; `whisrs recording retry` redoes a recording), and the next one starts a new worker. A worker that stops between transcriptions, killed for memory say, fails nothing: the next dictation starts a new one.
 
 The daemon log (`journalctl --user -u whisrs`) says more. At startup, a `config:` line flags a model that does not take `[general] language`, `device = "gpu"` on a build without a GPU backend, or a missing model file. The engine's own lines follow, including the model it loaded and the device it runs on.
 

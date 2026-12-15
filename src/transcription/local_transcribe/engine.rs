@@ -9,14 +9,22 @@
 //!   gets SIGKILL when the thread that started it ends, and the supervisor
 //!   lives as long as the handle (an async caller's blocking thread may
 //!   not).
-//! - A job starts the worker when none runs (at most once per job), loads
-//!   the model when none is loaded, then runs. A load the engine refuses (no
-//!   file, a file it cannot load) fails that job with
-//!   [`EngineError::Load`], and the next job tries again.
-//! - A worker that dies, closes its output, garbles a reply or does not
-//!   answer within [`run_timeout`] fails the job it was serving with
-//!   [`EngineError::Crashed`], which quotes how it ended and its last log
-//!   lines; it is killed and reaped, and the next job starts a new one.
+//! - A job starts the worker when none runs, loads the model when none is
+//!   loaded, then runs. A load the engine refuses (no file, a file it cannot
+//!   load) fails that job with [`EngineError::Load`], and the next job tries
+//!   again.
+//! - A job fails with [`EngineError::Crashed`] only when the worker dies,
+//!   closes its output, garbles a reply or does not answer within
+//!   [`run_timeout`] after the job's request (a load, or a transcription)
+//!   went out whole. The error quotes how the worker ended and its last
+//!   warnings and errors; it is killed and reaped, and the next job starts
+//!   a new one.
+//! - A worker found gone before that costs no job: one that exited while
+//!   idle (checked as each job starts, which reaps it), or whose stdin
+//!   broke while the job's request was being written. It is reaped, how it
+//!   ended is logged, and the job runs on a new worker. Once per job: a job
+//!   that finds its new worker gone too fails with [`EngineError::Crashed`],
+//!   so an engine that dies at every start does not loop.
 //! - A request refused before a byte of it went out (it does not encode,
 //!   or is past its frame's cap) fails only its job: the worker stays.
 //! - A job whose caller stopped waiting before it started is skipped.
@@ -84,7 +92,7 @@ pub enum EngineError {
         partial: Option<Box<Transcript>>,
     },
     /// The worker died or hung during the job: `status` is how it ended,
-    /// `stderr` its last log lines. The next job starts a new one.
+    /// `stderr` its last warnings and errors. The next job starts a new one.
     #[error(
         "whisrs-engine stopped ({status}); the next transcription restarts it{}",
         worker::quote_tail(.stderr)
@@ -191,9 +199,9 @@ impl Engine {
         }
     }
 
-    /// Start the worker and load the model now, without waiting, so the
-    /// first dictation does not pay for it. A failure is logged, and the
-    /// first job meets it again.
+    /// Ready the worker now, without waiting: start it (replacing one found
+    /// gone) and load the model, so the next job does not pay for it. A
+    /// failure is logged, and the next job meets it again.
     pub fn warm(&self) {
         self.enqueue(Priority::Live, Work::Load, None);
     }
@@ -346,10 +354,13 @@ struct Slot {
     worker: Option<Worker>,
     loaded: bool,
     next_id: u64,
+    /// The job being served replaced a worker it found gone.
+    replaced: bool,
 }
 
 impl Slot {
     fn serve(&mut self, shared: &Shared, work: Work) -> Result<Done, EngineError> {
+        self.replaced = false;
         let (samples, run) = match work {
             Work::Load => return self.ready(shared).map(Done::Loaded),
             Work::Transcribe { samples, run } => (samples, run),
@@ -367,7 +378,6 @@ impl Slot {
                 partial: None,
             });
         }
-        self.ready(shared)?;
         self.next_id += 1;
         let id = self.next_id;
         let request = Request::Transcribe {
@@ -375,22 +385,23 @@ impl Slot {
             samples: samples.len() as u32,
             run,
         };
-        let Some(worker) = self.worker.as_mut() else {
-            unreachable!("ready() leaves a worker");
+        let worker = loop {
+            self.ready(shared)?;
+            let Some(worker) = self.worker.as_mut() else {
+                unreachable!("ready() leaves a worker");
+            };
+            match worker.send(&request, Some(&samples)) {
+                Ok(()) => break worker,
+                Err(SendError::Refused(why)) => {
+                    return Err(EngineError::Failed {
+                        kind: FailKind::BadRequest,
+                        message: format!("the request was not sent: {why}"),
+                        partial: None,
+                    })
+                }
+                Err(SendError::Gone(e)) => self.lost(shared, format!("it stopped reading: {e}"))?,
+            }
         };
-        match worker.send(&request, Some(&samples)) {
-            Ok(()) => {}
-            Err(SendError::Refused(why)) => {
-                return Err(EngineError::Failed {
-                    kind: FailKind::BadRequest,
-                    message: format!("the request was not sent: {why}"),
-                    partial: None,
-                })
-            }
-            Err(SendError::Gone(e)) => {
-                return Err(self.crash(shared, format!("it stopped reading: {e}")))
-            }
-        }
         let timeout = run_timeout(shared.run_floor, samples.len());
         match worker.recv(timeout) {
             Ok(Reply::Done {
@@ -412,8 +423,23 @@ impl Slot {
         }
     }
 
-    /// A worker with the model loaded: started and loaded as needed.
+    /// A worker with the model loaded: started and loaded as needed, after
+    /// replacing one found gone ([`Slot::lost`]).
     fn ready(&mut self, shared: &Shared) -> Result<Capabilities, EngineError> {
+        loop {
+            if self.worker.as_mut().is_some_and(Worker::exited) {
+                self.lost(shared, "it exited while idle".to_string())?;
+            }
+            if let Some(caps) = self.start_and_load(shared)? {
+                return Ok(caps);
+            }
+        }
+    }
+
+    /// Start the worker when none runs and load the model when it is not
+    /// loaded. `None` when the worker was found gone while the load request
+    /// was being written, and replaced: the caller tries again.
+    fn start_and_load(&mut self, shared: &Shared) -> Result<Option<Capabilities>, EngineError> {
         if self.worker.is_none() {
             let path =
                 worker::engine_path(shared.program.as_deref()).map_err(EngineError::Unavailable)?;
@@ -435,7 +461,7 @@ impl Slot {
         }
         if self.loaded {
             if let Some(caps) = lock(&shared.caps).clone() {
-                return Ok(caps);
+                return Ok(Some(caps));
             }
         }
         let load = Request::Load {
@@ -457,7 +483,8 @@ impl Slot {
                 })
             }
             Err(SendError::Gone(e)) => {
-                return Err(self.crash(shared, format!("it stopped reading: {e}")))
+                self.lost(shared, format!("it stopped reading: {e}"))?;
+                return Ok(None);
             }
         }
         match worker.recv(LOAD_TIMEOUT) {
@@ -469,7 +496,7 @@ impl Slot {
                 );
                 *lock(&shared.caps) = Some(caps.clone());
                 self.loaded = true;
-                Ok(caps)
+                Ok(Some(caps))
             }
             Ok(Reply::Failed {
                 id: None,
@@ -484,6 +511,29 @@ impl Slot {
             Ok(other) => Err(self.crash(shared, out_of_turn(&other))),
             Err(no_reply) => Err(self.crash(shared, no_reply_reason(no_reply, LOAD_TIMEOUT))),
         }
+    }
+
+    /// The worker was found gone before this job's request went out whole
+    /// (`reason`): reap it, log how it ended, and leave the slot empty for
+    /// a new one. A job replaces one worker at most: a second one gone
+    /// fails it with [`EngineError::Crashed`].
+    fn lost(&mut self, shared: &Shared, reason: String) -> Result<(), EngineError> {
+        if self.replaced {
+            return Err(self.crash(shared, reason));
+        }
+        self.replaced = true;
+        self.loaded = false;
+        shared.pid.store(0, Ordering::SeqCst);
+        if let Some(mut worker) = self.worker.take() {
+            let pid = worker.pid();
+            let (status, stderr) = worker.stop();
+            warn!(
+                "whisrs-engine (pid {pid}) was gone before this job reached it ({reason}; \
+                 {status}): starting a new one{}",
+                worker::quote_tail(&stderr)
+            );
+        }
+        Ok(())
     }
 
     /// Kill and reap the worker after `reason`, for the next job to start

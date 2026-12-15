@@ -1554,7 +1554,8 @@ impl ConfigScreen {
                     },
                     None => Outcome::say(
                         Tone::Muted,
-                        "t tests a key: it works on the api_key rows and the whisper model",
+                        "t tests a key: it works on the api_key rows and the whisper and \
+                         local-transcribe models",
                     ),
                 }
             }

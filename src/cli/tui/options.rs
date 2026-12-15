@@ -446,7 +446,7 @@ fn source_picks(from: Source, config: &Config, lists: &Lists) -> (Vec<Pick>, Loa
                 _ => &[],
             };
             let language = config.general.language.trim();
-            let auto = language.is_empty() || language.eq_ignore_ascii_case("auto");
+            let auto = catalog::transcribe_language(language).is_none();
             let mut picks: Vec<Pick> = catalog::TRANSCRIBE_MODELS
                 .iter()
                 .map(|m| {

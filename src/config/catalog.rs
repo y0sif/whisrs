@@ -529,14 +529,21 @@ impl TranscribeModel {
         )
     }
 
-    /// Whether it transcribes `language`: a code or a tag (`pt-BR`,
-    /// `pt_BR`), matched on its primary subtag, in any case.
+    /// Whether it transcribes `language`, as [`transcribe_language`] reads
+    /// it. Never for `auto`.
     pub fn lists_language(&self, language: &str) -> bool {
-        let primary = language.trim().split(['-', '_']).next().unwrap_or_default();
-        self.languages
-            .iter()
-            .any(|code| code.eq_ignore_ascii_case(primary))
+        transcribe_language(language).is_some_and(|code| self.languages.contains(&code.as_str()))
     }
+}
+
+/// The language a transcribe-cpp model is asked for, from `[general]
+/// language`: the primary subtag of a code or a tag (`pt-BR` and `PT_br`
+/// are `pt`), lowercased, since the catalog lists codes so and the engine
+/// compares them exactly. `None` for `auto` or unset: the model detects it.
+pub fn transcribe_language(language: &str) -> Option<String> {
+    let primary = language.trim().split(['-', '_']).next().unwrap_or_default();
+    (!primary.is_empty() && !primary.eq_ignore_ascii_case("auto"))
+        .then(|| primary.to_ascii_lowercase())
 }
 
 /// Cohere Transcribe 2's languages, both sizes.

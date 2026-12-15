@@ -603,6 +603,40 @@ fn a_transcribe_model_follows_the_language_and_downloads_after_it() {
     );
     assert_eq!(model(&fixture).as_deref(), Some("cohere-2-nano"));
     started(press(&mut fixture.app, "\n"), "cohere-2-nano");
+
+    // Picked on the model step, the model the language step set stays a
+    // pick: back from the microphone to the model step after `auto`,
+    // cohere-2-nano picked on purpose, then English keeps it, on disk.
+    let mut fixture = on_the_language(None);
+    answer(&mut fixture, "general.language", "auto");
+    let id = started(press(&mut fixture.app, "\n"), "cohere-2-nano");
+    let path = setup(&fixture)
+        .models
+        .join("cohere-transcribe-2.0-nano-Q8_0.gguf");
+    fixture.app.update(Msg::Download(Download::Done {
+        id,
+        result: Ok(path),
+    }));
+    assert_eq!(setup(&fixture).step, Step::Mic);
+    key(&mut fixture.app, KeyCode::Backspace);
+    key(&mut fixture.app, KeyCode::Backspace);
+    assert_eq!(setup(&fixture).step, Step::Key);
+    assert_eq!(focused(&fixture).as_deref(), Some("local-transcribe.model"));
+    press(&mut fixture.app, " ");
+    assert_eq!(setup(&fixture).mode(), Mode::Picker);
+    type_text(&mut fixture.app, "cohere-2-nano");
+    press(&mut fixture.app, "\n");
+    assert_eq!(setup(&fixture).mode(), Mode::Browse);
+    press(&mut fixture.app, "\n");
+    assert_eq!(setup(&fixture).step, Step::Language);
+    answer(&mut fixture, "general.language", "en");
+    let effects = press(&mut fixture.app, "\n");
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::Download { .. })),
+        "no download: {effects:?}"
+    );
+    assert_eq!(setup(&fixture).step, Step::Mic);
+    assert_eq!(model(&fixture).as_deref(), Some("cohere-2-nano"));
 }
 
 /// Leaving setup with a download running cancels it, and keeps the

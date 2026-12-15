@@ -13,9 +13,10 @@
 //!   anything is parsed as a [`Reply`], so an engine of another build is
 //!   refused with a message instead of a parse error.
 //! - A thread reads its stdout into a channel, so a wait for a reply can
-//!   time out; another re-emits its stderr lines through `tracing` (target
-//!   `whisrs_engine`) and keeps the last [`STDERR_TAIL`] for an error to
-//!   quote.
+//!   time out; another re-emits every stderr line through `tracing` (target
+//!   `whisrs_engine`) and keeps the last [`STDERR_TAIL`] that are not INFO
+//!   or DEBUG for an error to quote: warnings, errors, and lines with no
+//!   level, such as a C library's failed assertion.
 
 // The probe uses only the start and the close; the rest serves the engine.
 #![cfg_attr(not(feature = "local-transcribe"), allow(dead_code))]
@@ -32,8 +33,9 @@ use std::time::{Duration, Instant};
 use super::protocol::{self, Reply, Request, PROTOCOL_VERSION};
 use super::EngineHello;
 
-/// How many of the engine's last stderr lines an error quotes.
-pub(crate) const STDERR_TAIL: usize = 8;
+/// How many of the engine's last stderr lines an error quotes, INFO and
+/// DEBUG lines left out ([`quoted`]).
+pub(crate) const STDERR_TAIL: usize = 3;
 
 /// How long a new engine gets to say hello. It lists the GPUs first, which
 /// starts the GPU driver.
@@ -158,6 +160,13 @@ impl Worker {
     /// The process id.
     pub(crate) fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Whether the process has exited, reaping it if so: a worker that
+    /// cannot be asked counts as exited. [`Worker::stop`] then says how it
+    /// ended.
+    pub(crate) fn exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
     }
 
     /// Send `request`, and `pcm` after it for a transcription. The request
@@ -307,7 +316,7 @@ fn read_frames(
 }
 
 /// The engine's stderr: re-emitted line by line, the last
-/// [`STDERR_TAIL`] kept.
+/// [`STDERR_TAIL`] an error quotes kept.
 struct StderrTail {
     lines: Arc<Mutex<VecDeque<String>>>,
     /// Disconnects when the reader reaches the end of stderr.
@@ -335,6 +344,9 @@ impl StderrTail {
                         continue;
                     }
                     reemit(&line);
+                    if !quoted(&line) {
+                        continue;
+                    }
                     let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
                     if kept.len() == STDERR_TAIL {
                         kept.pop_front();
@@ -367,6 +379,12 @@ fn reemit(line: &str) {
         "INFO" => tracing::info!(target: "whisrs_engine", "{message}"),
         _ => tracing::info!(target: "whisrs_engine", "{line}"),
     }
+}
+
+/// Whether an error quotes the engine log line `line`: every line but
+/// INFO and DEBUG ones, which tell how a run went, not why it failed.
+fn quoted(line: &str) -> bool {
+    !matches!(line.split_once(' '), Some(("INFO" | "DEBUG", _)))
 }
 
 /// How a reaped process ended, as a person reads it.

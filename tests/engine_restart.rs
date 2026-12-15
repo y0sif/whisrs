@@ -83,11 +83,19 @@ fn wait_dead(pid: u32) {
     panic!("process {pid} did not die");
 }
 
-/// A worker killed with SIGKILL fails the one job that finds it dead, with
-/// how it ended; the job after starts a new worker. A worker that dies
-/// after logging has its last lines quoted; one that never answers a run
-/// is killed once the run's wait is over. A request refused before it is
-/// sent costs only its job.
+/// Kill `pid` with SIGKILL and wait until it has died.
+fn kill(pid: u32) {
+    // SAFETY: kill takes a pid and a signal number.
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    wait_dead(pid);
+}
+
+/// A worker that died while idle costs no job: the next one reaps it and
+/// runs on a new worker. A worker that dies during a job fails that job
+/// with how it ended and its last warnings and errors, and the job after
+/// starts a new worker; one that never answers a run is killed once the
+/// run's wait is over. A request refused before it is sent costs only its
+/// job.
 #[tokio::test]
 async fn a_dead_engine_fails_one_job_and_the_next_restarts_it() {
     let _serial = SERIAL.lock().await;
@@ -101,26 +109,54 @@ async fn a_dead_engine_fails_one_job_and_the_next_restarts_it() {
         .worker_pid()
         .expect("the worker outlives a failed load");
 
-    // SAFETY: kill takes a pid and a signal number.
-    assert_eq!(unsafe { libc::kill(first as i32, libc::SIGKILL) }, 0);
-    wait_dead(first);
-    let err = one_second(&engine).await.unwrap_err();
-    match &err {
-        EngineError::Crashed { status, .. } => {
-            assert!(status.contains("SIGKILL"), "{err}")
-        }
-        other => panic!("not a crash: {other:?}"),
-    }
-    assert_eq!(engine.worker_pid(), None, "the dead worker is reaped");
-
+    // Killed while idle: the next job runs on a new worker.
+    kill(first);
     assert_model_missing(&one_second(&engine).await.unwrap_err());
     let second = engine.worker_pid().expect("a new worker");
     assert_ne!(second, first);
 
+    // Loads and answers transcription n on its n-th start; each start
+    // appends its pid. Killed while idle with its model loaded, the next
+    // job loads it on a new worker and runs.
+    let loaded = r#"{"event":"loaded","caps":{"arch":"fake","languages":[],"timestamps":"none","vocabulary":false,"context_prompt":false,"initial_prompt":false,"long_form":false,"language_detect":false,"max_audio_ms":30000},"device":"cpu"}"#;
+    let done = |id: u32| {
+        frame(&format!(
+            r#"{{"event":"done","id":{id},"transcript":{{"text":"yes","language":null,"segments":[],"words":[]}}}}"#
+        ))
+    };
+    let answered = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-engine-answers.pids");
+    let _ = std::fs::remove_file(&answered);
+    let answers = fake_engine(
+        "answers",
+        PROTOCOL_VERSION,
+        &format!(
+            "echo $$ >>'{pids}'\n{}\ncase $(($(wc -l <'{pids}'))) in\n1) {} ;;\n2) {} ;;\nesac\nexec cat 3>&1 >/dev/null",
+            frame(loaded),
+            done(1),
+            done(2),
+            pids = answered.display(),
+        ),
+    );
+    let engine = Engine::new(Some(answers), missing_model(), Device::Cpu);
+    assert_eq!(
+        one_second(&engine).await.expect("the first job").text,
+        "yes"
+    );
+    let first = engine.worker_pid().expect("the worker runs");
+    kill(first);
+    let after = one_second(&engine).await;
+    assert_eq!(after.expect("the job after an idle death").text, "yes");
+    assert_ne!(engine.worker_pid(), Some(first), "a new worker");
+    let pids = std::fs::read_to_string(&answered).unwrap();
+    assert_eq!(pids.lines().count(), 2, "one new worker: {pids}");
+
+    // Dies during the load, logging an error and then a DEBUG line: the
+    // crash quotes the error only.
     let dies = fake_engine(
         "dies",
         PROTOCOL_VERSION,
-        "head -c 4 >/dev/null\necho 'ERROR the GPU fell over' >&2\nexit 3",
+        "head -c 4 >/dev/null\necho 'ERROR the GPU fell over' >&2\n\
+         echo 'DEBUG decoder: 12 ms' >&2\nexit 3",
     );
     let engine = Engine::new(Some(dies), missing_model(), Device::Cpu);
     let err = one_second(&engine).await.unwrap_err();
@@ -135,12 +171,12 @@ async fn a_dead_engine_fails_one_job_and_the_next_restarts_it() {
         err.to_string().ends_with("ERROR the GPU fell over"),
         "{err}"
     );
+    assert!(!err.to_string().contains("DEBUG"), "{err}");
 
     // Loads, then reads every request and answers none, its stdout held
     // open on fd 3; each start appends its pid.
     let spawned = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-engine-hangs.pids");
     let _ = std::fs::remove_file(&spawned);
-    let loaded = r#"{"event":"loaded","caps":{"arch":"fake","languages":[],"timestamps":"none","vocabulary":false,"context_prompt":false,"initial_prompt":false,"long_form":false,"language_detect":false,"max_audio_ms":30000},"device":"cpu"}"#;
     let hangs = fake_engine(
         "hangs",
         PROTOCOL_VERSION,

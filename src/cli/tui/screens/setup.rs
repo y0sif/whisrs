@@ -372,7 +372,8 @@ pub struct Setup {
     /// Into [`catalog::WHISPER_MODELS`].
     model: usize,
     /// The local-transcribe model the language step set because none was
-    /// picked: another language then sets its own.
+    /// picked: another language then sets its own. Cleared once the model
+    /// row is answered on its step, even with that same model.
     transcribe_default: Option<&'static str>,
     /// The whisper model picker.
     picker: Option<Picker>,
@@ -943,10 +944,7 @@ impl Setup {
                 });
         };
         let model = catalog::find_transcribe_model(picked)?;
-        if language.is_empty()
-            || language.eq_ignore_ascii_case("auto")
-            || model.lists_language(&language)
-        {
+        if catalog::transcribe_language(&language).is_none() || model.lists_language(&language) {
             return None;
         }
         let takers: Vec<&str> = catalog::TRANSCRIBE_MODELS
@@ -1040,12 +1038,23 @@ impl Setup {
     /// comes or goes with a value (the sidecar's URL, recording's key)
     /// does.
     fn editor_key(&mut self, action: Action) -> Reply {
+        // The model row's picker or input, open on its step: Enter answers
+        // it, even with the model the language step set.
+        let answering_model = self.transcribe_step()
+            && self.editor.mode() != Mode::Browse
+            && self
+                .editor
+                .focused()
+                .is_some_and(|(_, path)| path == "local-transcribe.model");
         let device = self.editor.form.config().audio.device.clone();
         let sidecar_url = self.sidecar_url();
         let sidecar_key = self.sidecar_key();
         let on_openrouter = self.mode_on_openrouter();
         let outcome = self.editor.key(action);
         let changed = outcome.flash.is_some();
+        if answering_model && action == Action::Enter && self.editor.mode() == Mode::Browse {
+            self.transcribe_default = None;
+        }
         let mut reply = Reply::from_outcome(outcome);
         if changed {
             if matches!(self.step, Step::Key | Step::Command) {

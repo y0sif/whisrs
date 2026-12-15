@@ -129,9 +129,9 @@ Parakeet and Cohere Transcribe models (transcribe.cpp) on this machine, run in
 .BR whisrs\-engine ,
 a worker process the daemon starts from its own folder, else from
 .BR PATH .
-Fully offline. Streaming, phrase by phrase. When the worker crashes or hangs,
-the job it was on fails with a notification and the next one starts a new
-worker. The
+Fully offline. Streaming, phrase by phrase. When the worker crashes or hangs
+during a job, that job fails with a notification and the next one starts a new
+worker; a worker that stopped between jobs is replaced without failing one. The
 .B local\-transcribe
 build feature (on by default) builds the engine; the minimal build has none.
 .TP
