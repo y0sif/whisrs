@@ -1,162 +1,133 @@
-//! PILOT `whisrs-engine`: the transcribe-cpp worker. Must never `use whisrs::`
-//! (the lib links whisper-rs; two static ggml copies in one process collide).
+//! `whisrs-engine`: the worker that runs `local-transcribe` models
+//! (transcribe-cpp) for whisrsd.
 //!
-//! whisrs-engine <model> <wav> [cpu|vulkan|auto] [--words]
+//! whisrsd spawns it and speaks the worker protocol
+//! (`src/transcription/local_transcribe/protocol.rs`) over its stdin and
+//! stdout. `main` sets up the pipes and serves requests one at a time, in
+//! order; [`wire`] owns the pipes, [`asr`] the model, [`log`] the stderr
+//! lines.
+//!
+//! # Invariants
+//!
+//! - The engine never uses the whisrs lib: the lib links whisper-rs, and two
+//!   static ggml copies cannot share a process. The protocol is the one file
+//!   both compile; it comes in here by `#[path]`.
+//! - stdout carries frames only. At startup fd 1 is copied to a private fd
+//!   the protocol writes to, and fd 1 is pointed at stderr, so a stray
+//!   `printf` in native code lands in the log instead of inside a frame.
+//! - stderr carries `LEVEL message` lines ([`log`]), the native library's
+//!   own messages included. whisrsd re-emits them.
+//! - [`Reply::Hello`] goes out first, unprompted.
+//! - Every request gets exactly one reply, a refused one too.
+//! - When stdin closes, whisrsd is gone: the reader thread ends the process
+//!   at once, even in the middle of a run. [`protocol::Request::Shutdown`]
+//!   ends it too.
+//!
+//! `whisrs-engine --version` prints the version; no other argument is taken.
 
-// The whole protocol, both sides: this pilot uses only the version yet.
+// whisrsd's half of the protocol (writing PCM, the version check) goes unused
+// here.
 #[allow(dead_code)]
 #[path = "../transcription/local_transcribe/protocol.rs"]
 mod protocol;
 
-/// One transcription from the command line.
-#[derive(Debug)]
-struct TranscribeRequest {
-    model: String,
-    wav: String,
-    device: String,
-    word_timestamps: bool,
-}
+mod asr;
+mod log;
+mod wire;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::io::{self, Write};
 
-use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, SessionOptions, TimestampKind};
+use protocol::{FailKind, Reply};
+use wire::Incoming;
 
-/// This process's GPU buffer memory (i915/xe GEM, from DRM fdinfo), in MB.
-fn drm_total_mb() -> u64 {
-    let mut kib = 0u64;
-    if let Ok(rd) = std::fs::read_dir("/proc/self/fdinfo") {
-        for e in rd.flatten() {
-            let Ok(s) = std::fs::read_to_string(e.path()) else {
-                continue;
-            };
-            if !s.contains("drm-driver") {
-                continue;
-            }
-            for l in s.lines().filter(|l| l.starts_with("drm-total-")) {
-                let mut it = l.split_whitespace().skip(1);
-                let v: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-                kib += match it.next() {
-                    Some("KiB") => v,
-                    Some("MiB") => v * 1024,
-                    _ => v / 1024,
-                };
-            }
+const USAGE: &str = "usage: whisrs-engine [--version]
+
+whisrsd runs this worker for the local-transcribe backend and talks to it over
+stdin and stdout. It is not meant to be run by hand.";
+
+fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => {}
+        [flag] if flag == "--version" => {
+            println!("whisrs-engine {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
         }
     }
-    kib / 1024
-}
 
-fn vm_hwm_mb() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmHWM:"))
-                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
-        })
-        .unwrap_or(0)
-        / 1024
-}
+    let mut out = wire::take_stdout();
+    log::route_native();
+    send(&mut out, &asr::hello());
 
-fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
-        eprintln!("usage: whisrs-engine <model> <wav> [cpu|vulkan|auto] [--words]");
-        std::process::exit(2);
-    }
-    let req = TranscribeRequest {
-        model: args[1].clone(),
-        wav: args[2].clone(),
-        device: args.get(3).cloned().unwrap_or_else(|| "auto".into()),
-        word_timestamps: args.iter().any(|a| a == "--words"),
-    };
-    eprintln!("protocol v{} {:?}", protocol::PROTOCOL_VERSION, req);
-
-    // GPU memory sampler (peak over the whole run).
-    let peak = Arc::new(AtomicU64::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
-    let (p, s) = (peak.clone(), stop.clone());
-    let sampler = std::thread::spawn(move || {
-        while !s.load(Ordering::Relaxed) {
-            p.fetch_max(drm_total_mb(), Ordering::Relaxed);
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    });
-
-    let mut reader = hound::WavReader::open(&req.wav)?;
-    anyhow::ensure!(
-        reader.spec().sample_rate == 16_000 && reader.spec().channels == 1,
-        "need 16 kHz mono"
-    );
-    let pcm: Vec<f32> = reader
-        .samples::<i16>()
-        .map(|s| s.map(|v| v as f32 / 32768.0))
-        .collect::<Result<_, _>>()?;
-
-    let backend = match req.device.as_str() {
-        "cpu" => Backend::Cpu,
-        "vulkan" => Backend::Vulkan,
-        _ => Backend::Auto,
-    };
-    let t = Instant::now();
-    let model = Model::load_with(
-        &req.model,
-        &ModelOptions {
-            backend,
-            ..Default::default()
-        },
-    )?;
-    let mut session = model.session_with(&SessionOptions {
-        n_threads: 4,
-        ..Default::default()
-    })?;
-    let load_s = t.elapsed().as_secs_f64();
-    let caps = model.capabilities()?;
-
-    let t = Instant::now();
-    let r = session.run(
-        &pcm,
-        &RunOptions {
-            language: caps
-                .languages
-                .iter()
-                .any(|l| l == "en")
-                .then(|| "en".to_string()),
-            timestamps: if req.word_timestamps {
-                TimestampKind::Word
-            } else {
-                TimestampKind::None
+    let mut loaded: Option<asr::Loaded> = None;
+    for incoming in wire::spawn_reader() {
+        let reply = match incoming {
+            Incoming::Load {
+                model,
+                device,
+                threads,
+            } => {
+                // Free the old model first: two at once may not fit.
+                loaded = None;
+                match asr::load(&model, device, threads) {
+                    Ok(model) => {
+                        let reply = Reply::Loaded {
+                            caps: model.caps.clone(),
+                            device: model.device.clone(),
+                        };
+                        loaded = Some(model);
+                        reply
+                    }
+                    Err(failure) => failure.reply(None),
+                }
+            }
+            Incoming::Transcribe { id, run, pcm } => match loaded.as_mut() {
+                Some(model) => match model.transcribe(&run, &pcm) {
+                    Ok(transcript) => Reply::Done { id, transcript },
+                    Err(failure) => failure.reply(Some(id)),
+                },
+                None => {
+                    asr::Failure::new(FailKind::NotLoaded, "no model is loaded: send load first")
+                        .reply(Some(id))
+                }
             },
-            ..Default::default()
-        },
-    );
-    let run_s = t.elapsed().as_secs_f64();
-    stop.store(true, Ordering::Relaxed);
-    let _ = sampler.join();
+            Incoming::Bad { id, message } => {
+                asr::Failure::new(FailKind::BadRequest, message).reply(id)
+            }
+            Incoming::Shutdown => wire::exit_now(0),
+        };
+        send(&mut out, &reply);
+    }
+    log::error("the stdin reader stopped");
+    wire::exit_now(1);
+}
 
-    let audio_s = pcm.len() as f64 / 16_000.0;
-    match r {
-        Ok(tr) => {
-            println!("{}", tr.text.trim());
-            eprintln!(
-                "arch={} backend={} audio={audio_s:.1}s load={load_s:.2}s run={run_s:.2}s xrt={:.1} words={} segments={} last_word_end_ms={} max_audio_ms={} vm_hwm_mb={} gpu_peak_mb={}",
-                model.arch(),
-                model.backend(),
-                audio_s / run_s,
-                tr.words.len(),
-                tr.segments.len(),
-                tr.words.last().map_or(0, |w| w.t1_ms),
-                caps.max_audio_ms,
-                vm_hwm_mb(),
-                peak.load(Ordering::Relaxed),
+/// Write one reply. One over the frame cap (nothing of it was written) is
+/// answered by a small failure instead, so the request still gets its reply.
+/// A pipe that no longer takes writes means whisrsd is gone: the engine ends.
+fn send(out: &mut impl Write, reply: &Reply) {
+    match protocol::write_json(out, reply) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            let id = match reply {
+                Reply::Done { id, .. } => Some(*id),
+                Reply::Failed { id, .. } => *id,
+                Reply::Hello { .. } | Reply::Loaded { .. } => None,
+            };
+            log::error(format!("a reply did not fit in a frame: {e}"));
+            send(
+                out,
+                &asr::Failure::new(FailKind::Other, format!("the reply is too large: {e}"))
+                    .reply(id),
             );
         }
         Err(e) => {
-            eprintln!("run failed after {run_s:.2}s: {e}");
-            std::process::exit(1);
+            log::error(format!("cannot write to whisrsd: {e}"));
+            wire::exit_now(1);
         }
     }
-    Ok(())
 }
