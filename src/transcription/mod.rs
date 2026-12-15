@@ -151,9 +151,22 @@ impl RetryableHttpError {
 }
 
 /// The HTTP client of a cloud batch backend: OpenAI, Groq and Deepgram REST.
+///
+/// A connection that stops taking data is closed after
+/// [`CLOUD_STALL_TIMEOUT`] instead of reqwest's 30 s: the user waits at the
+/// keyboard for a dictation.
 pub(crate) fn cloud_client() -> reqwest::Client {
-    reqwest::Client::new()
+    reqwest::Client::builder()
+        .tcp_user_timeout(CLOUD_STALL_TIMEOUT)
+        .build()
+        .expect("the cloud HTTP client builds")
 }
+
+/// How long sent data may stay unacknowledged before a cloud connection is
+/// closed (`TCP_USER_TIMEOUT`). A link that works acknowledges within its
+/// round trip; 10 s leaves room for about six retransmissions. A server
+/// that is still working on the audio sends nothing and is not cut off.
+const CLOUD_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether an HTTP status is a transient failure ([`RetryableHttpError`]).
 pub fn is_retryable_status(status: u16) -> bool {
