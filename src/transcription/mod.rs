@@ -150,6 +150,11 @@ impl RetryableHttpError {
     }
 }
 
+/// The HTTP client of a cloud batch backend: OpenAI, Groq and Deepgram REST.
+pub(crate) fn cloud_client() -> reqwest::Client {
+    reqwest::Client::new()
+}
+
 /// Whether an HTTP status is a transient failure ([`RetryableHttpError`]).
 pub fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504 | 520..=524)

@@ -36,7 +36,7 @@ impl OpenAIRestBackend {
     /// Create a new OpenAI REST backend with the given API key.
     pub fn new(api_key: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: super::cloud_client(),
             api_key,
             url: OPENAI_TRANSCRIPTION_URL.to_string(),
         }

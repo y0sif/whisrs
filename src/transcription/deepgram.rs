@@ -421,7 +421,7 @@ pub struct DeepgramRestBackend {
 impl DeepgramRestBackend {
     pub fn new(api_key: String, format: DeepgramFormat) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: super::cloud_client(),
             api_key,
             format,
             url: rest_url(),
