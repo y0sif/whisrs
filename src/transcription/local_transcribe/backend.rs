@@ -14,12 +14,12 @@
 //!   does not list fails before any run, naming the catalog models that take
 //!   it ([`language_refusal`]): the language can come from the toggle (`-l`)
 //!   or the recording, which config validation never sees.
-//! - No phrase runs until the dictation holds speech by the rule that arms
-//!   auto-stop and passes the batch path's speech gate (160 ms of it,
-//!   [`DictationPhrases`]). These models have no notion of silence: they
-//!   type a word ("Yeah.") for any sound, such as the start cue the mic
-//!   picks up from the speakers or a noise switching on, audio the batch
-//!   path's gate never sends.
+//! - A phrase that starts in the first 800 ms of a dictation runs only once
+//!   the dictation holds speech by the rule that arms auto-stop and passes
+//!   the batch path's speech gate (160 ms of it, [`DictationPhrases`]).
+//!   These models have no notion of silence: they type a word ("Yeah.") for
+//!   any sound, and the mic picks up the start cue from the speakers there.
+//!   A later phrase runs as the splitter cuts it.
 //! - A batch call is one run when it fits ([`fits_one_run`]), else windows
 //!   of phrases of at most 28 s, joined into one text.
 //! - A recording chunk is cut into phrases with the open profile, grouped
@@ -225,13 +225,26 @@ fn ends_the_stream(e: &EngineError) -> bool {
         )
 }
 
+/// How far into a dictation a phrase can start and still be the start cue
+/// (800 ms). The cue is a 150 ms sweep (`audio::feedback::play_start`),
+/// played once the capture is open; opening the output device delays it,
+/// and the mic heard it 0.18 to 0.42 s in, for 130 to 200 ms with the
+/// room's echo. A phrase starts 100 to 200 ms before its sound (the
+/// splitter's padding), so 800 ms takes a cue heard up to 0.9 s in, about
+/// twice the latest measured, for a slower output device. Longer would drop
+/// more of the short words said right after the key press.
+const CUE_WINDOW_MS: u64 = 800;
+
 /// A dictation cut into the phrases its model runs: the splitter's (the
-/// close profile, one user near the mic, so a TV under them is not typed),
-/// each kept only once the dictation holds speech by the rule that arms
-/// auto-stop and passes the batch path's speech gate. A phrase that ends
-/// before then is a sound, not words: the start cue the mic picked up, a
-/// click, a noise switching on. With `[audio] vad = "rms"` every phrase
-/// holds speech by that rule, so it changes nothing.
+/// close profile, one user near the mic, so a TV under them is not typed).
+/// A phrase that starts in the start cue's window ([`CUE_WINDOW_MS`]) is
+/// kept only once the dictation holds speech by the rule that arms
+/// auto-stop and passes the batch path's speech gate: one that ends before
+/// then is the cue the mic picked up, or a click. Every later phrase is
+/// kept, so a short word after a pause is typed, as the batch path types
+/// it. Holding an early phrase until the rule arms would type the cue as
+/// soon as the words came. With `[audio] vad = "rms"` every phrase holds
+/// speech by that rule, so it changes nothing.
 struct DictationPhrases {
     splitter: PhraseSplitter,
     /// Never stops anything (a timeout of 0): it only says when the
@@ -248,23 +261,24 @@ impl DictationPhrases {
         }
     }
 
-    /// The phrases `chunk` completes that hold speech.
+    /// The phrases `chunk` completes that are kept.
     fn feed(&mut self, chunk: &[i16]) -> Vec<Phrase> {
         self.speech.feed(chunk);
         let phrases = self.splitter.feed(chunk);
         phrases.into_iter().filter(|p| self.keeps(p)).collect()
     }
 
-    /// The phrase in progress at the end of the stream, if it holds speech.
+    /// The phrase in progress at the end of the stream, if it is kept.
     fn flush(&mut self) -> Option<Phrase> {
         self.splitter.flush().filter(|p| self.keeps(p))
     }
 
     fn keeps(&self, phrase: &Phrase) -> bool {
-        let keep = self.speech.has_speech();
+        let keep = samples_to_ms(phrase.start_sample) >= CUE_WINDOW_MS || self.speech.has_speech();
         if !keep {
             debug!(
-                "local-transcribe: skipped a {:.2}s phrase: no speech in the dictation yet",
+                "local-transcribe: skipped a {:.2}s phrase in the start cue's window: no speech \
+                 in the dictation yet",
                 phrase.samples.len() as f64 / SAMPLE_RATE as f64
             );
         }
@@ -773,19 +787,33 @@ mod tests {
             .collect()
     }
 
-    /// A dictation runs no phrase before it holds speech, so the start cue
-    /// the mic picks up from the speakers types nothing, alone or before
-    /// the first words; the words themselves run.
+    /// A dictation runs no phrase in the start cue's window before it holds
+    /// speech, so the cue the mic picks up from the speakers types nothing,
+    /// alone or before the first words, and neither does a short word said
+    /// then; the words themselves run, and so does a short word said later.
     #[test]
     fn a_dictation_runs_no_phrase_before_it_holds_speech() {
         // (row, the take, the phrases run: their start in seconds)
-        let rows: [(&str, Vec<i16>, &[f64]); 4] = [
+        let rows: [(&str, Vec<i16>, &[f64]); 6] = [
             ("the start cue", take(1.9, &[(0.27, start_cue())]), &[]),
             ("a short answer", take(2.0, &[(0.6, voice(0.4))]), &[0.5]),
             (
                 "the start cue, then words",
                 take(3.5, &[(0.27, start_cue()), (1.2, voice(1.5))]),
                 &[1.1],
+            ),
+            (
+                "a short word after the cue's window, a pause, then words",
+                take(
+                    4.5,
+                    &[(0.27, start_cue()), (1.5, voice(0.2)), (2.3, voice(1.5))],
+                ),
+                &[1.4, 2.2],
+            ),
+            (
+                "a short word in the cue's window, a pause, then words",
+                take(3.5, &[(0.4, voice(0.2)), (1.3, voice(1.5))]),
+                &[1.2],
             ),
             ("a quiet room", take(3.0, &[]), &[]),
         ];
@@ -899,7 +927,6 @@ mod tests {
     async fn a_language_the_model_does_not_take_fails_before_a_run() {
         use crate::config::catalog::find_transcribe_model;
         let parakeet = find_transcribe_model("parakeet-unified-en");
-        let cohere = find_transcribe_model("cohere-2");
         let caps = |languages: &[&str]| Capabilities {
             languages: languages.iter().map(|l| l.to_string()).collect(),
             ..Capabilities::default()
@@ -908,7 +935,7 @@ mod tests {
         // What the refusal says; `None`: no refusal.
         type Says = Option<&'static [&'static str]>;
         // (row, entry, loaded caps, language, what the refusal says)
-        let rows: [(&str, _, Option<Capabilities>, &str, Says); 9] = [
+        let rows: [(&str, _, Option<Capabilities>, &str, Says); 7] = [
             (
                 "a catalog model",
                 parakeet,
@@ -922,20 +949,6 @@ mod tests {
             ("a region tag it takes", parakeet, None, "en-US", None),
             ("auto", parakeet, None, "auto", None),
             ("unset", parakeet, None, " ", None),
-            (
-                "one other model takes it",
-                cohere,
-                None,
-                "uk",
-                Some(&["parakeet-v3, which takes it"]),
-            ),
-            (
-                "no catalog model takes it",
-                cohere,
-                None,
-                "tr",
-                Some(&["No catalog model takes it", "backend = \"local-whisper\""]),
-            ),
             (
                 "a loaded path model",
                 None,

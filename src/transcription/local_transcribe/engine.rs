@@ -104,7 +104,7 @@ pub enum EngineError {
 impl EngineError {
     /// Whether the engine cannot transcribe anything until something
     /// changes: it is missing, crashed, or cannot load its model. A failed
-    /// run says nothing about the next one.
+    /// run is not: the backend's `ends_the_stream` says which kinds repeat.
     pub fn is_engine_down(&self) -> bool {
         !matches!(self, EngineError::Failed { .. })
     }
