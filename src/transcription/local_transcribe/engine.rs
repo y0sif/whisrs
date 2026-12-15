@@ -203,7 +203,7 @@ impl Engine {
     /// Ready the worker now, without waiting: start it (replacing one found
     /// gone) and load the model, so the next job does not pay for it. A
     /// failure is logged, and the next job meets it again. Queues nothing
-    /// while another warm-up still waits.
+    /// when the last job waiting is a warm-up.
     pub fn warm(&self) {
         self.enqueue(Priority::Live, Work::Load, None);
     }
@@ -265,10 +265,11 @@ impl Engine {
         reply: Option<oneshot::Sender<Result<Done, EngineError>>>,
     ) {
         let mut jobs = lock(&self.shared.jobs);
-        // A warm-up already waiting does this one's work: a dictation that
-        // starts again and again during a slow load queues one, not one
-        // per start ahead of its phrases.
-        if reply.is_none() && jobs.live.iter().any(|job| job.reply.is_none()) {
+        // A warm-up right behind another does nothing that one does not: a
+        // dictation that starts again and again during a slow load queues
+        // one, not one per start. A warm-up behind a live job stays, since
+        // that job may crash the worker.
+        if reply.is_none() && jobs.live.back().is_some_and(|job| job.reply.is_none()) {
             return;
         }
         if !jobs.started {
@@ -615,7 +616,7 @@ mod tests {
             (
                 "warm-ups while one waits",
                 vec![None, None, Some((Priority::Live, 1, true)), None],
-                vec![None, Some(1)],
+                vec![None, Some(1), None],
             ),
         ];
         for (row, queued, served) in rows {
