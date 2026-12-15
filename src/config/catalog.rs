@@ -517,20 +517,6 @@ pub struct TranscribeModel {
     pub languages: &'static [&'static str],
     /// Takes `[general] vocabulary`.
     pub vocabulary: bool,
-    /// The finest timestamps it gives. The engine answers with words
-    /// either way.
-    pub timestamps: TimestampUnit,
-    /// The memory it was measured to take on the CPU, in MB.
-    pub ram_cpu_mb: u32,
-    /// The memory it was measured to take on a GPU, in MB.
-    pub ram_gpu_mb: u32,
-}
-
-/// The finest timestamps a [`TranscribeModel`] gives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimestampUnit {
-    Token,
-    Word,
 }
 
 impl TranscribeModel {
@@ -543,10 +529,10 @@ impl TranscribeModel {
         )
     }
 
-    /// Whether it transcribes `language`: a code or a tag (`pt-BR`), matched
-    /// on its primary subtag, in any case.
+    /// Whether it transcribes `language`: a code or a tag (`pt-BR`,
+    /// `pt_BR`), matched on its primary subtag, in any case.
     pub fn lists_language(&self, language: &str) -> bool {
-        let primary = language.trim().split('-').next().unwrap_or_default();
+        let primary = language.trim().split(['-', '_']).next().unwrap_or_default();
         self.languages
             .iter()
             .any(|code| code.eq_ignore_ascii_case(primary))
@@ -579,9 +565,6 @@ pub const TRANSCRIBE_MODELS: &[TranscribeModel] = &[
         license: "NVIDIA Open Model License",
         languages: &["en"],
         vocabulary: true,
-        timestamps: TimestampUnit::Token,
-        ram_cpu_mb: 1217,
-        ram_gpu_mb: 854,
     },
     TranscribeModel {
         id: "cohere-2-nano",
@@ -594,9 +577,6 @@ pub const TRANSCRIBE_MODELS: &[TranscribeModel] = &[
         license: "Apache-2.0",
         languages: COHERE_TRANSCRIBE_LANGUAGES,
         vocabulary: false,
-        timestamps: TimestampUnit::Word,
-        ram_cpu_mb: 736,
-        ram_gpu_mb: 745,
     },
     TranscribeModel {
         id: "parakeet-v3",
@@ -612,9 +592,6 @@ pub const TRANSCRIBE_MODELS: &[TranscribeModel] = &[
             "lt", "mt", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk",
         ],
         vocabulary: true,
-        timestamps: TimestampUnit::Token,
-        ram_cpu_mb: 1306,
-        ram_gpu_mb: 912,
     },
     TranscribeModel {
         id: "cohere-2",
@@ -627,9 +604,6 @@ pub const TRANSCRIBE_MODELS: &[TranscribeModel] = &[
         license: "Apache-2.0",
         languages: COHERE_TRANSCRIBE_LANGUAGES,
         vocabulary: false,
-        timestamps: TimestampUnit::Word,
-        ram_cpu_mb: 1617,
-        ram_gpu_mb: 1610,
     },
 ];
 
@@ -1734,8 +1708,8 @@ mod tests {
     /// Each model catalog holds its defaults. Whisper's default model is
     /// the file the default `model_path` names. `local-transcribe` picks a
     /// model per language, and `model` resolves to a catalog file beside
-    /// the whisper models, or to a path as written. Names are distinct and
-    /// plain.
+    /// the whisper models, or to a full path, `~` expanded. Names are
+    /// distinct and plain.
     #[test]
     fn model_catalogs_hold_their_defaults() {
         let names: BTreeSet<&str> = WHISPER_MODELS.iter().map(|m| m.name).collect();
@@ -1771,6 +1745,7 @@ mod tests {
             ("", Some("cohere-2-nano")),
             ("de", Some("cohere-2-nano")),
             ("pt-BR", Some("cohere-2-nano")),
+            ("pt_BR", Some("cohere-2-nano")),
             ("ru", Some("parakeet-v3")),
             ("tr", None),
         ] {
@@ -1799,7 +1774,12 @@ mod tests {
                 Some("cohere-2"),
             ),
             (Some("/m/own.gguf"), "tr", "/m/own.gguf".into(), None),
-            (Some("cohere-3"), "en", "cohere-3".into(), None),
+            (
+                Some("~/own.gguf"),
+                "en",
+                dirs::home_dir().unwrap().join("own.gguf"),
+                None,
+            ),
         ] {
             let config = crate::LocalTranscribeConfig {
                 model: model.map(String::from),
@@ -1812,10 +1792,18 @@ mod tests {
                 "{model:?}"
             );
         }
-        assert_eq!(
-            crate::LocalTranscribeConfig::default().model_file("tr"),
-            None
-        );
+        // No catalog model for the language, a mistyped id, a relative path.
+        for (model, language) in [
+            (None, "tr"),
+            (Some("cohere-3"), "en"),
+            (Some("own.gguf"), "en"),
+        ] {
+            let config = crate::LocalTranscribeConfig {
+                model: model.map(String::from),
+                ..Default::default()
+            };
+            assert_eq!(config.model_file(language), None, "{model:?}");
+        }
     }
 
     /// Every URL offered has its model list.

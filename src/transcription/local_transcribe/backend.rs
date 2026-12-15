@@ -97,8 +97,8 @@ impl LocalTranscribeBackend {
     fn engine_for(&self, config: &TranscriptionConfig) -> anyhow::Result<&Engine> {
         self.engine.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
-                "no local-transcribe model takes language {:?}: set [local-transcribe] model, \
-                 or use local-whisper",
+                "no local-transcribe model for language {:?}: set [local-transcribe] model to a \
+                 catalog model or the full path of a .gguf file, or use local-whisper",
                 config.language
             )
         })
@@ -566,6 +566,74 @@ mod tests {
                     .map(|s| (s.start_ms, s.end_ms, s.text))
                     .collect();
             assert_eq!(placed, want, "{row}");
+        }
+    }
+
+    /// A run carries what the model takes: the language unless it is auto
+    /// or unset, the vocabulary to a model that takes it, the prompt to one
+    /// that takes a context prompt. What comes back keeps the text decoded
+    /// before a length or repetition stop, and fails on anything else.
+    #[test]
+    fn a_run_carries_what_the_model_takes_and_keeps_a_stopped_decode() {
+        let config = |language: &str| TranscriptionConfig {
+            language: language.to_string(),
+            model: String::new(),
+            prompt: Some(" Earlier text. ".to_string()),
+            keyterms: ["whisrs", "  ", " Hyprland "].map(String::from).into(),
+            diarize: false,
+            vad: Default::default(),
+            soft_voices: true,
+            upload: None,
+        };
+        // (row, language, the model takes vocabulary, a context prompt; the
+        // run's language)
+        let rows = [
+            ("a language", "de", false, false, Some("de")),
+            ("auto", "AUTO", true, false, None),
+            ("unset", " ", false, true, None),
+            ("both taken", "en", true, true, Some("en")),
+        ];
+        for (row, language, vocabulary, context_prompt, want_language) in rows {
+            let caps = Capabilities {
+                vocabulary,
+                context_prompt,
+                ..Capabilities::default()
+            };
+            let run = run_for(&config(language), &caps, Timestamps::Word);
+            assert_eq!(run.language.as_deref(), want_language, "{row}");
+            let terms: &[&str] = if vocabulary {
+                &["whisrs", "Hyprland"]
+            } else {
+                &[]
+            };
+            assert_eq!(run.vocabulary, terms, "{row}");
+            let prompt = context_prompt.then_some("Earlier text.");
+            assert_eq!(run.prompt.as_deref(), prompt, "{row}");
+            assert_eq!(run.timestamps, Timestamps::Word, "{row}");
+        }
+
+        // (row, how the run failed, whether text was decoded, whether it
+        // is kept)
+        let rows = [
+            ("truncated", FailKind::Truncated, true, true),
+            ("repetition", FailKind::Repetition, true, true),
+            ("nothing decoded", FailKind::Truncated, false, false),
+            ("another failure", FailKind::Backend, true, false),
+        ];
+        for (row, kind, decoded, kept) in rows {
+            let partial = decoded.then(|| {
+                Box::new(protocol::Transcript {
+                    text: "so far".to_string(),
+                    ..protocol::Transcript::default()
+                })
+            });
+            let salvaged = salvage(Err(EngineError::Failed {
+                kind,
+                message: "stopped".to_string(),
+                partial,
+            }));
+            let text = salvaged.ok().map(|t| t.text);
+            assert_eq!(text.as_deref(), kept.then_some("so far"), "{row}");
         }
     }
 }

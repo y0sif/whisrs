@@ -1096,7 +1096,7 @@ fn setup_nodes(ctx: &Ctx, setup: &setup::Setup) -> Vec<Node> {
     if setup.editor_rows() > 0 {
         nodes.extend(config_nodes(ctx, &setup.editor, On::Setup));
     }
-    if setup.transcribe_step() {
+    if setup.transcribe_step() || setup.transcribe_language_step() {
         nodes.extend(transcribe_file(ctx, setup));
     }
     if step == Step::Mic {
@@ -1215,6 +1215,8 @@ fn transcribe_file(ctx: &Ctx, setup: &setup::Setup) -> Vec<Node> {
                 .value(path.display().to_string())
                 .description(if have {
                     "downloaded"
+                } else if setup.transcribe_step() {
+                    "not downloaded: enter on the language step downloads it"
                 } else {
                     "not downloaded: enter downloads it, checks its sha256 and goes on"
                 }),

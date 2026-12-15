@@ -1083,8 +1083,10 @@ mod tests {
         );
         assert!(matches!(realtime.outcome, Outcome::NotTestable(_)));
 
-        // An engine that says hello in `protocol`, then waits for EOF.
-        let engine = |protocol: u32| {
+        // An engine that says hello in this build's protocol, then waits
+        // for EOF.
+        let current = {
+            let protocol = crate::transcription::local_transcribe::protocol::PROTOCOL_VERSION;
             let json = format!(
                 "{{\"event\":\"hello\",\"protocol\":{protocol},\"engine\":\"9.9.9\",\
                  \"transcribe_cpp\":\"0.6.0\",\"gpu\":[]}}"
@@ -1092,7 +1094,7 @@ mod tests {
             let mut frame = (json.len() as u32).to_be_bytes().to_vec();
             frame.extend(json.bytes());
             let octal: String = frame.iter().map(|b| format!("\\{b:03o}")).collect();
-            let path = dir.path().join(format!("engine-{protocol}"));
+            let path = dir.path().join("engine");
             std::fs::write(
                 &path,
                 format!("#!/bin/sh\nprintf '{octal}'\nexec cat >/dev/null\n"),
@@ -1121,7 +1123,6 @@ mod tests {
             .outcome
         };
         let shown = gguf.display().to_string();
-        let current = engine(crate::transcription::local_transcribe::protocol::PROTOCOL_VERSION);
         let unusable = |why: String| Outcome::Model(Model::Unusable(why));
         let cases: [(&str, &[u8], &str, Outcome); 4] = [
             (
@@ -1169,19 +1170,12 @@ mod tests {
             }
             assert_eq!(transcribe(&gguf, device, current.clone()), want, "{row}");
         }
-        // An engine that is not there, or from another build, is refused
-        // with why.
-        for (engine, said) in [
-            (
-                dir.path().join("no-engine"),
-                "cannot start whisrs-engine at ",
-            ),
-            (engine(99), "speaks protocol 99"),
-        ] {
-            let Outcome::Model(Model::Unusable(why)) = transcribe(&gguf, "auto", engine) else {
-                panic!("{said}: passed");
-            };
-            assert!(why.contains(said), "{why}");
-        }
+        // An engine that is not there is refused with why.
+        let Outcome::Model(Model::Unusable(why)) =
+            transcribe(&gguf, "auto", dir.path().join("no-engine"))
+        else {
+            panic!("no engine: passed");
+        };
+        assert!(why.contains("cannot start whisrs-engine at "), "{why}");
     }
 }

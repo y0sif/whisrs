@@ -179,7 +179,7 @@ If the download in `whisrs setup` fails, fetch the file yourself into `~/.local/
 - **"whisrs-engine was not found beside this program or on PATH"**: install `whisrs-engine` in the same folder as `whisrsd`. The full release tarballs and `cargo install --locked whisrs` include it; the `-minimal` build has none, so it has no local models.
 - **"whisrs-engine at ... speaks protocol N, this whisrsd needs M"**: the engine and the daemon come from different builds. Reinstall both from one release or one build; `whisrs-engine --version` and `whisrsd --version` should match.
 - **"no local-transcribe model at ..."**: the model file is missing. Run `whisrs setup` to download it, or set `[local-transcribe] model`.
-- **"no local-transcribe model takes language ..."**: no catalog model lists `[general] language`. Set `[local-transcribe] model`, or use `local-whisper`.
+- **"no local-transcribe model for language ..."**: no catalog model lists `[general] language`, or `model` is neither a catalog model nor a full path. Set `[local-transcribe] model`, or use `local-whisper`.
 - **"whisrs-engine cannot load the model ... built without a GPU backend"**: `device = "gpu"` on a build without a GPU backend. Set `device = "auto"`, or install a [GPU build](gpu-acceleration.md).
 - **"whisrs-engine stopped (...); the next transcription restarts it"**: the worker crashed or hung, and the message quotes its last log lines. Only the job it was on fails (a dictation keeps the text it typed before; `whisrs recording retry` redoes a recording), and the next one starts a new worker.
 

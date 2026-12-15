@@ -3,6 +3,8 @@
 //! engine answers, which proves a worker is there to answer.
 #![cfg(feature = "local-transcribe")]
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -43,6 +45,12 @@ fn assert_model_missing(err: &EngineError) {
     assert!(err.to_string().contains("no-such-model.gguf"), "{err}");
 }
 
+/// A shell line that writes `json` (under 256 bytes) as one frame.
+fn frame(json: &str) -> String {
+    assert!(json.len() < 256);
+    format!("printf '\\000\\000\\000\\{:03o}%s' '{json}'", json.len())
+}
+
 /// A stand-in engine: a shell script that says hello with `protocol`,
 /// then runs `then`.
 fn fake_engine(name: &str, protocol: u32, then: &str) -> PathBuf {
@@ -50,11 +58,7 @@ fn fake_engine(name: &str, protocol: u32, then: &str) -> PathBuf {
     let hello = format!(
         r#"{{"event":"hello","protocol":{protocol},"engine":"0.0.0","transcribe_cpp":"0.0.0","gpu":[]}}"#
     );
-    assert!(hello.len() < 256);
-    let script = format!(
-        "#!/bin/sh\nprintf '\\000\\000\\000\\{:03o}%s' '{hello}'\n{then}\n",
-        hello.len()
-    );
+    let script = format!("#!/bin/sh\n{}\n{then}\n", frame(&hello));
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fake-engine-{name}.sh"));
     std::fs::write(&path, script).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -81,7 +85,9 @@ fn wait_dead(pid: u32) {
 
 /// A worker killed with SIGKILL fails the one job that finds it dead, with
 /// how it ended; the job after starts a new worker. A worker that dies
-/// after logging has its last lines quoted.
+/// after logging has its last lines quoted; one that never answers a run
+/// is killed once the run's wait is over. A request refused before it is
+/// sent costs only its job.
 #[tokio::test]
 async fn a_dead_engine_fails_one_job_and_the_next_restarts_it() {
     let _serial = SERIAL.lock().await;
@@ -129,6 +135,59 @@ async fn a_dead_engine_fails_one_job_and_the_next_restarts_it() {
         err.to_string().ends_with("ERROR the GPU fell over"),
         "{err}"
     );
+
+    // Loads, then reads every request and answers none, its stdout held
+    // open on fd 3; each start appends its pid.
+    let spawned = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-engine-hangs.pids");
+    let _ = std::fs::remove_file(&spawned);
+    let loaded = r#"{"event":"loaded","caps":{"arch":"fake","languages":[],"timestamps":"none","vocabulary":false,"context_prompt":false,"initial_prompt":false,"long_form":false,"language_detect":false,"max_audio_ms":30000},"device":"cpu"}"#;
+    let hangs = fake_engine(
+        "hangs",
+        PROTOCOL_VERSION,
+        &format!(
+            "echo $$ >>'{}'\n{}\nexec cat 3>&1 >/dev/null",
+            spawned.display(),
+            frame(loaded)
+        ),
+    );
+    let floor = Duration::from_millis(100);
+    let engine = Engine::with_run_floor(Some(hangs), missing_model(), Device::Cpu, floor);
+    for job in 1..=2 {
+        let err = engine
+            .transcribe(Priority::Live, vec![0.0; 160], Run::default())
+            .await
+            .unwrap_err();
+        match &err {
+            EngineError::Crashed { status, .. } => {
+                assert!(status.starts_with("no answer in"), "job {job}: {err}")
+            }
+            other => panic!("job {job}: not a crash: {other:?}"),
+        }
+        assert_eq!(
+            engine.worker_pid(),
+            None,
+            "job {job}: the hung worker is reaped"
+        );
+    }
+    let pids = std::fs::read_to_string(&spawned).unwrap();
+    assert_eq!(pids.lines().count(), 2, "a new worker per job: {pids}");
+
+    // A model path that is not UTF-8 does not encode: the load fails, the
+    // worker stays.
+    let model = PathBuf::from(OsStr::from_bytes(b"/no-such-\xff.gguf"));
+    let engine = Engine::new(Some(ENGINE.into()), model, Device::Cpu);
+    let err = one_second(&engine).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::Load {
+                kind: FailKind::BadRequest,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(engine.worker_pid().is_some(), "the worker stays");
 }
 
 /// An engine that speaks another protocol is refused, by the handle and by

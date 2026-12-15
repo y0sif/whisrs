@@ -371,6 +371,9 @@ pub struct Setup {
     pub download: Option<Downloading>,
     /// Into [`catalog::WHISPER_MODELS`].
     model: usize,
+    /// The local-transcribe model the language step set because none was
+    /// picked: another language then sets its own.
+    transcribe_default: Option<&'static str>,
     /// The whisper model picker.
     picker: Option<Picker>,
     pub checks: Option<Box<Checks>>,
@@ -414,6 +417,7 @@ impl Setup {
             spin: 0,
             download: None,
             model,
+            transcribe_default: None,
             picker: None,
             checks: None,
             fixed: false,
@@ -827,62 +831,99 @@ impl Setup {
         self.step == Step::Key && self.backend() == "local-transcribe"
     }
 
+    /// The step is the language local-transcribe's model follows, where
+    /// `Enter` downloads that model.
+    pub fn transcribe_language_step(&self) -> bool {
+        self.step == Step::Language && self.backend() == "local-transcribe"
+    }
+
     /// The catalog model `[local-transcribe] model` names; `None` for a
     /// path, or none set.
     fn transcribe_model(&self) -> Option<&'static TranscribeModel> {
-        let model = self
-            .editor
+        catalog::find_transcribe_model(self.transcribe_named()?)
+    }
+
+    /// `[local-transcribe] model`, trimmed, when set.
+    fn transcribe_named(&self) -> Option<&str> {
+        self.editor
             .form
             .effective("local-transcribe.model")?
-            .as_str()?;
-        catalog::find_transcribe_model(model.trim())
+            .as_str()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
     }
 
-    /// The catalog model of local-transcribe's step that is not in the
-    /// models folder, as last listed: what `Enter` downloads.
+    /// `[local-transcribe] model` as picked on its step: not the one the
+    /// language step set because none was.
+    fn transcribe_picked(&self) -> Option<&str> {
+        self.transcribe_named()
+            .filter(|model| Some(*model) != self.transcribe_default)
+    }
+
+    /// The catalog model the language step settles on: the one picked,
+    /// else the one for the language as it is now.
+    fn transcribe_target(&self) -> Option<&'static TranscribeModel> {
+        match self.transcribe_picked() {
+            Some(picked) => catalog::find_transcribe_model(picked),
+            None => whisrs::default_transcribe_model(&self.editor.form.config().general.language),
+        }
+    }
+
+    /// The catalog model the language step downloads, not in the models
+    /// folder as last listed: what `Enter` there downloads.
     fn transcribe_missing(&self) -> Option<&'static TranscribeModel> {
-        if !self.transcribe_step() {
+        if !self.transcribe_language_step() {
             return None;
         }
-        self.transcribe_model().filter(|m| !self.has_file(m.file))
+        self.transcribe_target().filter(|m| !self.has_file(m.file))
     }
 
-    /// On local-transcribe's step, its catalog model's file in the models
-    /// folder, and whether it is there, as last listed.
+    /// local-transcribe's catalog model file in the models folder, and
+    /// whether it is there, as last listed: on its step the one picked, on
+    /// the language step the one it settles on.
     pub fn transcribe_file(&self) -> Option<(PathBuf, bool)> {
-        if !self.transcribe_step() {
+        let m = if self.transcribe_step() {
+            self.transcribe_model()?
+        } else if self.transcribe_language_step() {
+            self.transcribe_target()?
+        } else {
             return None;
-        }
-        let m = self.transcribe_model()?;
+        };
         Some((self.models.join(m.file), self.has_file(m.file)))
     }
 
-    /// `[local-transcribe] model` unset: the catalog model for `[general]
-    /// language`, set so the write names it.
-    fn preselect_transcribe_model(&mut self) {
-        let path = "local-transcribe.model";
-        let set = self
-            .editor
-            .form
-            .effective(path)
-            .and_then(Value::as_str)
-            .is_some_and(|model| !model.trim().is_empty());
-        if set {
-            return;
+    /// `Enter` on the language step of local-transcribe: no model picked,
+    /// the language's own is set, so the write names it and a later change
+    /// of language does not switch it; a catalog model not on disk yet
+    /// downloads, and the wizard goes on once it is done.
+    fn settle_transcribe_model(&mut self) -> Reply {
+        if self.transcribe_picked().is_none() {
+            let language = self.editor.form.config().general.language.clone();
+            if let Some(model) = whisrs::default_transcribe_model(&language) {
+                let _ = self
+                    .editor
+                    .form
+                    .set("local-transcribe.model", Some(Value::from(model.id)));
+                self.transcribe_default = Some(model.id);
+            }
         }
-        let language = self.editor.form.config().general.language.clone();
-        if let Some(model) = whisrs::default_transcribe_model(&language) {
-            let _ = self.editor.form.set(path, Some(Value::from(model.id)));
+        match (self.transcribe_missing(), &self.editor.lists.models) {
+            (Some(_), Listed::NotAsked | Listed::Looking) => Reply::say(
+                Tone::Muted,
+                "looking for the models already downloaded: enter again in a moment",
+            ),
+            (Some(missing), _) => self.start_download(ModelSource::Transcribe(missing), None, true),
+            (None, _) => self.go_after(),
         }
     }
 
-    /// Why local-transcribe's catalog model cannot go with the language
-    /// picked, which the write would refuse, and the way out.
+    /// Why local-transcribe cannot go with the language picked, which the
+    /// write would refuse, and the way out: the model picked does not take
+    /// it, or, none picked, no catalog model does.
     fn language_refused(&self) -> Option<String> {
         if self.backend() != "local-transcribe" {
             return None;
         }
-        let model = self.transcribe_model()?;
         let language = self
             .editor
             .form
@@ -891,6 +932,17 @@ impl Setup {
             .language
             .trim()
             .to_string();
+        let Some(picked) = self.transcribe_picked() else {
+            return whisrs::default_transcribe_model(&language)
+                .is_none()
+                .then(|| {
+                    format!(
+                        "no catalog model takes {language}: pick another language, or \
+                         backspace twice and pick local-whisper"
+                    )
+                });
+        };
+        let model = catalog::find_transcribe_model(picked)?;
         if language.is_empty()
             || language.eq_ignore_ascii_case("auto")
             || model.lists_language(&language)
@@ -1068,20 +1120,9 @@ impl Setup {
                     _ => self.download_model(name, true),
                 }
             }
-            Step::Key if self.transcribe_step() => {
-                match (self.transcribe_missing(), &self.editor.lists.models) {
-                    (Some(_), Listed::NotAsked | Listed::Looking) => Reply::say(
-                        Tone::Muted,
-                        "looking for the models already downloaded: enter again in a moment",
-                    ),
-                    (Some(missing), _) => {
-                        self.start_download(ModelSource::Transcribe(missing), None, true)
-                    }
-                    (None, _) => self.go_after(),
-                }
-            }
             Step::Language => match self.language_refused() {
                 Some(why) => Reply::say(Tone::Warn, why),
+                None if self.transcribe_language_step() => self.settle_transcribe_model(),
                 None => self.go_after(),
             },
             Step::Review => Reply::effect(Effect::WriteSetup { overwrite: false }),
@@ -1161,7 +1202,6 @@ impl Setup {
                 reply.effects.push(Effect::List(ListKind::Models));
             }
             Step::Key if self.transcribe_step() => {
-                self.preselect_transcribe_model();
                 reply.effects.push(Effect::List(ListKind::Models));
             }
             Step::Key if self.backend() == "openai-compatible-realtime" => {
@@ -2393,8 +2433,8 @@ impl Setup {
                     "Offline model".to_string(),
                     "Parakeet or Cohere Transcribe runs on this machine, offline. Space on model \
                      lists them with their languages and sizes (or takes the path of a .gguf \
-                     file of your own); enter downloads one not on disk yet, checks its sha256 \
-                     and goes on once it is done. device picks the CPU or the GPU."
+                     file of your own); unset, the language you pick next chooses it. device \
+                     picks the CPU or the GPU."
                         .to_string(),
                 ),
                 _ => (
@@ -2407,9 +2447,16 @@ impl Setup {
             },
             Step::Language => (
                 "Language".to_string(),
-                "The language you dictate in, or auto to detect it. Space lists them all: type \
-                 to find one."
-                    .to_string(),
+                format!(
+                    "The language you dictate in, or auto to detect it. Space lists them all: \
+                     type to find one.{}",
+                    if self.transcribe_language_step() {
+                        " Enter downloads the model if it is not on disk yet, checks its sha256 \
+                         and goes on once it is done."
+                    } else {
+                        ""
+                    }
+                ),
             ),
             Step::Mic => (
                 "Microphone".to_string(),
@@ -2674,19 +2721,19 @@ impl Setup {
         let missing = match self.backend().as_str() {
             "local-whisper" | "local" => Some(self.whisper_model().name)
                 .filter(|name| !self.has_model(name))
-                .map(model::file_name),
+                .map(|name| (model::file_name(name), "model")),
             "local-transcribe" => self
                 .transcribe_model()
                 .filter(|m| !self.has_file(m.file))
-                .map(|m| m.file.to_string()),
+                .map(|m| (m.file.to_string(), "language")),
             _ => None,
         };
-        if let Some(file) = missing {
+        if let Some((file, step)) = missing {
             notes.push(Notice::new(
                 Tone::Warn,
                 format!(
-                    "{file} is not downloaded, and the daemon cannot start without it: \
-                     backspace back to the model step, where enter downloads it"
+                    "{file} is not downloaded, and every dictation fails until it is: \
+                     backspace back to the {step} step, where enter downloads it"
                 ),
             ));
         }
@@ -3092,7 +3139,7 @@ impl Setup {
                 lines.extend(self.download_line(LABEL_WIDTH, ui));
                 lines.push(self.test_line(width, ui));
             }
-            Step::Key if self.transcribe_step() => {
+            _ if self.transcribe_step() || self.transcribe_language_step() => {
                 // Whether it is there first: the catalog's paths are long.
                 if let Some((path, have)) = self.transcribe_file() {
                     let file = if have {
@@ -3105,7 +3152,9 @@ impl Setup {
                     lines.push(row("file", file, false, false, false));
                 }
                 lines.extend(self.download_line(labels, ui));
-                lines.push(self.test_line(width, ui));
+                if self.step == Step::Key {
+                    lines.push(self.test_line(width, ui));
+                }
             }
             step if step.optional() && !self.filling => {
                 for (i, (name, about)) in self.question().into_iter().enumerate() {

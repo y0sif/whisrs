@@ -54,6 +54,15 @@ enum Frame {
     Closed(io::Error),
 }
 
+/// Why a request did not go out.
+pub(crate) enum SendError {
+    /// Refused before a byte of it was written: it does not encode, or it
+    /// is past its frame's cap. The engine is untouched.
+    Refused(String),
+    /// The engine no longer reads: it is gone.
+    Gone(io::Error),
+}
+
 /// Why no reply came.
 pub(crate) enum NoReply {
     /// stdout closed, broke, or carried a frame that is not a reply.
@@ -151,16 +160,17 @@ impl Worker {
         self.child.id()
     }
 
-    /// Send `request`, and `pcm` after it for a transcription. An error
-    /// means the engine no longer reads: it is gone.
-    pub(crate) fn send(&mut self, request: &Request, pcm: Option<&[f32]>) -> io::Result<()> {
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "stdin is closed"))?;
-        protocol::write_json(stdin, request)?;
+    /// Send `request`, and `pcm` after it for a transcription. The request
+    /// is encoded whole before a byte goes out, so one refused there leaves
+    /// the stream in step. `pcm` is the caller's to keep within its cap.
+    pub(crate) fn send(&mut self, request: &Request, pcm: Option<&[f32]>) -> Result<(), SendError> {
+        let body = protocol::encode_json(request).map_err(|e| SendError::Refused(e.to_string()))?;
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            SendError::Gone(io::Error::new(io::ErrorKind::BrokenPipe, "stdin is closed"))
+        })?;
+        protocol::write_body(stdin, &body).map_err(SendError::Gone)?;
         if let Some(pcm) = pcm {
-            protocol::write_pcm(stdin, pcm)?;
+            protocol::write_pcm(stdin, pcm).map_err(SendError::Gone)?;
         }
         Ok(())
     }
@@ -313,8 +323,14 @@ impl StderrTail {
             .name("whisrs-engine-err".into())
             .spawn(move || {
                 let _done = done_tx;
-                for line in BufReader::new(stderr).lines() {
-                    let Ok(line) = line else { break };
+                let mut stderr = BufReader::new(stderr);
+                let mut bytes = Vec::new();
+                // Bytes, decoded lossily: a line that is not UTF-8 (a GPU
+                // driver's) must not end the reading.
+                while matches!(stderr.read_until(b'\n', &mut bytes), Ok(1..)) {
+                    let line = String::from_utf8_lossy(&bytes);
+                    let line = line.trim_end_matches(['\n', '\r']).to_string();
+                    bytes.clear();
                     if line.trim().is_empty() {
                         continue;
                     }

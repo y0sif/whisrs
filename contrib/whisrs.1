@@ -25,11 +25,12 @@ downloads one not on disk and goes on once it is done,
 .B Esc
 cancels it and leaves no partial file; a
 .B local\-transcribe
-model is picked from its catalog, with its languages and size (or given as
-the path of a
+model is picked from its catalog, with its languages and size, left to the
+language (or given as the full path of a
 .I .gguf
-file of your own), a catalog one is kept only when its sha256 matches, and
-its device, auto, cpu or gpu, is on the same step); the language (with
+file of your own), and downloads on the language step, kept only when its
+sha256 matches; its device, auto, cpu or gpu, is on the model step); the
+language (with
 .BR local\-transcribe ,
 one its model takes); the microphone, with
 a live level meter; filler removal, tones, the overlay and its theme; the

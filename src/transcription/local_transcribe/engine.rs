@@ -17,6 +17,8 @@
 //!   answer within [`run_timeout`] fails the job it was serving with
 //!   [`EngineError::Crashed`], which quotes how it ended and its last log
 //!   lines; it is killed and reaped, and the next job starts a new one.
+//! - A request refused before a byte of it went out (it does not encode,
+//!   or is past its frame's cap) fails only its job: the worker stays.
 //! - A job whose caller stopped waiting before it started is skipped.
 //! - Dropping the handle ends the supervisor, which closes the worker's
 //!   stdin; the worker exits on that.
@@ -33,15 +35,19 @@ use tracing::{info, warn};
 use super::protocol::{
     Capabilities, Device, FailKind, Reply, Request, Run, Transcript, MAX_PCM_FRAME,
 };
-use super::worker::{self, NoReply, Worker};
+use super::worker::{self, NoReply, SendError, Worker};
 
 /// How long a load may take: a first GPU load compiles its shaders.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// The least time a run gets before the worker counts as hung.
+pub const RUN_FLOOR: Duration = Duration::from_secs(60);
+
 /// How long a run of `samples` samples (16 kHz) may take before the worker
-/// counts as hung: 60 s, plus four times the audio's length.
-pub fn run_timeout(samples: usize) -> Duration {
-    Duration::from_secs(60) + Duration::from_millis(samples as u64 * 4 * 1000 / 16_000)
+/// counts as hung: `floor` ([`RUN_FLOOR`]), plus four times the audio's
+/// length.
+pub fn run_timeout(floor: Duration, samples: usize) -> Duration {
+    floor + Duration::from_millis(samples as u64 * 4 * 1000 / 16_000)
 }
 
 /// Which queue a job waits in. Every live job runs before any background
@@ -120,6 +126,8 @@ struct Shared {
     program: Option<PathBuf>,
     model: PathBuf,
     device: Device,
+    /// [`RUN_FLOOR`], but in a test of a worker that hangs.
+    run_floor: Duration,
     jobs: Mutex<Queues>,
     wake: Condvar,
     /// The loaded model's capabilities, kept across restarts (the same
@@ -157,11 +165,24 @@ impl Engine {
     /// A handle that runs `model` on `device` in the engine at `program`
     /// (`None`: found when it starts). Starts nothing.
     pub fn new(program: Option<PathBuf>, model: PathBuf, device: Device) -> Engine {
+        Engine::with_run_floor(program, model, device, RUN_FLOOR)
+    }
+
+    /// [`Engine::new`] with `run_floor` in place of [`RUN_FLOOR`]: for a
+    /// test of a worker that hangs, which should not wait a minute.
+    #[doc(hidden)]
+    pub fn with_run_floor(
+        program: Option<PathBuf>,
+        model: PathBuf,
+        device: Device,
+        run_floor: Duration,
+    ) -> Engine {
         Engine {
             shared: Arc::new(Shared {
                 program,
                 model,
                 device,
+                run_floor,
                 jobs: Mutex::new(Queues::default()),
                 wake: Condvar::new(),
                 caps: Mutex::new(None),
@@ -280,9 +301,6 @@ fn supervise(shared: &Shared) {
     let mut slot = Slot::default();
     while let Some(job) = next_job(shared) {
         let Job { work, reply } = job;
-        if reply.as_ref().is_some_and(|r| r.is_closed()) {
-            continue;
-        }
         let result = slot.serve(shared, work);
         match reply {
             Some(reply) => {
@@ -301,19 +319,22 @@ fn supervise(shared: &Shared) {
     }
 }
 
-/// The next job, live first; `None` once the handle is dropped.
+/// The next job, live first, skipping one whose caller stopped waiting;
+/// `None` once the handle is dropped.
 fn next_job(shared: &Shared) -> Option<Job> {
     let mut jobs = lock(&shared.jobs);
     loop {
         if jobs.closed {
             return None;
         }
-        if let Some(job) = jobs
+        while let Some(job) = jobs
             .live
             .pop_front()
             .or_else(|| jobs.background.pop_front())
         {
-            return Some(job);
+            if !job.reply.as_ref().is_some_and(|r| r.is_closed()) {
+                return Some(job);
+            }
         }
         jobs = shared.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
     }
@@ -357,10 +378,20 @@ impl Slot {
         let Some(worker) = self.worker.as_mut() else {
             unreachable!("ready() leaves a worker");
         };
-        if let Err(e) = worker.send(&request, Some(&samples)) {
-            return Err(self.crash(shared, format!("it stopped reading: {e}")));
+        match worker.send(&request, Some(&samples)) {
+            Ok(()) => {}
+            Err(SendError::Refused(why)) => {
+                return Err(EngineError::Failed {
+                    kind: FailKind::BadRequest,
+                    message: format!("the request was not sent: {why}"),
+                    partial: None,
+                })
+            }
+            Err(SendError::Gone(e)) => {
+                return Err(self.crash(shared, format!("it stopped reading: {e}")))
+            }
         }
-        let timeout = run_timeout(samples.len());
+        let timeout = run_timeout(shared.run_floor, samples.len());
         match worker.recv(timeout) {
             Ok(Reply::Done {
                 id: done,
@@ -416,8 +447,18 @@ impl Slot {
         let Some(worker) = self.worker.as_mut() else {
             unreachable!("a worker was started above");
         };
-        if let Err(e) = worker.send(&load, None) {
-            return Err(self.crash(shared, format!("it stopped reading: {e}")));
+        match worker.send(&load, None) {
+            Ok(()) => {}
+            Err(SendError::Refused(why)) => {
+                return Err(EngineError::Load {
+                    model: shared.model.clone(),
+                    kind: FailKind::BadRequest,
+                    message: format!("the request was not sent: {why}"),
+                })
+            }
+            Err(SendError::Gone(e)) => {
+                return Err(self.crash(shared, format!("it stopped reading: {e}")))
+            }
         }
         match worker.recv(LOAD_TIMEOUT) {
             Ok(Reply::Loaded { caps, device }) => {
@@ -478,5 +519,56 @@ fn no_reply_reason(no_reply: NoReply, waited: Duration) -> String {
     match no_reply {
         NoReply::Broken(e) => format!("its output ended: {e}"),
         NoReply::Timeout => format!("no answer in {} s", waited.as_secs()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every live job goes before any background one, and a job whose
+    /// caller stopped waiting is skipped.
+    #[test]
+    fn the_next_job_is_live_first_and_still_awaited() {
+        let engine = Engine::new(None, PathBuf::new(), Device::Cpu);
+        // No supervisor: the test takes the jobs itself.
+        lock(&engine.shared.jobs).started = true;
+        // (row, jobs queued in turn: their queue, their length and whether
+        // their caller waits; the lengths served, in order)
+        let rows = [
+            (
+                "a background job, then a live one",
+                vec![(Priority::Background, 1, true), (Priority::Live, 2, true)],
+                vec![2, 1],
+            ),
+            (
+                "a live job nobody waits for",
+                vec![(Priority::Live, 1, false), (Priority::Background, 2, true)],
+                vec![2],
+            ),
+        ];
+        for (row, queued, served) in rows {
+            let mut waiting = Vec::new();
+            for (priority, len, waits) in queued {
+                let (tx, rx) = oneshot::channel();
+                if waits {
+                    waiting.push(rx);
+                }
+                let samples = vec![0.0; len];
+                let work = Work::Transcribe {
+                    samples,
+                    run: Run::default(),
+                };
+                engine.enqueue(priority, work, Some(tx));
+            }
+            let got: Vec<usize> = served
+                .iter()
+                .map(|_| match next_job(&engine.shared).map(|job| job.work) {
+                    Some(Work::Transcribe { samples, .. }) => samples.len(),
+                    _ => panic!("{row}: no transcription"),
+                })
+                .collect();
+            assert_eq!(got, served, "{row}");
+        }
     }
 }

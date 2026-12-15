@@ -227,8 +227,16 @@ pub enum FailKind {
 
 /// Write `msg` as one JSON frame and flush.
 pub fn write_json<T: Serialize>(writer: &mut impl Write, msg: &T) -> io::Result<()> {
+    write_body(writer, &encode_json(msg)?)
+}
+
+/// `msg` as the body of one JSON frame, for [`write_body`]. Refused, before
+/// anything is written, when it does not serialize or is past
+/// [`MAX_JSON_FRAME`].
+pub fn encode_json<T: Serialize>(msg: &T) -> io::Result<Vec<u8>> {
     let body = serde_json::to_vec(msg)?;
-    write_frame(writer, &body, MAX_JSON_FRAME)
+    within_cap(&body, MAX_JSON_FRAME)?;
+    Ok(body)
 }
 
 /// Read one JSON frame as `T`.
@@ -253,7 +261,8 @@ pub fn protocol_of(frame: &serde_json::Value) -> Option<u64> {
 /// Write `samples` as one PCM frame and flush.
 pub fn write_pcm(writer: &mut impl Write, samples: &[f32]) -> io::Result<()> {
     let body: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-    write_frame(writer, &body, MAX_PCM_FRAME)
+    within_cap(&body, MAX_PCM_FRAME)?;
+    write_body(writer, &body)
 }
 
 /// Read one PCM frame. Whether it holds the `samples` its
@@ -274,14 +283,20 @@ pub fn read_pcm(reader: &mut impl Read) -> io::Result<Vec<f32>> {
     Ok(samples.iter().copied().map(f32::from_le_bytes).collect())
 }
 
-/// Write the length of `body`, then `body`, then flush.
-fn write_frame(writer: &mut impl Write, body: &[u8], max: usize) -> io::Result<()> {
+/// Refuse a frame body past `max`.
+fn within_cap(body: &[u8], max: usize) -> io::Result<()> {
     if body.len() > max {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("frame too large: {} bytes, the cap is {max}", body.len()),
         ));
     }
+    Ok(())
+}
+
+/// Write the length of `body` (one [`encode_json`] gave), then `body`, then
+/// flush.
+pub fn write_body(writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
     writer.write_all(&(body.len() as u32).to_be_bytes())?;
     writer.write_all(body)?;
     writer.flush()

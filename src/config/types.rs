@@ -1242,9 +1242,10 @@ pub struct TranscribeModelFile {
 impl LocalTranscribeConfig {
     /// The file `model` names: a catalog id is its file in the models
     /// folder (where `whisrs setup` downloads it, beside the whisper
-    /// models), anything else a path, as written. With `model` unset or
-    /// blank, [`default_transcribe_model`] for `language`; `None` when no
-    /// catalog model lists that language.
+    /// models), anything else a full path, `~` expanded. With `model` unset
+    /// or blank, [`default_transcribe_model`] for `language`. `None` when no
+    /// catalog model lists that language, or `model` is neither an id nor a
+    /// full path.
     pub fn model_file(&self, language: &str) -> Option<TranscribeModelFile> {
         let model = self
             .model
@@ -1256,7 +1257,7 @@ impl LocalTranscribeConfig {
                 Some(entry) => entry,
                 None => {
                     return Some(TranscribeModelFile {
-                        path: PathBuf::from(model),
+                        path: transcribe_model_path(model)?,
                         entry: None,
                     })
                 }
@@ -2248,10 +2249,13 @@ const GPU_BUILD: bool = cfg!(any(
     feature = "hipblas"
 ));
 
-/// Whether a `[local-transcribe] model` that is not a catalog id reads as a
-/// model file: a path, or a `.gguf` file name. Anything else is a mistyped id.
-fn names_a_model_file(model: &str) -> bool {
-    model.contains('/') || model.to_ascii_lowercase().ends_with(".gguf")
+/// The file a `[local-transcribe] model` that is not a catalog id names: a
+/// full path, `~` expanded, as the config screen takes it. `None` for
+/// anything else: a mistyped id, or a relative path, which would depend on
+/// the folder whisrsd started in.
+fn transcribe_model_path(model: &str) -> Option<PathBuf> {
+    let path = crate::agent::expand_tilde(model);
+    path.is_absolute().then_some(path)
 }
 
 /// Whether `[general] language` leaves the language to the model.
@@ -3363,7 +3367,7 @@ impl Config {
 
     /// What [`Config::validate`] says about `[general] backend =
     /// "local-transcribe"`. An error for a config that never transcribes: a
-    /// `model` that is neither a catalog id nor a `.gguf` path, `device =
+    /// `model` that is neither a catalog id nor a full path, `device =
     /// "gpu"` in a build without a GPU backend (the engine refuses to load),
     /// no catalog model for `[general] language`, or a catalog model that
     /// does not list it (every run fails). A warning for a model file that is
@@ -3376,11 +3380,11 @@ impl Config {
             .map(str::trim)
             .filter(|m| !m.is_empty());
         if let Some(model) = model {
-            if find_transcribe_model(model).is_none() && !names_a_model_file(model) {
+            if find_transcribe_model(model).is_none() && transcribe_model_path(model).is_none() {
                 let ids: Vec<&str> = TRANSCRIBE_MODELS.iter().map(|m| m.id).collect();
                 return Err(WhisrsError::Config(format!(
                     "[local-transcribe] model = \"{model}\" is neither a catalog model nor a \
-                     .gguf file. Use one of {}, or the path of a .gguf file.",
+                     full path. Use one of {}, or the full path of a .gguf file (from / or ~/).",
                     ids.join(", ")
                 )));
             }
@@ -4112,8 +4116,11 @@ impl Config {
                 .map(|k| !k.is_empty())
                 .unwrap_or(false);
 
+        // local-transcribe runs with no section: the model follows the
+        // language, and the writer leaves out a section of defaults.
         let has_local = self.local_whisper.is_some()
             || self.local_transcribe.is_some()
+            || self.general.backend == "local-transcribe"
             || self.local_vosk.is_some()
             || self.local_parakeet.is_some();
 
@@ -5174,7 +5181,7 @@ mod tests {
     }
 
     /// `[local-transcribe]` is checked against the catalog and the build:
-    /// a model that is neither a catalog id nor a `.gguf` path, `device =
+    /// a model that is neither a catalog id nor a full path, `device =
     /// "gpu"` without a GPU backend, and a language no catalog model (or not
     /// the chosen one) takes are errors that name the way out; a model file
     /// that is not there warns. A `.gguf` of the user's own has its file
@@ -5191,15 +5198,21 @@ mod tests {
         } else {
             Err(&["device = \"gpu\"", "built without a GPU backend"])
         };
-        let rows: [(Option<&str>, TranscribeDevice, &str, Expect); 10] = [
+        let rows: [(Option<&str>, TranscribeDevice, &str, Expect); 11] = [
             (
                 Some("cohere-3"),
                 Auto,
                 "en",
                 Err(&[
-                    "model = \"cohere-3\" is neither a catalog model nor a .gguf file",
+                    "model = \"cohere-3\" is neither a catalog model nor a full path",
                     "parakeet-unified-en, cohere-2-nano, parakeet-v3, cohere-2",
                 ]),
+            ),
+            (
+                Some("models/own.gguf"),
+                Auto,
+                "en",
+                Err(&["model = \"models/own.gguf\" is neither a catalog model nor a full path"]),
             ),
             (Some(OWN), Gpu, "en", gpu),
             (
@@ -5280,12 +5293,14 @@ mod tests {
         }
     }
 
-    /// A section of a backend that needs no key counts as configured.
+    /// A section of a backend that needs no key counts as configured, and
+    /// local-transcribe needs none.
     #[test]
     fn has_any_backend_configured_counts_keyless_sections() {
         for section in [
             "[openai-compatible-realtime]\nurl = \"ws://localhost:1234/realtime\"\n",
             "[local-transcribe]\n",
+            "[general]\nbackend = \"local-transcribe\"\n",
         ] {
             let config: Config = toml::from_str(section).unwrap();
             assert!(config.has_any_backend_configured(), "{section}");

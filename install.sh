@@ -229,13 +229,14 @@ sudo install -Dm755 "$TMPDIR/whisrsd" /usr/local/bin/whisrsd
 info "Installed:" "/usr/local/bin/whisrs"
 info "Installed:" "/usr/local/bin/whisrsd"
 # whisrsd runs the transcribe.cpp models in whisrs-engine, found beside it.
-# The minimal build has none: remove the one an earlier full install left.
+# A build without one (the minimal build, or an older release): remove the
+# one an earlier install left, which comes from another build.
 if [ -x "$TMPDIR/whisrs-engine" ]; then
     sudo install -Dm755 "$TMPDIR/whisrs-engine" /usr/local/bin/whisrs-engine
     info "Installed:" "/usr/local/bin/whisrs-engine"
 elif [ -e /usr/local/bin/whisrs-engine ]; then
     sudo rm -f /usr/local/bin/whisrs-engine
-    info "Removed:" "/usr/local/bin/whisrs-engine (the minimal build has none)"
+    info "Removed:" "/usr/local/bin/whisrs-engine (this build has none)"
 fi
 
 # True when a whisrs user service is active under systemd or OpenRC.

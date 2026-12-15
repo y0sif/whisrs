@@ -56,10 +56,11 @@ driver.
 Both binaries that run a model should link against the Vulkan loader:
 
 ```bash
-ldd ~/.cargo/bin/whisrsd ~/.cargo/bin/whisrs-engine | grep vulkan
+ldd ~/.cargo/bin/whisrsd | grep vulkan
+ldd ~/.cargo/bin/whisrs-engine | grep vulkan
 ```
 
-No output for one means it is a CPU build. Then start the daemon in the
+A command with no output means that binary is a CPU build. Then start the daemon in the
 foreground and watch it report the device it picked up:
 
 ```bash

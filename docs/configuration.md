@@ -230,7 +230,7 @@ worker `whisrsd` starts beside itself ([errors](troubleshooting.md#local-transcr
 | `cohere-2` | the 14 of `cohere-2-nano` | No | 1.4 GB | Apache-2.0 |
 
 - `whisrs setup` downloads the model into `~/.local/share/whisrs/models/` and checks its
-  sha256. Any other `model` is the path of a `.gguf` file, used as it is.
+  sha256. Any other `model` is the full path of a `.gguf` file (`~/` works), used as it is.
 - Unset, `model` follows `[general] language`: `parakeet-unified-en` for `en`,
   `cohere-2-nano` for `auto`, else the first of `cohere-2-nano` and `parakeet-v3` that lists
   it. A language none of them lists needs `local-whisper`.

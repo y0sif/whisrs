@@ -243,7 +243,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
 
-    use crate::config::catalog::{TimestampUnit, TRANSCRIBE_MODELS};
+    use crate::config::catalog::TRANSCRIBE_MODELS;
 
     use super::*;
 
@@ -371,9 +371,6 @@ mod tests {
             license: "",
             languages: &["en"],
             vocabulary: false,
-            timestamps: TimestampUnit::Word,
-            ram_cpu_mb: 0,
-            ram_gpu_mb: 0,
         };
         let source = Source::Transcribe(&ABC);
         for (body, kept) in [(&b"abc"[..], true), (&b"abd"[..], false)] {
