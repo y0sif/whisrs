@@ -12,7 +12,7 @@
 #
 # Environment:
 #   WHISRS_VERSION=v0.2.1    Pin to a specific tag (default: latest)
-#   WHISRS_MINIMAL=1         Use the minimal build (cloud-only, no whisper.cpp;
+#   WHISRS_MINIMAL=1         Use the minimal build (cloud-only, no offline models;
 #                            still includes the tray icon, overlay, recordings and
 #                            MCP server). Chosen automatically on a CPU without
 #                            AVX2 (x86_64) or dotprod (aarch64)
@@ -176,8 +176,9 @@ fi
 
 step 3 "Downloading prebuilt tarball..."
 
-# The full build's whisper.cpp needs AVX2 on x86_64 and dotprod on aarch64;
-# without it, whisrsd crashes as soon as it loads a local model.
+# The full build's offline models (whisper.cpp in whisrsd, transcribe.cpp in
+# whisrs-engine) need AVX2 on x86_64 and dotprod on aarch64; without it, they
+# crash as soon as they load a local model.
 case "$ARCH" in
     x86_64)  CPU_FLAG="avx2"    CPU_NAME="AVX2" ;;
     aarch64) CPU_FLAG="asimddp" CPU_NAME="dotprod (ARMv8.2)" ;;
@@ -191,12 +192,12 @@ if [ "${WHISRS_MINIMAL:-}" = "1" ]; then
     info "Variant:" "minimal (cloud backends only)"
 elif cpu_lacks_floor; then
     ARTIFACT="whisrs-linux-${ARCH}-minimal.tar.gz"
-    warn "This CPU has no ${CPU_NAME}, which the full build's offline whisper.cpp needs."
+    warn "This CPU has no ${CPU_NAME}, which the full build's offline models need."
     echo "  For offline models, build from source: cargo install whisrs --locked"
     info "Variant:" "minimal (cloud backends only)"
 else
     ARTIFACT="whisrs-linux-${ARCH}.tar.gz"
-    info "Variant:" "full (with offline whisper.cpp)"
+    info "Variant:" "full (with offline models)"
 fi
 
 URL="https://github.com/y0sif/whisrs/releases/download/${TAG}/${ARTIFACT}"
@@ -227,6 +228,15 @@ sudo install -Dm755 "$TMPDIR/whisrs"  /usr/local/bin/whisrs
 sudo install -Dm755 "$TMPDIR/whisrsd" /usr/local/bin/whisrsd
 info "Installed:" "/usr/local/bin/whisrs"
 info "Installed:" "/usr/local/bin/whisrsd"
+# whisrsd runs the transcribe.cpp models in whisrs-engine, found beside it.
+# The minimal build has none: remove the one an earlier full install left.
+if [ -x "$TMPDIR/whisrs-engine" ]; then
+    sudo install -Dm755 "$TMPDIR/whisrs-engine" /usr/local/bin/whisrs-engine
+    info "Installed:" "/usr/local/bin/whisrs-engine"
+elif [ -e /usr/local/bin/whisrs-engine ]; then
+    sudo rm -f /usr/local/bin/whisrs-engine
+    info "Removed:" "/usr/local/bin/whisrs-engine (the minimal build has none)"
+fi
 
 # True when a whisrs user service is active under systemd or OpenRC.
 service_is_active() {
