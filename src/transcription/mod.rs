@@ -578,7 +578,7 @@ pub fn live_only_error(backend: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "the {backend} backend only transcribes live audio and cannot transcribe a \
          recording. Set [recording] backend to a batch backend: groq, openai, deepgram, \
-         local-whisper or asr-sidecar"
+         local-whisper, local-transcribe or asr-sidecar"
     )
 }
 

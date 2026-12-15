@@ -162,7 +162,8 @@ pub struct Capabilities {
     pub long_form: bool,
     /// Detects the language when [`Run::language`] is `None`.
     pub language_detect: bool,
-    /// The longest audio one run takes, in milliseconds.
+    /// The longest audio one run takes, in milliseconds; `u64::MAX` for a
+    /// model with no cap.
     pub max_audio_ms: u64,
 }
 
