@@ -795,6 +795,16 @@ pub fn tts_voices(backend: &str, url: Option<&str>, model: Option<&str>) -> &'st
 // LLM
 // ---------------------------------------------------------------------------
 
+/// `[llm] reasoning_effort`: OpenAI's values. Which ones a model takes
+/// depends on the model.
+pub const LLM_REASONING_EFFORTS: &[Entry] = &[
+    ("none", "no reasoning"),
+    ("minimal", "the least reasoning"),
+    ("low", "fast"),
+    ("medium", "balanced"),
+    ("high", "the most reasoning, slowest"),
+];
+
 /// `[llm] api_url`: chat completions endpoints that work.
 ///
 /// Sources: https://developers.openai.com/api/reference/resources/chat,
