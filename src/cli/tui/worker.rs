@@ -1,11 +1,11 @@
 //! The TUI's threads: the daemon poll, the restart after a save, the lists
-//! a picker needs (sound devices, model files), the API key test, the model
-//! download, the microphone capture, read aloud's sample, setup's system
-//! checks, the profiles folder and a profile switch. Every request
-//! to the daemon, the network or the sound server is made here, never on the
-//! loop that draws and reads keys: a blocking connect to a daemon that
-//! stopped accepting has no timeout, a sound server can be slow to answer,
-//! and the screen must not freeze on either.
+//! a picker needs (sound devices, model files, a local LLM server's models),
+//! the API key test, the model download, the microphone capture, read
+//! aloud's sample, setup's system checks, the profiles folder and a profile
+//! switch. Every request to the daemon, the network or the sound server is
+//! made here, never on the loop that draws and reads keys: a blocking
+//! connect to a daemon that stopped accepting has no timeout, a sound server
+//! can be slow to answer, and the screen must not freeze on either.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -59,6 +59,9 @@ const SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long one answer may take.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long an LLM server on this machine may take to list its models.
+const LLM_MODELS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the daemon may take over a recording's action: a retry repairs
 /// the tracks first, a delete removes a folder of hours of audio.
@@ -919,13 +922,14 @@ pub fn meter_loop(
 /// panicked: the panic hook gave the terminal back on the way, and the TUI
 /// takes it again.
 fn list_caught(kind: ListKind, lister: &Lister) -> (Listing, bool) {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| list(kind, lister))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| list(kind.clone(), lister))) {
         Ok(listing) => (listing, false),
         Err(_) => {
             let failed = |what: &str| format!("listing the {what} failed");
             let listing = match kind {
                 ListKind::Devices => Listing::Devices(Err(failed("input devices"))),
                 ListKind::Models => Listing::Models(Err(failed("model files"))),
+                ListKind::LlmModels(url) => Listing::LlmModels(url, Vec::new()),
             };
             (listing, true)
         }
@@ -952,6 +956,13 @@ pub fn list(kind: ListKind, lister: &Lister) -> Listing {
         }
         ListKind::Models => {
             Listing::Models(options::model_files(&lister.models, lister.home.as_deref()))
+        }
+        ListKind::LlmModels(url) => {
+            // A server that is down or answers no list: the picker falls
+            // back to the catalog.
+            let models =
+                whisrs::llm::fetch_model_list(&url, LLM_MODELS_TIMEOUT).unwrap_or_default();
+            Listing::LlmModels(url, models)
         }
     }
 }

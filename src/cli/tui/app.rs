@@ -1430,7 +1430,7 @@ impl App {
         self.stack.push(Screen::Mic);
         let device = self.config.form.config().audio.device.clone();
         let mut effects = Vec::new();
-        if self.config.lists.ask(ListKind::Devices) {
+        if self.config.lists.ask(&ListKind::Devices) {
             effects.push(Effect::List(ListKind::Devices));
         }
         effects.push(self.start_mic(device));

@@ -988,6 +988,10 @@ impl ConfigScreen {
                 self.lists.models = found.map_or_else(Listed::Failed, Listed::Ready);
                 ListKind::Models
             }
+            Listing::LlmModels(url, models) => {
+                self.lists.llm_listed(url.clone(), models);
+                ListKind::LlmModels(url)
+            }
         };
         let Some(picking) = &mut self.picker else {
             return;
@@ -995,7 +999,8 @@ impl ConfigScreen {
         if let Purpose::Field { field, path } | Purpose::Element { field, path, .. } =
             &picking.purpose
         {
-            if source(&field.kind).and_then(schema::Source::list) == Some(arrived) {
+            let config = self.form.config();
+            if source(&field.kind).and_then(|from| from.list(config)) == Some(arrived) {
                 let options = options::options(field, path, &self.form, &self.lists);
                 picking.picker.set_options(options);
             }
@@ -1401,8 +1406,8 @@ impl ConfigScreen {
         else {
             return None;
         };
-        let kind = source(&field.kind)?.list()?;
-        (self.lists.not_asked(kind) && self.lists.ask(kind)).then_some(kind)
+        let kind = source(&field.kind)?.list(self.form.config())?;
+        (self.lists.not_asked(&kind) && self.lists.ask(&kind)).then_some(kind)
     }
 
     /// Open entry `index` of the section's array of tables. An agent's
@@ -1692,10 +1697,11 @@ impl ConfigScreen {
     /// whose list comes from a worker is left as it is until the list is
     /// here: stepping through half a list would drop the value set.
     fn step(&mut self, field: &'static Field, path: &str, by: i64) -> Outcome {
-        if let Some(kind) = source(&field.kind).and_then(schema::Source::list) {
-            if !self.lists.ready(kind) {
+        let config = self.form.config();
+        if let Some(kind) = source(&field.kind).and_then(|from| from.list(config)) {
+            if !self.lists.ready(&kind) {
                 return Outcome {
-                    load: self.lists.ask(kind).then_some(kind),
+                    load: self.lists.ask(&kind).then_some(kind),
                     ..Outcome::say(Tone::Muted, LOOKING)
                 };
             }
@@ -1718,8 +1724,8 @@ impl ConfigScreen {
     /// for (again: devices come and go).
     fn open_picker(&mut self, field: &'static Field, path: &str) -> Outcome {
         let load = source(&field.kind)
-            .and_then(schema::Source::list)
-            .filter(|kind| self.lists.ask(*kind));
+            .and_then(|from| from.list(self.form.config()))
+            .filter(|kind| self.lists.ask(kind));
         let options = self.options(field, path);
         let current = self.current_text(field, path);
         let paths = matches!(field.kind, Kind::Path { .. });
@@ -3391,7 +3397,7 @@ impl ConfigScreen {
             _ => return false,
         };
         matches!(field.kind, Kind::Path { .. })
-            || source(&field.kind).is_some_and(|from| from.list().is_some())
+            || source(&field.kind).is_some_and(|from| from.list(self.form.config()).is_some())
     }
 
     /// The open hotkey dialog, if one is.
@@ -5056,9 +5062,10 @@ mod tests {
 
     /// A worker's list: asked for when the picker opens, "looking..." until
     /// it comes, then picked from; a failure says why and typing still
-    /// works.
+    /// works. An LLM server on this machine is asked at its URL, and one
+    /// that cannot say leaves the catalog's list without a word.
     #[test]
-    fn devices_load_on_a_worker() {
+    fn lists_load_on_a_worker() {
         use crate::tui::app::Msg;
         use crate::tui::options::Device;
 
@@ -5099,6 +5106,42 @@ mod tests {
         type_text(&mut fixture.app, "hw:1");
         press(&mut fixture.app, "\n");
         assert_eq!(config(&fixture).audio.device, "hw:1");
+
+        let url = "http://127.0.0.1:8080/v1/models";
+        let llm = ListKind::LlmModels(url.into());
+        let mut fixture = app("[llm]\napi_url = \"http://127.0.0.1:8080/v1/chat/completions\"\n");
+        open(&mut fixture, "LLM");
+        let row = fixture
+            .app
+            .config
+            .items()
+            .iter()
+            .position(|item| matches!(item, Item::Field { field, .. } if field.path == "llm.model"))
+            .unwrap();
+        press(&mut fixture.app, "g");
+        assert_eq!(
+            press(&mut fixture.app, &"j".repeat(row)),
+            [Effect::List(llm.clone())]
+        );
+        assert!(press(&mut fixture.app, "\n").is_empty());
+        assert!(drawn(&fixture).iter().any(|r| r.contains("looking...")));
+        fixture.app.update(Msg::Listed(Listing::LlmModels(
+            url.into(),
+            vec!["cleanup-1".into()],
+        )));
+        assert!(drawn(&fixture).iter().any(|r| r.contains("cleanup-1")));
+        type_text(&mut fixture.app, "clean");
+        press(&mut fixture.app, "\n");
+        let model = |f: &Fixture| config(f).llm.as_ref().unwrap().model.clone();
+        assert_eq!(model(&fixture), "cleanup-1");
+        assert_eq!(press(&mut fixture.app, "\n"), [Effect::List(llm)]);
+        fixture
+            .app
+            .update(Msg::Listed(Listing::LlmModels(url.into(), Vec::new())));
+        assert!(!drawn(&fixture).iter().any(|r| r.contains("looking...")));
+        type_text(&mut fixture.app, "qwen3");
+        press(&mut fixture.app, "\n");
+        assert_eq!(model(&fixture), "qwen3");
     }
 
     /// The value set on a device row stays while the list is not here:

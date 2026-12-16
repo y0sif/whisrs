@@ -6,7 +6,8 @@
 //! server, ...). Point `[llm] api_url` at the local server (e.g.
 //! `http://localhost:1234/v1/chat/completions` for LM Studio) and set
 //! `model` to whatever the server has loaded; a server on this machine
-//! ([`is_local_url`]) needs no `api_key`.
+//! ([`is_local_url`]) needs no `api_key`, and the config TUI lists its
+//! models ([`local_models_url`], [`fetch_model_list`]).
 //!
 //! [`chat`] is the plain entry point for any other use: a prepared
 //! conversation in, the reply out minus any reasoning, with a time limit. The
@@ -559,6 +560,52 @@ fn local_server(url: &str) -> Option<String> {
         Some(port) => format!("{host}:{port}"),
         None => host,
     })
+}
+
+/// The model list of the server on this machine ([`is_local_url`]) that
+/// `api_url` points at: the same base with `/models` for
+/// `/chat/completions`, where llama.cpp's server, Ollama and LM Studio
+/// serve it. `None` for any other URL, whose models are the catalog's.
+pub fn local_models_url(api_url: &str) -> Option<String> {
+    let api_url = api_url.trim();
+    let base = api_url.strip_suffix("/chat/completions")?;
+    is_local_url(api_url).then(|| format!("{base}/models"))
+}
+
+/// The model ids of an OpenAI-style model list, `{"data": [{"id": ...}]}`.
+pub fn parse_model_list(body: &str) -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    struct ModelList {
+        data: Vec<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        id: String,
+    }
+    let list: ModelList =
+        serde_json::from_str(body).map_err(|e| format!("not a model list: {e}"))?;
+    Ok(list.data.into_iter().map(|model| model.id).collect())
+}
+
+/// The models the server at `models_url` ([`local_models_url`]) reports,
+/// asked once within `timeout`. Blocking: for a thread of its own, never
+/// inside a tokio runtime.
+pub fn fetch_model_list(models_url: &str, timeout: Duration) -> Result<Vec<String>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("whisrs")
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("cannot build an HTTP client: {e}"))?;
+    let response = client
+        .get(models_url)
+        .send()
+        .map_err(|e| e.without_url().to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("the server answered {}", response.status()));
+    }
+    let body = response.text().map_err(|e| e.without_url().to_string())?;
+    parse_model_list(&body)
 }
 
 /// How much of an error answer's body an error carries.
@@ -1167,6 +1214,31 @@ mod tests {
             let cleaned = clean_llm_output(reply);
             assert_eq!(cleaned, "sudo pacman -S steam", "{reply:?}");
             assert!(!contains_line_break(&cleaned), "{reply:?}");
+        }
+    }
+
+    /// A `/v1/models` answer yields its model ids, in order, as llama.cpp's
+    /// server, Ollama and LM Studio send it; anything else is no list.
+    #[test]
+    fn a_model_list_answer_yields_its_ids() {
+        for (name, body, want) in [
+            (
+                "llama.cpp's server",
+                r#"{"models":[{"name":"cleanup-1","model":"cleanup-1"}],"object":"list","data":[{"id":"cleanup-1","aliases":["cleanup-1"],"tags":[],"object":"model","created":1797397739,"owned_by":"llamacpp","meta":{"n_params":596049920}}]}"#,
+                Some(&["cleanup-1"][..]),
+            ),
+            (
+                "Ollama, two models",
+                r#"{"object":"list","data":[{"id":"qwen3:4b","object":"model","created":1,"owned_by":"library"},{"id":"llama3.2:latest","object":"model","created":2,"owned_by":"library"}]}"#,
+                Some(&["qwen3:4b", "llama3.2:latest"][..]),
+            ),
+            ("no models", r#"{"object":"list","data":[]}"#, Some(&[][..])),
+            ("no data", r#"{"object":"list"}"#, None),
+            ("a model without an id", r#"{"data":[{"name":"x"}]}"#, None),
+            ("not JSON", "<html>404 Not Found</html>", None),
+        ] {
+            let want = want.map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+            assert_eq!(parse_model_list(body).ok(), want, "{name}");
         }
     }
 

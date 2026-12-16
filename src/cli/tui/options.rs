@@ -49,6 +49,9 @@ pub enum Listed<T> {
 pub struct Lists {
     pub devices: Listed<Device>,
     pub models: Listed<ModelFile>,
+    /// The models the LLM server at `llm_url` reports.
+    pub llm_models: Listed<String>,
+    pub llm_url: String,
     pub on_path: Option<BTreeSet<&'static str>>,
 }
 
@@ -57,13 +60,16 @@ pub struct Lists {
 pub enum Listing {
     Devices(Result<Vec<Device>, String>),
     Models(Result<Vec<ModelFile>, String>),
+    /// The models the LLM server at this URL reports; none when it cannot
+    /// be asked, so its picker falls back to the catalog without a word.
+    LlmModels(String, Vec<String>),
 }
 
 impl Lists {
     /// Whether to ask the worker for `kind`: not while it is on its way.
     /// A list not had yet shows as looked for; one had stays shown while
     /// it is asked again.
-    pub fn ask(&mut self, kind: ListKind) -> bool {
+    pub fn ask(&mut self, kind: &ListKind) -> bool {
         fn mark<T>(listed: &mut Listed<T>) -> bool {
             match listed {
                 Listed::Looking => false,
@@ -77,23 +83,46 @@ impl Lists {
         match kind {
             ListKind::Devices => mark(&mut self.devices),
             ListKind::Models => mark(&mut self.models),
+            ListKind::LlmModels(url) => {
+                if self.llm_url != *url {
+                    self.llm_url = url.clone();
+                    self.llm_models = Listed::NotAsked;
+                }
+                mark(&mut self.llm_models)
+            }
         }
     }
 
     /// Whether `kind` is here.
-    pub fn ready(&self, kind: ListKind) -> bool {
+    pub fn ready(&self, kind: &ListKind) -> bool {
         match kind {
             ListKind::Devices => matches!(self.devices, Listed::Ready(_)),
             ListKind::Models => matches!(self.models, Listed::Ready(_)),
+            ListKind::LlmModels(url) => {
+                self.llm_url == *url && matches!(self.llm_models, Listed::Ready(_))
+            }
         }
     }
 
     /// Whether `kind` was never asked for.
-    pub fn not_asked(&self, kind: ListKind) -> bool {
+    pub fn not_asked(&self, kind: &ListKind) -> bool {
         match kind {
             ListKind::Devices => matches!(self.devices, Listed::NotAsked),
             ListKind::Models => matches!(self.models, Listed::NotAsked),
+            ListKind::LlmModels(url) => {
+                self.llm_url != *url || matches!(self.llm_models, Listed::NotAsked)
+            }
         }
+    }
+
+    /// The models the LLM server at `url` reported: kept unless these
+    /// lists wait for another server's.
+    pub fn llm_listed(&mut self, url: String, models: Vec<String>) {
+        if self.llm_url != url && matches!(self.llm_models, Listed::Looking) {
+            return;
+        }
+        self.llm_url = url;
+        self.llm_models = Listed::Ready(models);
     }
 }
 
@@ -397,7 +426,21 @@ fn source_picks(from: Source, config: &Config, lists: &Lists) -> (Vec<Pick>, Loa
                 .as_ref()
                 .map(|l| l.api_url.clone())
                 .unwrap_or_else(|| whisrs::llm::LlmConfig::default().api_url);
-            (list(catalog::llm_models(&url)), Loading::Done)
+            let known = list(catalog::llm_models(&url));
+            // A server on this machine: the models it reports, else (while
+            // they come, or when it cannot say) the catalog's, quietly.
+            let asked = matches!(
+                from.list(config),
+                Some(ListKind::LlmModels(models_url)) if models_url == lists.llm_url
+            );
+            match &lists.llm_models {
+                Listed::Ready(models) if asked && !models.is_empty() => (
+                    models.iter().map(String::as_str).map(server_pick).collect(),
+                    Loading::Done,
+                ),
+                Listed::Looking if asked => (known, Loading::Looking),
+                _ => (known, Loading::Done),
+            }
         }
         Source::Inputs => {
             let mut picks = vec![Pick::of(("default", "the system's default input"))];
@@ -433,7 +476,7 @@ fn source_picks(from: Source, config: &Config, lists: &Lists) -> (Vec<Pick>, Loa
                     .collect(),
                 _ => Vec::new(),
             };
-            if picks.is_empty() && lists.ready(ListKind::Models) {
+            if picks.is_empty() && lists.ready(&ListKind::Models) {
                 loading = Loading::Failed(
                     "no ggml-*.bin in the models folder: whisrs setup downloads one".to_string(),
                 );
@@ -510,6 +553,17 @@ fn loading_of<T>(listed: &Listed<T>) -> Loading {
         Listed::NotAsked | Listed::Ready(_) => Loading::Done,
         Listed::Looking => Loading::Looking,
         Listed::Failed(why) => Loading::Failed(why.clone()),
+    }
+}
+
+/// A model an LLM server reported.
+fn server_pick(id: &str) -> Pick {
+    Pick {
+        value: id.to_string(),
+        label: id.to_string(),
+        about: "on this server".to_string(),
+        note: None,
+        refused: None,
     }
 }
 
@@ -726,15 +780,100 @@ mod tests {
         );
     }
 
+    /// The chat models follow `[llm] api_url`: the catalog's for a host it
+    /// knows; for a server on this machine, the ones it reports, else
+    /// (while they come, or when it cannot say) the catalog's: Ollama's, or
+    /// none, and any name is typed.
     #[test]
     fn llm_models_follow_the_url_host() {
-        let lists = Lists::default();
-        let groq = form("[llm]\napi_url = \"https://api.groq.com/openai/v1/chat/completions\"\n");
-        let models = options(field("llm.model"), "llm.model", &groq, &lists);
-        assert!(values(&models).contains(&"openai/gpt-oss-20b"));
-        let own = form("[llm]\napi_url = \"http://10.0.0.2:8000/v1/chat/completions\"\n");
-        let models = options(field("llm.model"), "llm.model", &own, &lists);
-        assert!(models.picks.is_empty() && models.open);
+        const LLAMA: &str = "http://127.0.0.1:8080/v1/chat/completions";
+        const LLAMA_MODELS: &str = "http://127.0.0.1:8080/v1/models";
+        const OLLAMA: &str = "http://localhost:11434/v1/chat/completions";
+        const OLLAMA_MODELS: &str = "http://localhost:11434/v1/models";
+        let served = |url: &str, models: Listed<String>| Lists {
+            llm_url: url.to_string(),
+            llm_models: models,
+            ..Lists::default()
+        };
+        let ready = |ids: &[&str]| Listed::Ready(ids.iter().map(|id| id.to_string()).collect());
+        for (name, api_url, lists, first, loading) in [
+            (
+                "groq",
+                "https://api.groq.com/openai/v1/chat/completions",
+                Lists::default(),
+                Some("openai/gpt-oss-20b"),
+                Loading::Done,
+            ),
+            (
+                "a server elsewhere",
+                "http://10.0.0.2:8000/v1/chat/completions",
+                Lists::default(),
+                None,
+                Loading::Done,
+            ),
+            (
+                "llama.cpp, not asked",
+                LLAMA,
+                Lists::default(),
+                None,
+                Loading::Done,
+            ),
+            (
+                "llama.cpp, looking",
+                LLAMA,
+                served(LLAMA_MODELS, Listed::Looking),
+                None,
+                Loading::Looking,
+            ),
+            (
+                "llama.cpp, listed",
+                LLAMA,
+                served(LLAMA_MODELS, ready(&["cleanup-1"])),
+                Some("cleanup-1"),
+                Loading::Done,
+            ),
+            (
+                "llama.cpp, down",
+                LLAMA,
+                served(LLAMA_MODELS, ready(&[])),
+                None,
+                Loading::Done,
+            ),
+            (
+                "another server's list",
+                LLAMA,
+                served(OLLAMA_MODELS, ready(&["qwen3:4b"])),
+                None,
+                Loading::Done,
+            ),
+            (
+                "Ollama, looking",
+                OLLAMA,
+                served(OLLAMA_MODELS, Listed::Looking),
+                Some("llama3.2"),
+                Loading::Looking,
+            ),
+            (
+                "Ollama, listed",
+                OLLAMA,
+                served(OLLAMA_MODELS, ready(&["qwen3:4b"])),
+                Some("qwen3:4b"),
+                Loading::Done,
+            ),
+            (
+                "Ollama, down",
+                OLLAMA,
+                served(OLLAMA_MODELS, ready(&[])),
+                Some("llama3.2"),
+                Loading::Done,
+            ),
+        ] {
+            let form = form(&format!("[llm]\napi_url = \"{api_url}\"\n"));
+            let models = options(field("llm.model"), "llm.model", &form, &lists);
+            assert_eq!(values(&models).first().copied(), first, "{name}");
+            assert_eq!(models.loading, loading, "{name}");
+            assert!(models.open, "{name}");
+        }
     }
 
     /// The unset row names what then applies.
