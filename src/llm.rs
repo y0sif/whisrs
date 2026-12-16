@@ -5,11 +5,11 @@
 //! endpoint — OpenAI, Groq, or a local server (LM Studio, Ollama, llama.cpp
 //! server, ...). Point `[llm] api_url` at the local server (e.g.
 //! `http://localhost:1234/v1/chat/completions` for LM Studio) and set
-//! `model` to whatever the server has loaded; local servers don't validate
-//! `api_key`, so any placeholder string works.
+//! `model` to whatever the server has loaded; a server on this machine
+//! ([`is_local_url`]) needs no `api_key`.
 //!
 //! [`chat`] is the plain entry point for any other use: a prepared
-//! conversation in, the reply out as it arrived, with a time limit. The
+//! conversation in, the reply out minus any reasoning, with a time limit. The
 //! recording feature names speakers with it.
 //!
 //! One rewrite entry point, [`rewrite_text`], shared by both callers: `whisrs command`
@@ -159,7 +159,7 @@ struct ChatChoice {
 /// A reply from [`chat_reply`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatReply {
-    /// The reply as it arrived.
+    /// The reply as it arrived, minus any reasoning (`strip_reasoning`).
     pub content: String,
     /// Why the model stopped, when the server says: `length` means the
     /// reply was cut off at the model's output limit.
@@ -175,7 +175,53 @@ impl ChatReply {
 
 #[derive(Deserialize)]
 struct ChatResponseMessage {
-    content: String,
+    /// `null` from a server that put the whole reply in a separate
+    /// reasoning field: an empty reply.
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// The reply in `response`: its first choice's content, minus any reasoning.
+fn reply_from(response: ChatResponse) -> ChatReply {
+    let Some(choice) = response.choices.into_iter().next() else {
+        return ChatReply {
+            content: String::new(),
+            finish_reason: None,
+        };
+    };
+    ChatReply {
+        content: strip_reasoning(choice.message.content.as_deref().unwrap_or_default()),
+        finish_reason: choice.finish_reason,
+    }
+}
+
+/// `text` without the reasoning a thinking model puts before its answer,
+/// which is never meant to be typed, stored or parsed. Every complete
+/// `<think>…</think>` block goes; a `</think>` without its opening tag (a
+/// chat template that opens the block in the prompt) ends the reasoning, so
+/// only the text after the last one is the answer; and an unclosed `<think>`
+/// (a model cut off while thinking) drops everything from it to the end. A
+/// reply without either tag comes back as it arrived.
+fn strip_reasoning(text: &str) -> String {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+    if !text.contains(OPEN) && !text.contains(CLOSE) {
+        return text.to_string();
+    }
+    let mut answer = text.to_string();
+    while let Some(start) = answer.find(OPEN) {
+        let Some(len) = answer[start..].find(CLOSE) else {
+            break;
+        };
+        answer.replace_range(start..start + len + CLOSE.len(), "");
+    }
+    if let Some(end) = answer.rfind(CLOSE) {
+        answer.drain(..end + CLOSE.len());
+    }
+    if let Some(start) = answer.find(OPEN) {
+        answer.truncate(start);
+    }
+    answer.trim().to_string()
 }
 
 /// System prompt shared by command mode and every `[[llm_commands]]` entry.
@@ -411,35 +457,38 @@ pub(crate) fn strip_wrapping_code_fence(text: &str) -> &str {
     body
 }
 
+/// How long `whisrs command` and an `[[llm_commands]]` entry wait for the
+/// rewrite. The daemon stays in Transcribing until it comes back, and
+/// `whisrs cancel` cannot leave that state, so a hung or still-thinking server
+/// must not hold it forever. Dictation post-processing sets a shorter limit.
+const REWRITE_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Send text and an instruction to the LLM, returning the raw reply.
 ///
 /// Shared by `whisrs command` (selection + spoken instruction) and every
 /// `[[llm_commands]]` entry (dictated text + preset instruction). The reply is
-/// returned as it arrived; the caller runs it through [`clean_llm_output`] and
-/// the injection gate before anything is typed.
+/// returned as [`chat`] returns it; the caller runs it through
+/// [`clean_llm_output`] and the injection gate before anything is typed. Gives
+/// up after `REWRITE_TIMEOUT`.
 pub async fn rewrite_text(
     config: &LlmConfig,
     selected_text: &str,
     instruction: &str,
 ) -> anyhow::Result<String> {
-    let api_key = resolve_api_key(config)?;
-    info!("llm: sending to LLM (model={})", config.model);
     debug!("instruction: {:?}", instruction);
     debug!("selected text: {:?}", selected_text);
-
-    chat_with_key(
+    chat(
         config,
-        &api_key,
         rewrite_messages(selected_text, instruction),
+        REWRITE_TIMEOUT,
     )
     .await
-    .map(|reply| reply.content)
 }
 
 /// Send `messages` to the configured `/chat/completions` endpoint and return
-/// the reply as it arrived: unlike command mode's, it is not run through
-/// [`clean_llm_output`], so a caller that wants JSON or Markdown gets it
-/// whole. Gives up after `timeout`.
+/// the reply as it arrived, minus any reasoning: unlike command mode's, it is
+/// not run through [`clean_llm_output`], so a caller that wants JSON or
+/// Markdown gets it whole. Gives up after `timeout`.
 pub async fn chat(
     config: &LlmConfig,
     messages: Vec<ChatMessage>,
@@ -456,31 +505,60 @@ pub async fn chat_reply(
     messages: Vec<ChatMessage>,
     timeout: Duration,
 ) -> anyhow::Result<ChatReply> {
-    let api_key = resolve_api_key(config)?;
+    let api_key = resolve_api_key(config, |var| std::env::var(var).ok())?;
     info!("llm: sending a chat request (model={})", config.model);
-    match tokio::time::timeout(timeout, chat_with_key(config, &api_key, messages)).await {
+    let request = chat_with_key(config, api_key.as_deref(), messages);
+    match tokio::time::timeout(timeout, request).await {
         Ok(reply) => reply,
         Err(_) => anyhow::bail!("the LLM did not answer within {timeout:?}"),
     }
 }
 
-/// The configured key, or the env-var fallback when `[llm] api_key` is empty.
-fn resolve_api_key(config: &LlmConfig) -> anyhow::Result<String> {
+/// The key to send: `[llm] api_key`, else `WHISRS_OPENAI_API_KEY` when it is
+/// set (even empty), else `WHISRS_GROQ_API_KEY`, read through `env`. `None`
+/// for a server on this machine ([`is_local_url`]) with no key anywhere: it
+/// is sent no Authorization header.
+fn resolve_api_key(
+    config: &LlmConfig,
+    env: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<String>> {
     if !config.api_key.is_empty() {
-        return Ok(config.api_key.clone());
+        return Ok(Some(config.api_key.clone()));
     }
-    // Fall back to env vars.
-    let key = std::env::var("WHISRS_OPENAI_API_KEY")
-        .or_else(|_| std::env::var("WHISRS_GROQ_API_KEY"))
+    let key = env("WHISRS_OPENAI_API_KEY")
+        .or_else(|| env("WHISRS_GROQ_API_KEY"))
         .unwrap_or_default();
-    if key.is_empty() {
-        anyhow::bail!(
-            "No LLM API key configured.\n\
-             Add [llm] api_key to config.toml, or set WHISRS_OPENAI_API_KEY.\n\
-             Run 'whisrs setup' to configure."
-        );
+    if !key.is_empty() {
+        return Ok(Some(key));
     }
-    Ok(key)
+    if is_local_url(&config.api_url) {
+        return Ok(None);
+    }
+    Err(anyhow::anyhow!(
+        "No LLM API key configured.\n\
+         Add [llm] api_key to config.toml, or set WHISRS_OPENAI_API_KEY.\n\
+         Run 'whisrs setup' to configure."
+    ))
+}
+
+/// Whether `url` is a server on this machine (localhost, 127.0.0.1 or ::1),
+/// which needs no key.
+pub fn is_local_url(url: &str) -> bool {
+    local_server(url).is_some()
+}
+
+/// The `host:port` of `url` when it is a server on this machine
+/// ([`is_local_url`]).
+fn local_server(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url.trim()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1") {
+        return None;
+    }
+    Some(match url.port_or_known_default() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
 }
 
 /// How much of an error answer's body an error carries.
@@ -507,7 +585,7 @@ fn is_temperature_refusal(body: &str) -> bool {
 /// translating, drafting), which is not what needed fixing.
 async fn chat_with_key(
     config: &LlmConfig,
-    api_key: &str,
+    api_key: Option<&str>,
     messages: Vec<ChatMessage>,
 ) -> anyhow::Result<ChatReply> {
     let endpoint = (config.api_url.clone(), config.model.clone());
@@ -548,24 +626,13 @@ async fn chat_with_key(
         return Err(status_error(status, &body));
     };
 
-    let chat_response: ChatResponse = response
-        .json()
-        .await
-        .map_err(reqwest::Error::without_url)
-        .context("failed to parse LLM response")?;
-
-    let reply = chat_response
-        .choices
-        .into_iter()
-        .next()
-        .map(|c| ChatReply {
-            content: c.message.content,
-            finish_reason: c.finish_reason,
-        })
-        .unwrap_or(ChatReply {
-            content: String::new(),
-            finish_reason: None,
-        });
+    let reply = reply_from(
+        response
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("failed to parse LLM response")?,
+    );
 
     info!("llm: LLM returned {} chars", reply.content.len());
     Ok(reply)
@@ -574,20 +641,24 @@ async fn chat_with_key(
 async fn post_chat(
     client: &reqwest::Client,
     config: &LlmConfig,
-    api_key: &str,
+    api_key: Option<&str>,
     request: &ChatRequest,
 ) -> anyhow::Result<reqwest::Response> {
-    client
-        .post(&config.api_url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json")
+    let mut post = client.post(&config.api_url);
+    if let Some(key) = api_key {
+        post = post.header("Authorization", format!("Bearer {key}"));
+    }
+    post.header("Content-Type", "application/json")
         .json(request)
         .send()
         .await
         // Without the URL, which some endpoints carry a key in: the error
         // reaches recording.json when the LLM names speakers.
         .map_err(reqwest::Error::without_url)
-        .context("failed to reach the LLM API; check your internet connection")
+        .with_context(|| match local_server(&config.api_url) {
+            Some(server) => format!("could not reach the LLM server at {server}; is it running?"),
+            None => "failed to reach the LLM API; check your internet connection".to_string(),
+        })
 }
 
 fn status_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
@@ -619,45 +690,96 @@ mod tests {
 
     /// `chat` posts the messages as given and returns the reply untouched:
     /// a fenced answer keeps its fence for the caller to read. A set
-    /// `reasoning_effort` goes with them.
+    /// `reasoning_effort` goes with them. A key goes out as a bearer token; a
+    /// server on this machine with no key anywhere is sent no Authorization
+    /// header.
     #[tokio::test]
     async fn chat_returns_the_reply_as_it_arrived() {
-        use crate::transcription::test_server::serve_once;
+        use crate::transcription::test_server::serve_responses;
+        const REPLY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"```json\n{\"S1\": null}\n```"}}]}"#;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
-        let server = tokio::spawn(serve_once(
-            listener,
-            r#"{"choices":[{"message":{"role":"assistant","content":"```json\n{\"S1\": null}\n```"}}]}"#,
-        ));
-        let config = LlmConfig {
+        let server = tokio::spawn(serve_responses(listener, vec![(200, REPLY), (200, REPLY)]));
+        let configured = LlmConfig {
             reasoning_effort: Some("low".into()),
             ..local(url)
         };
-        let reply = chat(
-            &config,
-            vec![
+        let keyless = LlmConfig {
+            api_key: String::new(),
+            ..configured.clone()
+        };
+        let rows = [
+            ("a configured key", configured, Some("Bearer local-key")),
+            ("a local server with no key", keyless, None),
+        ];
+        for (name, config, _) in &rows {
+            // No env vars: a key in the shell running the tests stays out.
+            let key = resolve_api_key(config, |_| None).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            let messages = vec![
                 ChatMessage::system("sys"),
                 ChatMessage::user("hello".into()),
-            ],
-            Duration::from_secs(10),
-        )
-        .await
-        .unwrap();
-        assert_eq!(reply, "```json\n{\"S1\": null}\n```");
-        let request = server.await.unwrap();
-        assert_eq!(request.header("authorization"), Some("Bearer local-key"));
-        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-        assert_eq!(body["model"], "local-model");
-        assert_eq!(body["messages"][0]["role"], "system");
-        assert_eq!(body["messages"][1]["content"], "hello");
-        assert_eq!(body["reasoning_effort"], "low");
+            ];
+            let reply = chat_with_key(config, key.as_deref(), messages)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!(reply.content, "```json\n{\"S1\": null}\n```", "{name}");
+        }
+        for ((name, _, auth), request) in rows.iter().zip(server.await.unwrap()) {
+            assert_eq!(request.header("authorization"), *auth, "{name}");
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["model"], "local-model", "{name}");
+            assert_eq!(body["messages"][0]["role"], "system", "{name}");
+            assert_eq!(body["messages"][1]["content"], "hello", "{name}");
+            assert_eq!(body["reasoning_effort"], "low", "{name}");
+        }
     }
 
-    /// An answer that is not a chat completion, and an error answer, leave
-    /// the URL out and carry at most 300 characters of the body.
+    /// What a caller gets of a reply: the answer, never a thinking model's
+    /// reasoning. A reply that is all reasoning, or `null`, is empty, which
+    /// every caller already refuses.
+    #[test]
+    fn a_reply_carries_the_answer_without_its_reasoning() {
+        use serde_json::json;
+        for (name, content, want) in [
+            (
+                "a lone close tag",
+                json!("The user wants the Arch command.\n</think>\n\nsudo pacman -S steam"),
+                "sudo pacman -S steam",
+            ),
+            (
+                "a complete block",
+                json!(
+                    "<think>\nThe user wants the Arch command.\n</think>\n\nsudo pacman -S steam"
+                ),
+                "sudo pacman -S steam",
+            ),
+            (
+                "several close tags",
+                json!("first</think>second</think>sudo pacman -S steam"),
+                "sudo pacman -S steam",
+            ),
+            (
+                "an unclosed block after the answer",
+                json!("sudo pacman -S steam\n<think>Was that"),
+                "sudo pacman -S steam",
+            ),
+            ("cut off while thinking", json!("<think>The user wants"), ""),
+            ("null content", json!(null), ""),
+        ] {
+            let response: ChatResponse = serde_json::from_value(json!({
+                "choices": [{"message": {"role": "assistant", "content": content}}]
+            }))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(reply_from(response).content, want, "{name}");
+        }
+    }
+
+    /// An answer that is not a chat completion, an error answer, and a server
+    /// on this machine that is not running leave the URL out; an answer
+    /// carries at most 300 characters of the body.
     #[tokio::test]
     async fn chat_errors_are_short_and_leave_the_url_out() {
         use crate::transcription::test_server::serve_responses;
@@ -688,6 +810,16 @@ mod tests {
             "LLM API: invalid API key; check [llm] api_key in config.toml"
         );
         server.await.unwrap();
+        let (_closed, addr) = crate::transcription::test_server::refused_addr();
+        let unreachable = local(format!("http://{addr}/v1/chat/completions?key=s3cret"));
+        let err = chat(&unreachable, Vec::new(), Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("could not reach the LLM server at {addr}; is it running?")
+        );
+        assert!(!format!("{err:#}").contains("s3cret"), "{err:#}");
     }
 
     /// Any other 400 is an error, sent once. An unset `reasoning_effort`
