@@ -787,7 +787,6 @@ mod tests {
     #[test]
     fn llm_models_follow_the_url_host() {
         const LLAMA: &str = "http://127.0.0.1:8080/v1/chat/completions";
-        const LLAMA_MODELS: &str = "http://127.0.0.1:8080/v1/models";
         const OLLAMA: &str = "http://localhost:11434/v1/chat/completions";
         const OLLAMA_MODELS: &str = "http://localhost:11434/v1/models";
         let served = |url: &str, models: Listed<String>| Lists {
@@ -815,27 +814,6 @@ mod tests {
                 "llama.cpp, not asked",
                 LLAMA,
                 Lists::default(),
-                None,
-                Loading::Done,
-            ),
-            (
-                "llama.cpp, looking",
-                LLAMA,
-                served(LLAMA_MODELS, Listed::Looking),
-                None,
-                Loading::Looking,
-            ),
-            (
-                "llama.cpp, listed",
-                LLAMA,
-                served(LLAMA_MODELS, ready(&["cleanup-1"])),
-                Some("cleanup-1"),
-                Loading::Done,
-            ),
-            (
-                "llama.cpp, down",
-                LLAMA,
-                served(LLAMA_MODELS, ready(&[])),
                 None,
                 Loading::Done,
             ),

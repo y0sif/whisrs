@@ -738,8 +738,8 @@ and to every
 .B [[llm_commands]]
 entry: both type the model's reply at the cursor.
 .PP
-A thinking model's reasoning (\fB<think>\fR blocks) is dropped from every LLM
-reply, summaries and speaker names included.
+A thinking model's reasoning blocks, such as \fB<think>\fR...\fB</think>\fR, are
+dropped from every LLM reply, summaries and speaker names included.
 A reply wrapped entirely in a Markdown code fence is unwrapped before it is
 typed; a fence is never what you wanted at the cursor. A reply that contains
 several fenced blocks is prose about code, not a wrapper, and is left alone.

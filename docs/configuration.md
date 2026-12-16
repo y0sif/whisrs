@@ -153,8 +153,7 @@ logs an `is_terminal_class(...)` line with the verdict.
 
 Three features send text to the `[llm]` chat endpoint, which can be any OpenAI-compatible
 `/chat/completions` URL. One at `localhost`, `127.0.0.1` or `[::1]` needs no key: a
-[llama.cpp](#a-local-model), Ollama or LM Studio server on your machine. A thinking model's
-reasoning (`<think>` blocks) is dropped from every reply.
+[llama.cpp](#a-local-model), Ollama or LM Studio server on your machine.
 
 - **Command mode** (`whisrs command`, `[hotkeys] command`) rewrites the selection:
   highlight some text, press the key and say what to do with it ("make this formal"). It
@@ -163,9 +162,9 @@ reasoning (`<think>` blocks) is dropped from every reply.
 - **`[[llm_commands]]`**: each entry has its own hotkey (or `whisrs llm-command <name>`).
   Dictate, the LLM applies the entry's `instruction`, and the result is typed.
 - **`[general] llm_post_process = true`** runs every batch dictation through
-  `llm_instruction`, a cleanup pass by default. If the LLM fails, times out (30 s) or
-  returns nothing, the raw transcript is typed. `whisrs log` tags a rewritten one
-  `<backend>+llm`.
+  `llm_instruction`, a cleanup pass by default. If the LLM fails, times out (30 s; command
+  mode and entries wait 2 minutes) or returns nothing, the raw transcript is typed.
+  `whisrs log` tags a rewritten one `<backend>+llm`.
 
 An entry's `set_hotkey` (or `whisrs llm-command-set <name>`) makes the selected text its new
 instruction, saved to the file and applied at once. Write an instruction that names the
@@ -183,7 +182,8 @@ instruction = "Translate the following text into German. Return only the transla
 ### A local model
 
 To keep the text on your machine, run llama.cpp's `llama-server` (a distro package or a
-llama.cpp release) with a model that handles both cleanup and command mode, thinking off:
+llama.cpp release) with a model that handles both cleanup and command mode, thinking off, or
+each reply takes tens of seconds and post-processing falls back to the raw transcript:
 
 ```sh
 llama-server -hf nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB:Q4_K_M --reasoning-budget 0 -c 16384 --port 8080

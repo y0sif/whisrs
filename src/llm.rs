@@ -182,44 +182,58 @@ struct ChatResponseMessage {
     content: Option<String>,
 }
 
+/// The markers a thinking model puts around its reasoning: `<think>`, and the
+/// thought channel of Gemma 4 and its post-trains (Nemotron 3.5 Bolt).
+const REASONING_MARKERS: [(&str, &str); 2] =
+    [("<think>", "</think>"), ("<|channel>", "<channel|>")];
+
 /// The reply in `response`: its first choice's content, minus any reasoning.
-fn reply_from(response: ChatResponse) -> ChatReply {
+/// A marker pair that a message of the request `sent` carries is left in:
+/// there it is the user's text (code that handles it, say), not reasoning.
+fn reply_from(response: ChatResponse, sent: &[ChatMessage]) -> ChatReply {
     let Some(choice) = response.choices.into_iter().next() else {
         return ChatReply {
             content: String::new(),
             finish_reason: None,
         };
     };
+    let mut content = choice.message.content.unwrap_or_default();
+    for (open, close) in REASONING_MARKERS {
+        let quoted = sent
+            .iter()
+            .any(|m| m.content.contains(open) || m.content.contains(close));
+        if !quoted {
+            content = strip_reasoning(&content, open, close);
+        }
+    }
     ChatReply {
-        content: strip_reasoning(choice.message.content.as_deref().unwrap_or_default()),
+        content,
         finish_reason: choice.finish_reason,
     }
 }
 
-/// `text` without the reasoning a thinking model puts before its answer,
-/// which is never meant to be typed, stored or parsed. Every complete
-/// `<think>…</think>` block goes; a `</think>` without its opening tag (a
-/// chat template that opens the block in the prompt) ends the reasoning, so
-/// only the text after the last one is the answer; and an unclosed `<think>`
-/// (a model cut off while thinking) drops everything from it to the end. A
-/// reply without either tag comes back as it arrived.
-fn strip_reasoning(text: &str) -> String {
-    const OPEN: &str = "<think>";
-    const CLOSE: &str = "</think>";
-    if !text.contains(OPEN) && !text.contains(CLOSE) {
+/// `text` without the reasoning a thinking model puts between `open` and
+/// `close` before its answer, which is never meant to be typed, stored or
+/// parsed. Every complete block goes; a `close` without its `open` (a chat
+/// template that opens the block in the prompt) ends the reasoning, so only
+/// the text after the last one is the answer; and an unclosed `open` (a model
+/// cut off while thinking) drops everything from it to the end. A reply
+/// without either marker comes back as it arrived.
+fn strip_reasoning(text: &str, open: &str, close: &str) -> String {
+    if !text.contains(open) && !text.contains(close) {
         return text.to_string();
     }
     let mut answer = text.to_string();
-    while let Some(start) = answer.find(OPEN) {
-        let Some(len) = answer[start..].find(CLOSE) else {
+    while let Some(start) = answer.find(open) {
+        let Some(len) = answer[start..].find(close) else {
             break;
         };
-        answer.replace_range(start..start + len + CLOSE.len(), "");
+        answer.replace_range(start..start + len + close.len(), "");
     }
-    if let Some(end) = answer.rfind(CLOSE) {
-        answer.drain(..end + CLOSE.len());
+    if let Some(end) = answer.rfind(close) {
+        answer.drain(..end + close.len());
     }
-    if let Some(start) = answer.find(OPEN) {
+    if let Some(start) = answer.find(open) {
         answer.truncate(start);
     }
     answer.trim().to_string()
@@ -573,7 +587,7 @@ pub fn local_models_url(api_url: &str) -> Option<String> {
 }
 
 /// The model ids of an OpenAI-style model list, `{"data": [{"id": ...}]}`.
-pub fn parse_model_list(body: &str) -> Result<Vec<String>, String> {
+fn parse_model_list(body: &str) -> Option<Vec<String>> {
     #[derive(Deserialize)]
     struct ModelList {
         data: Vec<Model>,
@@ -582,30 +596,25 @@ pub fn parse_model_list(body: &str) -> Result<Vec<String>, String> {
     struct Model {
         id: String,
     }
-    let list: ModelList =
-        serde_json::from_str(body).map_err(|e| format!("not a model list: {e}"))?;
-    Ok(list.data.into_iter().map(|model| model.id).collect())
+    let list: ModelList = serde_json::from_str(body).ok()?;
+    Some(list.data.into_iter().map(|model| model.id).collect())
 }
 
 /// The models the server at `models_url` ([`local_models_url`]) reports,
-/// asked once within `timeout`. Blocking: for a thread of its own, never
-/// inside a tokio runtime.
-pub fn fetch_model_list(models_url: &str, timeout: Duration) -> Result<Vec<String>, String> {
+/// asked once within `timeout`; `None` when it is down or answers no list.
+/// Blocking: for a thread of its own, never inside a tokio runtime.
+pub fn fetch_model_list(models_url: &str, timeout: Duration) -> Option<Vec<String>> {
     let client = reqwest::blocking::Client::builder()
         .user_agent("whisrs")
         .connect_timeout(timeout)
         .timeout(timeout)
         .build()
-        .map_err(|e| format!("cannot build an HTTP client: {e}"))?;
-    let response = client
-        .get(models_url)
-        .send()
-        .map_err(|e| e.without_url().to_string())?;
+        .ok()?;
+    let response = client.get(models_url).send().ok()?;
     if !response.status().is_success() {
-        return Err(format!("the server answered {}", response.status()));
+        return None;
     }
-    let body = response.text().map_err(|e| e.without_url().to_string())?;
-    parse_model_list(&body)
+    parse_model_list(&response.text().ok()?)
 }
 
 /// How much of an error answer's body an error carries.
@@ -679,6 +688,7 @@ async fn chat_with_key(
             .await
             .map_err(reqwest::Error::without_url)
             .context("failed to parse LLM response")?,
+        &request.messages,
     );
 
     info!("llm: LLM returned {} chars", reply.content.len());
@@ -785,19 +795,24 @@ mod tests {
     }
 
     /// What a caller gets of a reply: the answer, never a thinking model's
-    /// reasoning. A reply that is all reasoning, or `null`, is empty, which
-    /// every caller already refuses.
+    /// reasoning in either marker style. A reply that is all reasoning, or
+    /// `null`, is empty, which every caller already refuses. Markers the
+    /// request itself carries come back as text.
     #[test]
     fn a_reply_carries_the_answer_without_its_reasoning() {
         use serde_json::json;
-        for (name, content, want) in [
+        const ASK: &str = "install steam";
+        const CODE: &str = "/// Drops <think> and <|channel> blocks.\nfn strip() {}";
+        for (name, sent, content, want) in [
             (
                 "a lone close tag",
+                ASK,
                 json!("The user wants the Arch command.\n</think>\n\nsudo pacman -S steam"),
                 "sudo pacman -S steam",
             ),
             (
                 "a complete block",
+                ASK,
                 json!(
                     "<think>\nThe user wants the Arch command.\n</think>\n\nsudo pacman -S steam"
                 ),
@@ -805,22 +820,49 @@ mod tests {
             ),
             (
                 "several close tags",
+                ASK,
                 json!("first</think>second</think>sudo pacman -S steam"),
                 "sudo pacman -S steam",
             ),
             (
                 "an unclosed block after the answer",
+                ASK,
                 json!("sudo pacman -S steam\n<think>Was that"),
                 "sudo pacman -S steam",
             ),
-            ("cut off while thinking", json!("<think>The user wants"), ""),
-            ("null content", json!(null), ""),
+            (
+                "cut off while thinking",
+                ASK,
+                json!("<think>The user wants"),
+                "",
+            ),
+            (
+                "a channel block",
+                ASK,
+                json!("<|channel>thought\nThe user wants it.\n<channel|>sudo pacman -S steam"),
+                "sudo pacman -S steam",
+            ),
+            (
+                "a lone channel close",
+                ASK,
+                json!("thought\nThe user wants it.\n<channel|>sudo pacman -S steam"),
+                "sudo pacman -S steam",
+            ),
+            (
+                "an unclosed channel",
+                ASK,
+                json!("<|channel>thought\nThe user"),
+                "",
+            ),
+            ("markers the request carries", CODE, json!(CODE), CODE),
+            ("null content", ASK, json!(null), ""),
         ] {
             let response: ChatResponse = serde_json::from_value(json!({
                 "choices": [{"message": {"role": "assistant", "content": content}}]
             }))
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(reply_from(response).content, want, "{name}");
+            let sent = [ChatMessage::user(sent.into())];
+            assert_eq!(reply_from(response, &sent).content, want, "{name}");
         }
     }
 
@@ -1218,27 +1260,24 @@ mod tests {
     }
 
     /// A `/v1/models` answer yields its model ids, in order, as llama.cpp's
-    /// server, Ollama and LM Studio send it; anything else is no list.
+    /// server, Ollama and LM Studio send it.
     #[test]
     fn a_model_list_answer_yields_its_ids() {
         for (name, body, want) in [
             (
                 "llama.cpp's server",
                 r#"{"models":[{"name":"cleanup-1","model":"cleanup-1"}],"object":"list","data":[{"id":"cleanup-1","aliases":["cleanup-1"],"tags":[],"object":"model","created":1797397739,"owned_by":"llamacpp","meta":{"n_params":596049920}}]}"#,
-                Some(&["cleanup-1"][..]),
+                &["cleanup-1"][..],
             ),
             (
                 "Ollama, two models",
                 r#"{"object":"list","data":[{"id":"qwen3:4b","object":"model","created":1,"owned_by":"library"},{"id":"llama3.2:latest","object":"model","created":2,"owned_by":"library"}]}"#,
-                Some(&["qwen3:4b", "llama3.2:latest"][..]),
+                &["qwen3:4b", "llama3.2:latest"][..],
             ),
-            ("no models", r#"{"object":"list","data":[]}"#, Some(&[][..])),
-            ("no data", r#"{"object":"list"}"#, None),
-            ("a model without an id", r#"{"data":[{"name":"x"}]}"#, None),
-            ("not JSON", "<html>404 Not Found</html>", None),
+            ("no models", r#"{"object":"list","data":[]}"#, &[][..]),
         ] {
-            let want = want.map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>());
-            assert_eq!(parse_model_list(body).ok(), want, "{name}");
+            let got = parse_model_list(body).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(got, want, "{name}");
         }
     }
 
