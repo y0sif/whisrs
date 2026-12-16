@@ -19,11 +19,20 @@ subcommand runs an onboarding wizard and does not require the daemon.
 .B setup
 Open the onboarding wizard, a full\-screen TUI, one step at a time: the
 transcription backend; its API key (with a test, below), its server, or a
-whisper.cpp model to download with a progress bar
+local model to download with a progress bar
 .RB ( Enter
 downloads one not on disk and goes on once it is done,
 .B Esc
-cancels it and leaves no partial file); the language; the microphone, with
+cancels it and leaves no partial file; a
+.B local\-transcribe
+model is picked from its catalog, with its languages and size, left to the
+language (or given as the full path of a
+.I .gguf
+file of your own), and downloads on the language step, kept only when its
+sha256 matches; its device, auto, cpu or gpu, is on the model step); the
+language (with
+.BR local\-transcribe ,
+one its model takes); the microphone, with
 a live level meter; filler removal, tones, the overlay and its theme; the
 typing backend; then the optional modes, each asked first (Set it up or
 Skip): recording, command mode, read aloud and Jarvis (one
@@ -68,7 +77,12 @@ a
 variable wins over a backend's key in the file, and fills in for an empty
 .B [llm] api_key
 (an ASR sidecar is sent half a second of silence; a whisper model file is
-checked to be one); on read aloud it says a sample sentence with the voice
+checked to be one; a
+.B local\-transcribe
+model file is checked to be a GGUF one, and
+.B whisrs\-engine
+to answer in this build's protocol); on read aloud it says a sample
+sentence with the voice
 picked, and any key stops it,
 .B s
 skips an optional step, at its question or midway (none of a skipped

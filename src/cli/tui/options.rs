@@ -25,7 +25,7 @@ pub struct Device {
     pub monitor: bool,
 }
 
-/// A whisper model in the models folder.
+/// A model file in the models folder: whisper's or a `.gguf`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelFile {
     pub path: PathBuf,
@@ -222,7 +222,7 @@ pub fn options(field: &Field, path: &str, form: &Form, lists: &Lists) -> Options
             let (picks, loading) = source_picks(*from, config, lists);
             Options {
                 picks,
-                unset: unset.map(str::to_string),
+                unset: unset.map(|unset| unset_text(path, unset, config)),
                 open: true,
                 loading,
             }
@@ -281,6 +281,14 @@ fn choice_picks(path: &str, choices: &[Opt], form: &Form, lists: &Lists) -> Vec<
             if path.starts_with("agents.") && path.ends_with(".harness") {
                 pick.note = harness_note(path, opt.0, form, lists);
             }
+            if path == "local-transcribe.device" && opt.0 == "gpu" && !schema::GPU_BUILD {
+                pick.refused = Some((
+                    "no GPU build".to_string(),
+                    "this whisrs was built without a GPU backend (vulkan, cuda or hipblas), so \
+                     the model cannot load on a GPU: pick auto or cpu"
+                        .to_string(),
+                ));
+            }
             pick
         })
         .collect()
@@ -333,6 +341,9 @@ pub fn unset_text(path: &str, unset: &str, config: &Config) -> String {
                 .unwrap_or_else(|| config.general.language.clone()),
         ),
         "recording.mic_device" => Some(config.audio.device.clone()),
+        "local-transcribe.model" => {
+            whisrs::default_transcribe_model(&config.general.language).map(|m| m.id.to_string())
+        }
         _ => None,
     };
     match value {
@@ -413,14 +424,85 @@ fn source_picks(from: Source, config: &Config, lists: &Lists) -> (Vec<Pick>, Loa
             (picks, loading)
         }
         Source::ModelFiles => {
-            let loading = loading_of(&lists.models);
-            let picks = match &lists.models {
-                Listed::Ready(files) => files.iter().map(model_pick).collect(),
+            let mut loading = loading_of(&lists.models);
+            let picks: Vec<Pick> = match &lists.models {
+                Listed::Ready(files) => files
+                    .iter()
+                    .filter(|f| file_name(f).starts_with("ggml-"))
+                    .map(model_pick)
+                    .collect(),
                 _ => Vec::new(),
             };
+            if picks.is_empty() && lists.ready(ListKind::Models) {
+                loading = Loading::Failed(
+                    "no ggml-*.bin in the models folder: whisrs setup downloads one".to_string(),
+                );
+            }
             (picks, loading)
         }
+        Source::TranscribeModels => {
+            let files = match &lists.models {
+                Listed::Ready(files) => files.as_slice(),
+                _ => &[],
+            };
+            let language = config.general.language.trim();
+            let auto = catalog::transcribe_language(language).is_none();
+            let mut picks: Vec<Pick> = catalog::TRANSCRIBE_MODELS
+                .iter()
+                .map(|m| {
+                    let languages = match m.languages {
+                        [one] => one.to_string(),
+                        all => format!("{} languages", all.len()),
+                    };
+                    let have = files.iter().any(|f| file_name(f) == m.file);
+                    // What sets them apart first, a language it lacks
+                    // before all: a long one is cut, a note after it too.
+                    let lacks = if auto || m.lists_language(language) {
+                        String::new()
+                    } else {
+                        format!("does not take {language}, ")
+                    };
+                    Pick {
+                        value: m.id.to_string(),
+                        label: m.id.to_string(),
+                        about: format!(
+                            "{lacks}{}{}, {languages}, {}, {}, {}",
+                            size(m.bytes),
+                            if have { ", downloaded" } else { "" },
+                            if m.vocabulary {
+                                "vocabulary"
+                            } else {
+                                "no vocabulary"
+                            },
+                            m.license,
+                            m.label,
+                        ),
+                        note: None,
+                        refused: None,
+                    }
+                })
+                .collect();
+            // The other .gguf files: a catalog model's is listed by its id.
+            picks.extend(
+                files
+                    .iter()
+                    .filter(|f| {
+                        let name = file_name(f);
+                        name.ends_with(".gguf")
+                            && !catalog::TRANSCRIBE_MODELS.iter().any(|m| m.file == name)
+                    })
+                    .map(model_pick),
+            );
+            (picks, loading_of(&lists.models))
+        }
     }
+}
+
+/// A model file's name.
+fn file_name(file: &ModelFile) -> String {
+    file.path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
 fn loading_of<T>(listed: &Listed<T>) -> Loading {
@@ -442,13 +524,9 @@ fn device_pick(device: &Device) -> Pick {
 }
 
 fn model_pick(file: &ModelFile) -> Pick {
-    let name = file
-        .path
-        .file_name()
-        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     Pick {
         value: file.path.to_string_lossy().into_owned(),
-        label: name,
+        label: file_name(file),
         about: size(file.size),
         note: None,
         refused: None,
@@ -468,8 +546,8 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
-/// The `ggml-*.bin` files in `dir`, by name; `home` shortens the folder
-/// to `~` in what it says.
+/// The model files in `dir`, whisper's `ggml-*.bin` and `.gguf` ones, by
+/// name; `home` shortens the folder to `~` in what it says.
 pub fn model_files(dir: &Path, home: Option<&str>) -> Result<Vec<ModelFile>, String> {
     let shown = super::tilde(dir, home);
     let entries = std::fs::read_dir(dir).map_err(|e| match e.kind() {
@@ -484,7 +562,7 @@ pub fn model_files(dir: &Path, home: Option<&str>) -> Result<Vec<ModelFile>, Str
         .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            name.starts_with("ggml-") && name.ends_with(".bin")
+            (name.starts_with("ggml-") && name.ends_with(".bin")) || name.ends_with(".gguf")
         })
         .filter_map(|entry| {
             let meta = entry.metadata().ok()?;
@@ -497,7 +575,7 @@ pub fn model_files(dir: &Path, home: Option<&str>) -> Result<Vec<ModelFile>, Str
     files.sort_by(|a, b| a.path.cmp(&b.path));
     if files.is_empty() {
         return Err(format!(
-            "no ggml-*.bin in {}: whisrs setup downloads one",
+            "no models in {}: whisrs setup downloads one",
             shown.display()
         ));
     }
@@ -763,23 +841,99 @@ mod tests {
         assert_eq!(harness.find("claude").unwrap().note, None);
     }
 
+    /// The models folder lists whisper's `ggml-*.bin` and the `.gguf`
+    /// files. Whisper's row offers its own; local-transcribe's the catalog,
+    /// each marked when downloaded or when it does not take the language,
+    /// then the other `.gguf` files, and unset says which model the
+    /// language picks.
     #[test]
-    fn model_files_are_the_ggml_bins_by_name() {
+    fn model_files_are_offered_to_their_backend() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ggml-small.en.bin"), vec![0u8; 2_000_000]).unwrap();
-        std::fs::write(dir.path().join("ggml-base.en.bin"), b"x").unwrap();
-        std::fs::write(dir.path().join("ggml-base.en.bin.part"), b"x").unwrap();
-        std::fs::write(dir.path().join("notes.txt"), b"x").unwrap();
+        for name in [
+            "ggml-base.en.bin",
+            "ggml-base.en.bin.part",
+            "cohere-transcribe-2.0-nano-Q8_0.gguf",
+            "own.gguf",
+            "own.gguf.1-2.part",
+            "notes.txt",
+        ] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
         let files = model_files(dir.path(), None).unwrap();
-        let names: Vec<String> = files
-            .iter()
-            .map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, ["ggml-base.en.bin", "ggml-small.en.bin"]);
-        assert_eq!(size(files[1].size), "2 MB");
+        let names: Vec<String> = files.iter().map(file_name).collect();
+        assert_eq!(
+            names,
+            [
+                "cohere-transcribe-2.0-nano-Q8_0.gguf",
+                "ggml-base.en.bin",
+                "ggml-small.en.bin",
+                "own.gguf"
+            ]
+        );
+        assert_eq!(size(files[2].size), "2 MB");
         assert!(model_files(&dir.path().join("none"), None)
             .unwrap_err()
             .contains("whisrs setup downloads one"));
+
+        let lists = Lists {
+            models: Listed::Ready(files.clone()),
+            ..Lists::default()
+        };
+        let de = form("[general]\nlanguage = \"de\"\n");
+        let row = |path: &str, f: &Form, lists: &Lists| options(field(path), path, f, lists);
+        let whisper = row("local-whisper.model_path", &de, &lists);
+        let labels: Vec<&str> = whisper.picks.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["ggml-base.en.bin", "ggml-small.en.bin"]);
+        let transcribe = row("local-transcribe.model", &de, &lists);
+        let own = dir.path().join("own.gguf").display().to_string();
+        assert_eq!(
+            values(&transcribe),
+            [
+                "parakeet-unified-en",
+                "cohere-2-nano",
+                "parakeet-v3",
+                "cohere-2",
+                own.as_str()
+            ]
+        );
+        let pick = |id: &str| transcribe.find(id).unwrap().clone();
+        assert_eq!(
+            pick("cohere-2-nano").about,
+            "528 MB, downloaded, 14 languages, no vocabulary, Apache-2.0, Cohere Transcribe 2 \
+             Nano"
+        );
+        assert_eq!(
+            pick("parakeet-unified-en").about,
+            "does not take de, 731 MB, en, vocabulary, NVIDIA Open Model License, Parakeet \
+             Unified (English)"
+        );
+        assert!(pick("parakeet-v3")
+            .about
+            .starts_with("740 MB, 25 languages"));
+        assert_eq!(
+            transcribe.unset.as_deref(),
+            Some("by language (cohere-2-nano)")
+        );
+        assert!(transcribe.open);
+
+        // A folder of .gguf files only has no whisper model to offer.
+        let gguf_only = Lists {
+            models: Listed::Ready(vec![files[3].clone()]),
+            ..Lists::default()
+        };
+        let whisper = row("local-whisper.model_path", &de, &gguf_only);
+        assert!(whisper.picks.is_empty());
+        assert!(
+            matches!(whisper.loading, Loading::Failed(why) if why.starts_with("no ggml-*.bin"))
+        );
+
+        // gpu is refused in a build without a GPU backend.
+        let device = row("local-transcribe.device", &de, &lists);
+        assert_eq!(
+            device.find("gpu").unwrap().refused.is_some(),
+            !schema::GPU_BUILD
+        );
     }
 
     #[test]

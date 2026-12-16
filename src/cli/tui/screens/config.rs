@@ -29,7 +29,7 @@ use toml::Value;
 use whisrs::config::keys::{self, KeySummary};
 use whisrs::config::profile;
 use whisrs::config::setup::key_test::{
-    Outcome as Checked, Source as KeySource, Target as TestTarget, Tested,
+    Model, Outcome as Checked, Source as KeySource, Target as TestTarget, Tested,
 };
 use whisrs::config::vocabulary::{self, VocabularyBaseline};
 use whisrs::config::write::{self, ExistingConfig};
@@ -1554,7 +1554,8 @@ impl ConfigScreen {
                     },
                     None => Outcome::say(
                         Tone::Muted,
-                        "t tests a key: it works on the api_key rows and the whisper model",
+                        "t tests a key: it works on the api_key rows and the whisper and \
+                         local-transcribe models",
                     ),
                 }
             }
@@ -2382,6 +2383,7 @@ pub fn key_target(path: &str) -> Option<TestTarget> {
         "asr-sidecar.api_key" => backend("asr-sidecar"),
         "openai-compatible-realtime.api_key" => backend("openai-compatible-realtime"),
         "local-whisper.model_path" => backend("local-whisper"),
+        "local-transcribe.model" => backend("local-transcribe"),
         "tts.api_key" => Some(TestTarget::Tts),
         "llm.api_key" => Some(TestTarget::Llm),
         _ => None,
@@ -2398,7 +2400,9 @@ pub fn test_word(test: &Test, spin: usize, ui: &Ui) -> (String, Tone) {
     };
     let (word, tone) = match &tested.outcome {
         Checked::Valid { .. } => ("valid", Tone::Ok),
-        Checked::Model(whisrs::config::setup::key_test::Model::Ggml(_)) => ("a model", Tone::Ok),
+        Checked::Model(Model::Ggml(_)) => ("a model", Tone::Ok),
+        Checked::Model(Model::Ready { .. }) => ("ready", Tone::Ok),
+        Checked::Model(Model::Unusable(_)) => ("not ready", Tone::Error),
         Checked::Model(_) => ("not a model", Tone::Error),
         Checked::Rejected => ("rejected", Tone::Error),
         Checked::Malformed => ("not a key", Tone::Error),
@@ -2513,7 +2517,7 @@ fn source(kind: &Kind) -> Option<schema::Source> {
 /// The check a typed or picked value of `kind` goes through.
 fn check_of(kind: &Kind) -> Option<Check> {
     match kind {
-        Kind::Text { check, .. } | Kind::Suggest { check, .. } => *check,
+        Kind::Text { check, .. } | Kind::Suggest { check, .. } | Kind::Path { check, .. } => *check,
         Kind::Color => Some(schema::check_color),
         Kind::Hotkey { .. } => Some(schema::check_hotkey),
         Kind::List {
@@ -2640,6 +2644,9 @@ fn shown(screen: &ConfigScreen, field: &Field, path: &str, env: &Env, ui: &Ui) -
         Kind::Path { unset: None, .. } if text.is_none_or(|text| text.trim().is_empty()) => {
             Shown::muted("not set")
         }
+        Kind::Path {
+            unset: Some(unset), ..
+        } if text.is_none() => Shown::muted(options::unset_text(path, unset, config)),
         Kind::Text { unset, .. } | Kind::Path { unset, .. } => typed(text, *unset, ui),
         Kind::Suggest {
             unset: Some(unset), ..

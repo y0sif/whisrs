@@ -1,9 +1,9 @@
-# GPU Acceleration (local whisper.cpp)
+# GPU Acceleration
 
-The default build, and every prebuilt tarball that ships whisper.cpp at all,
-runs it on the CPU. If you use the `local-whisper` backend, building with a GPU
-feature moves the model onto your GPU and cuts dictation latency from seconds to
-near-instant:
+The default build, and every prebuilt tarball, runs the
+[offline models](configuration.md#offline-models) on the CPU. If you use
+`local-whisper` or `local-transcribe`, building with a GPU feature moves the
+model onto your GPU and cuts dictation latency from seconds to near-instant:
 
 ```bash
 cargo install whisrs --features vulkan
@@ -15,9 +15,12 @@ cargo install whisrs --features vulkan
 | `cuda` | CUDA | NVIDIA, needs the CUDA toolkit |
 | `hipblas` | ROCm/HIP | AMD, needs ROCm |
 
-These are compile-time features: the GPU backend has to be linked in, so there
-is no runtime switch. Each one implies `local-whisper`; the cloud backends are
-unaffected, and CPU stays the default.
+These are compile-time features: the GPU backend has to be linked in, and a
+build without one runs on the CPU only. Each one implies `local-whisper` and
+applies to `local-transcribe` too; the cloud backends are unaffected.
+`local-whisper` then runs on the GPU, and `local-transcribe` follows
+`[local-transcribe] device`, whose default, `auto`, picks the GPU when it finds
+one.
 
 ## Build-time system dependencies
 
@@ -25,13 +28,13 @@ On top of the usual `alsa-lib`, `libxkbcommon`, `clang`, `cmake`. For `vulkan`:
 
 ```bash
 # Arch Linux
-sudo pacman -S vulkan-headers vulkan-icd-loader shaderc
+sudo pacman -S vulkan-headers vulkan-icd-loader shaderc spirv-headers
 
 # Debian/Ubuntu
-sudo apt install libvulkan-dev glslc
+sudo apt install libvulkan-dev glslc spirv-headers
 
 # Fedora
-sudo dnf install vulkan-headers vulkan-loader-devel glslc
+sudo dnf install vulkan-headers vulkan-loader-devel glslc spirv-headers-devel
 ```
 
 Your GPU driver package alone is **not** enough. The driver ships the runtime,
@@ -42,27 +45,32 @@ Vulkan games fine will still fail the build with:
 Could NOT find Vulkan (missing: Vulkan_INCLUDE_DIR)
 ```
 
-Install the packages above and rebuild. `cuda` and `hipblas` likewise need
-their full toolkits (`cuda` / `rocm-hip-sdk`), not just the driver.
+Without the SPIR-V headers, which transcribe.cpp (`local-transcribe`) needs,
+the build stops at `Could not find a package configuration file provided by
+"SPIRV-Headers"`. Install the packages above and rebuild. `cuda` and `hipblas`
+likewise need their full toolkits (`cuda` / `rocm-hip-sdk`), not just the
+driver.
 
 ## Verify it worked
 
-The binary should link against the Vulkan loader:
+Both binaries that run a model should link against the Vulkan loader:
 
 ```bash
 ldd ~/.cargo/bin/whisrsd | grep vulkan
+ldd ~/.cargo/bin/whisrs-engine | grep vulkan
 ```
 
-No output means you got a CPU build. Then start the daemon in the foreground
-and watch whisper.cpp report the device it picked up:
+A command with no output means that binary is a CPU build. Then start the daemon in the
+foreground and watch it report the device it picked up:
 
 ```bash
 RUST_LOG=debug whisrsd
 ```
 
-A working Vulkan build names your GPU at load time (a line starting
-`ggml_vulkan: Found 1 Vulkan devices:` with its name) and loads the model onto
-it.
+A working Vulkan build of `local-whisper` names your GPU at load time (a line
+starting `ggml_vulkan: Found 1 Vulkan devices:` with its name) and loads the
+model onto it. `local-transcribe` logs `loaded ... on vulkan (<your GPU>)`;
+`on cpu` means it runs on the CPU.
 
 ## CUDA tuning
 
@@ -104,6 +112,14 @@ Cargo does not track either variable, so changing one does not rebuild anything
 on its own. Add `--force` to `cargo install whisrs` to rebuild with the new
 values; in a source checkout, run `cargo clean -p whisper-rs-sys` first.
 
+Those two variables reach whisper.cpp only. For `local-transcribe`, pass the
+same settings to transcribe.cpp in `TRANSCRIBE_CMAKE_ARGS`:
+
+```bash
+TRANSCRIBE_CMAKE_ARGS="-DCMAKE_CUDA_ARCHITECTURES=89-real -DGGML_CUDA_COMPRESSION_MODE=none" \
+  cargo install whisrs --features cuda
+```
+
 **Turn on flash attention.** This is a runtime setting, not a build option.
 Flash attention is a faster way for the model to compute attention that can cut
 transcription time on a CUDA build, most noticeably on long recordings. It is
@@ -111,7 +127,7 @@ off by default. Enable it in `~/.config/whisrs/config.toml`, then restart the
 daemon:
 
 ```toml
-[local-whisper]
+[local-whisper]   # local-whisper only
 flash_attn = true
 ```
 

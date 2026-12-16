@@ -145,7 +145,8 @@ and whisrs' default, `microsoft/VibeVoice-ASR-HF`.
 Recordings go to Parakeet too (they use `[general] backend` when
 `[recording] backend` is unset, and there is one `[asr-sidecar] url`), and
 it fails one with more than about 5 minutes of speech. Set
-`[recording] backend` to `groq`, `openai`, `deepgram` or `local-whisper`,
+`[recording] backend` to `groq`, `openai`, `deepgram`, `local-whisper` or
+`local-transcribe`,
 point the url at Nemotron (8772) for both, or dictate live on Nemotron (the
 last config below).
 

@@ -550,8 +550,8 @@ fn perform(
                 workers.test_key(origin, path, config, target);
                 None
             }
-            Effect::Download { name, id } => {
-                workers.download(name, app.paths.models.clone(), id);
+            Effect::Download { source, id } => {
+                workers.download(source, app.paths.models.clone(), id);
                 None
             }
             Effect::CancelDownload(id) => {

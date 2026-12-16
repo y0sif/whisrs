@@ -150,6 +150,10 @@ pub const BACKENDS: &[Entry] = &[
     ),
     ("local-whisper", "whisper.cpp on this machine, offline"),
     (
+        "local-transcribe",
+        "Parakeet or Cohere Transcribe on this machine, offline",
+    ),
+    (
         "asr-sidecar",
         "an HTTP ASR server of your own, or OpenRouter",
     ),
@@ -171,6 +175,10 @@ pub const RECORDING_BACKENDS: &[Entry] = &[
         "an HTTP ASR server of your own, or OpenRouter",
     ),
     ("local-whisper", "whisper.cpp on this machine, offline"),
+    (
+        "local-transcribe",
+        "Parakeet or Cohere Transcribe on this machine, offline",
+    ),
 ];
 
 /// The backends that only stream live audio.
@@ -187,6 +195,13 @@ pub const SEGMENTATIONS: &[Entry] = &[
     ("silence", "types each phrase after a pause"),
     ("window", "the older sliding window"),
     ("none", "types everything when you stop"),
+];
+
+/// `[local-transcribe] device`: where the model runs.
+pub const TRANSCRIBE_DEVICES: &[Entry] = &[
+    ("auto", "the GPU when this build has one, else the CPU"),
+    ("cpu", "the CPU only"),
+    ("gpu", "the GPU only, an error without one"),
 ];
 
 /// `[openai-compatible-realtime] profile`: the server's dialect.
@@ -477,6 +492,132 @@ pub const WHISPER_MODELS: &[WhisperModel] = &[
 /// The model setup offers first: the file `[local-whisper] model_path`
 /// defaults to.
 pub const DEFAULT_WHISPER_MODEL: &str = "base.en";
+
+/// A model `local-transcribe` can download and run: a GGUF file of
+/// transcribe-cpp's, pinned to a commit of its Hugging Face repo and
+/// checked against its sha256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscribeModel {
+    /// The `[local-transcribe] model` value that picks it.
+    pub id: &'static str,
+    /// Its name, as a picker shows it.
+    pub label: &'static str,
+    /// The Hugging Face repo that holds the file.
+    pub repo: &'static str,
+    /// The commit of `repo` the download is pinned to.
+    pub revision: &'static str,
+    /// The file's name, in the repo and in the models folder.
+    pub file: &'static str,
+    /// The file's size in bytes.
+    pub bytes: u64,
+    /// The file's sha256, lowercase hex.
+    pub sha256: &'static str,
+    pub license: &'static str,
+    /// The language codes it transcribes.
+    pub languages: &'static [&'static str],
+    /// Takes `[general] vocabulary`.
+    pub vocabulary: bool,
+}
+
+impl TranscribeModel {
+    /// Where its file downloads from: the pinned revision, so the bytes
+    /// match `sha256`.
+    pub fn url(&self) -> String {
+        format!(
+            "https://huggingface.co/{}/resolve/{}/{}",
+            self.repo, self.revision, self.file
+        )
+    }
+
+    /// Whether it transcribes `language`, as [`transcribe_language`] reads
+    /// it. Never for `auto`.
+    pub fn lists_language(&self, language: &str) -> bool {
+        transcribe_language(language).is_some_and(|code| self.languages.contains(&code.as_str()))
+    }
+}
+
+/// The language a transcribe-cpp model is asked for, from `[general]
+/// language`: the primary subtag of a code or a tag (`pt-BR` and `PT_br`
+/// are `pt`), lowercased, since the catalog lists codes so and the engine
+/// compares them exactly. `None` for `auto` or unset: the model detects it.
+pub fn transcribe_language(language: &str) -> Option<String> {
+    let primary = language.trim().split(['-', '_']).next().unwrap_or_default();
+    (!primary.is_empty() && !primary.eq_ignore_ascii_case("auto"))
+        .then(|| primary.to_ascii_lowercase())
+}
+
+/// Cohere Transcribe 2's languages, both sizes.
+const COHERE_TRANSCRIBE_LANGUAGES: &[&str] = &[
+    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar",
+];
+
+/// The models `local-transcribe` offers, in picker order. A model must take
+/// at least 30 s of audio in one run, past the 28 s a phrase is cut at.
+/// Whisper stays with `local-whisper`.
+///
+/// Source: the model catalog of Handy v0.10.3 (`catalog.json`, built for
+/// transcribe-cpp 0.6.0), which pins each repo's revision and each file's
+/// sha256; every file was downloaded and matched it. Memory is peak RSS on
+/// the CPU and GPU buffers on Vulkan, measured with transcribe-cpp 0.6.0,
+/// checked 2026-12-15.
+pub const TRANSCRIBE_MODELS: &[TranscribeModel] = &[
+    TranscribeModel {
+        id: "parakeet-unified-en",
+        label: "Parakeet Unified (English)",
+        repo: "handy-computer/parakeet-unified-en-0.6b-gguf",
+        revision: "7e948f21b7bdbac698d3318db9d350f1096f3b6c",
+        file: "parakeet-unified-en-0.6b-Q8_0.gguf",
+        bytes: 731_357_568,
+        sha256: "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
+        license: "NVIDIA Open Model License",
+        languages: &["en"],
+        vocabulary: true,
+    },
+    TranscribeModel {
+        id: "cohere-2-nano",
+        label: "Cohere Transcribe 2 Nano",
+        repo: "handy-computer/cohere-transcribe-2.0-nano-gguf",
+        revision: "e964315c3683c5c767418452ccce0819f455ac11",
+        file: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+        bytes: 527_797_280,
+        sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
+        license: "Apache-2.0",
+        languages: COHERE_TRANSCRIBE_LANGUAGES,
+        vocabulary: false,
+    },
+    TranscribeModel {
+        id: "parakeet-v3",
+        label: "Parakeet TDT v3 (25 European languages)",
+        repo: "handy-computer/parakeet-tdt-0.6b-v3-gguf",
+        revision: "85ac09ea12fc4b1112fa76810059364bc6adc9de",
+        file: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+        bytes: 739_508_576,
+        sha256: "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7",
+        license: "CC-BY-4.0",
+        languages: &[
+            "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv",
+            "lt", "mt", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk",
+        ],
+        vocabulary: true,
+    },
+    TranscribeModel {
+        id: "cohere-2",
+        label: "Cohere Transcribe 2",
+        repo: "handy-computer/cohere-transcribe-2.0-gguf",
+        revision: "c5ee570b152bafdede71a08da15a10526d889209",
+        file: "cohere-transcribe-2.0-Q4_K_M.gguf",
+        bytes: 1_404_711_296,
+        sha256: "27ce7f9d9a69bf00353e8d69a17a4a79f070fad993a3e836ab76514589da8890",
+        license: "Apache-2.0",
+        languages: COHERE_TRANSCRIBE_LANGUAGES,
+        vocabulary: false,
+    },
+];
+
+/// The [`TRANSCRIBE_MODELS`] entry `id` names.
+pub fn find_transcribe_model(id: &str) -> Option<&'static TranscribeModel> {
+    TRANSCRIBE_MODELS.iter().find(|m| m.id == id)
+}
 
 // ---------------------------------------------------------------------------
 // Read aloud (TTS)
@@ -1395,6 +1536,7 @@ mod tests {
             RECORDING_BACKENDS,
             LIVE_ONLY_BACKENDS,
             SEGMENTATIONS,
+            TRANSCRIBE_DEVICES,
             REALTIME_PROFILES,
             TURN_DETECTIONS,
             INPUT_BACKENDS,
@@ -1570,18 +1712,104 @@ mod tests {
         );
     }
 
-    /// The default model is offered, and is the file the default
-    /// `model_path` names; names are distinct and plain.
+    /// Each model catalog holds its defaults. Whisper's default model is
+    /// the file the default `model_path` names. `local-transcribe` picks a
+    /// model per language, and `model` resolves to a catalog file beside
+    /// the whisper models, or to a full path, `~` expanded. Names are
+    /// distinct and plain.
     #[test]
-    fn whisper_models_hold_the_default() {
+    fn model_catalogs_hold_their_defaults() {
         let names: BTreeSet<&str> = WHISPER_MODELS.iter().map(|m| m.name).collect();
         assert_eq!(names.len(), WHISPER_MODELS.len());
         assert!(names.contains(DEFAULT_WHISPER_MODEL));
-        assert!(crate::config::types::default_whisper_model_path()
-            .ends_with(&format!("ggml-{DEFAULT_WHISPER_MODEL}.bin")));
+        let whisper_path = crate::config::types::default_whisper_model_path();
+        assert!(whisper_path.ends_with(&format!("ggml-{DEFAULT_WHISPER_MODEL}.bin")));
         for model in WHISPER_MODELS {
             assert!(!model.about.contains(['\u{2013}', '\u{2014}']), "{model:?}");
             assert!(model.bytes > 1_000_000, "{model:?}");
+        }
+
+        let ids: BTreeSet<&str> = TRANSCRIBE_MODELS.iter().map(|m| m.id).collect();
+        assert_eq!(ids.len(), TRANSCRIBE_MODELS.len());
+        for model in TRANSCRIBE_MODELS {
+            assert!(!model.label.contains(['\u{2013}', '\u{2014}']), "{model:?}");
+            assert!(
+                model.sha256.len() == 64
+                    && model
+                        .sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{model:?}"
+            );
+            for code in model.languages {
+                assert!(find(LANGUAGES, code).is_some(), "{} {code}", model.id);
+            }
+        }
+        for (language, expected) in [
+            ("en", Some("parakeet-unified-en")),
+            ("en-GB", Some("parakeet-unified-en")),
+            ("auto", Some("cohere-2-nano")),
+            ("", Some("cohere-2-nano")),
+            ("de", Some("cohere-2-nano")),
+            ("pt-BR", Some("cohere-2-nano")),
+            ("pt_BR", Some("cohere-2-nano")),
+            ("ru", Some("parakeet-v3")),
+            ("tr", None),
+        ] {
+            let model = crate::default_transcribe_model(language).map(|m| m.id);
+            assert_eq!(model, expected, "{language:?}");
+        }
+
+        let models = std::path::Path::new(&whisper_path).parent().unwrap();
+        for (model, language, path, id) in [
+            (
+                None,
+                "ru",
+                models.join("parakeet-tdt-0.6b-v3-Q8_0.gguf"),
+                Some("parakeet-v3"),
+            ),
+            (
+                Some(" "),
+                "en",
+                models.join("parakeet-unified-en-0.6b-Q8_0.gguf"),
+                Some("parakeet-unified-en"),
+            ),
+            (
+                Some("cohere-2"),
+                "tr",
+                models.join("cohere-transcribe-2.0-Q4_K_M.gguf"),
+                Some("cohere-2"),
+            ),
+            (Some("/m/own.gguf"), "tr", "/m/own.gguf".into(), None),
+            (
+                Some("~/own.gguf"),
+                "en",
+                dirs::home_dir().unwrap().join("own.gguf"),
+                None,
+            ),
+        ] {
+            let config = crate::LocalTranscribeConfig {
+                model: model.map(String::from),
+                ..Default::default()
+            };
+            let file = config.model_file(language).expect("a model file");
+            assert_eq!(
+                (file.path, file.entry.map(|e| e.id)),
+                (path, id),
+                "{model:?}"
+            );
+        }
+        // No catalog model for the language, a mistyped id, a relative path.
+        for (model, language) in [
+            (None, "tr"),
+            (Some("cohere-3"), "en"),
+            (Some("own.gguf"), "en"),
+        ] {
+            let config = crate::LocalTranscribeConfig {
+                model: model.map(String::from),
+                ..Default::default()
+            };
+            assert_eq!(config.model_file(language), None, "{model:?}");
         }
     }
 

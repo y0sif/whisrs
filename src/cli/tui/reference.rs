@@ -41,6 +41,11 @@ const GUIDES: &[(&str, &str, &str)] = &[
     ),
     ("[hotkeys]", "Hotkeys", "configuration.md#hotkeys"),
     (
+        "[local-transcribe]",
+        "Offline models",
+        "configuration.md#offline-models",
+    ),
+    (
         "[openai-compatible-realtime]",
         "Realtime servers",
         "configuration.md#realtime-servers",
@@ -136,6 +141,14 @@ fn source(source: Source, check: Option<Check>) -> String {
             "`default`, `none` (mic only), or a source name ending in `.monitor`".to_string()
         }
         Source::ModelFiles => "a `ggml-*.bin` file".to_string(),
+        Source::TranscribeModels => format!(
+            "a catalog model ({}), or the full path of a `.gguf` file",
+            catalog::TRANSCRIBE_MODELS
+                .iter()
+                .map(|m| code(m.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -151,6 +164,11 @@ fn kind_type(kind: &Kind) -> String {
             unit => format!("integer ({unit})"),
         },
         Kind::Float { .. } => "number".into(),
+        // A catalog id, or a path.
+        Kind::Path {
+            from: Some(Source::TranscribeModels),
+            ..
+        } => "string".into(),
         Kind::Path { .. } => "path".into(),
         Kind::Color => "colour".into(),
         Kind::Hotkey { .. } => "hotkey".into(),
@@ -413,7 +431,8 @@ fn render() -> String {
          together.\n\n\
          A key left out takes its default; \"unset\" says what applies then. A key that needs \
          a build feature does nothing in a build without it: the default build has every \
-         feature, and the minimal release build has all but `local-whisper`.\n",
+         feature, and the minimal release build has all but `local-whisper` and \
+         `local-transcribe`.\n",
     );
     for table in &tables {
         page.push_str(&format!("\n## {}\n\n", table.heading));

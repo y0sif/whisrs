@@ -85,10 +85,15 @@ fn write(fixture: &mut Fixture) -> Option<Effect> {
     fixture.app.update(Msg::SetupWritten(written, again))
 }
 
-/// The id of the download `effects` started, of model `name`.
+/// The id of the download `effects` started, of model `name` (whisper's
+/// name, or a catalog id).
 fn started(effects: Vec<Effect>, name: &str) -> u64 {
+    let named = |source: &ModelSource| match source {
+        ModelSource::Whisper(name) => name.clone(),
+        ModelSource::Transcribe(model) => model.id.to_string(),
+    };
     match effects.as_slice() {
-        [Effect::Download { name: started, id }] if started == name => *id,
+        [Effect::Download { source, id }] if named(source) == name => *id,
         other => panic!("no download of {name}: {other:?}"),
     }
 }
@@ -431,7 +436,7 @@ fn a_whisper_model_is_picked_and_downloaded() {
     // Busy: the next step waits.
     press(&mut fixture.app, "\n");
     assert_eq!(setup(&fixture).step, Step::Key);
-    let part = whisrs::config::setup::model::part_path(&models, "tiny.en", id);
+    let part = model::part_path(&models, &ModelSource::Whisper("tiny.en".into()), id);
     assert_eq!(setup(&fixture).partial(), Some((id, part.clone())));
     // Esc ends it on screen at once, the model before it back; its worker
     // removes its own `.part`, and the way out does if the TUI goes first.
@@ -472,6 +477,166 @@ fn a_whisper_model_is_picked_and_downloaded() {
     assert!(press(&mut fixture.app, "\n").is_empty());
     assert_eq!(status(&fixture), "using ggml-base.en.bin");
     assert_eq!(set(&fixture), Some(path("base.en").display().to_string()));
+}
+
+/// local-transcribe: nothing downloads before the language is known. The
+/// model step goes on without a download; on the language step, Enter
+/// settles the model (the one picked, else the language's own, set so the
+/// write names it), downloads it when it is not on disk and goes on once
+/// it is done. A model picked that does not take the language, or a
+/// language no catalog model takes, is refused there with the way out.
+#[test]
+fn a_transcribe_model_follows_the_language_and_downloads_after_it() {
+    let model = |fixture: &Fixture| {
+        setup(fixture)
+            .editor
+            .form
+            .config()
+            .local_transcribe
+            .as_ref()
+            .and_then(|l| l.model.clone())
+    };
+    // A fresh setup on the language step, `picked` picked on the model
+    // step, no model on disk.
+    let on_the_language = |picked: Option<&str>| {
+        let mut fixture = setup_on(None, &[]);
+        answer(&mut fixture, "general.backend", "local-transcribe");
+        assert_eq!(
+            press(&mut fixture.app, "\n"),
+            [Effect::List(ListKind::Models)]
+        );
+        fixture.app.update(Msg::Listed(Listing::Models(Err(
+            "no models in ~/models yet: whisrs setup downloads one".into(),
+        ))));
+        assert_eq!(
+            shown_rows(&fixture),
+            ["local-transcribe.model", "local-transcribe.device"]
+        );
+        if let Some(picked) = picked {
+            answer(&mut fixture, "local-transcribe.model", picked);
+        }
+        assert!(drawn(&fixture, 90, 30)
+            .iter()
+            .any(|r| r.contains("enter next")));
+        assert!(press(&mut fixture.app, "\n").is_empty(), "no download yet");
+        assert_eq!(setup(&fixture).step, Step::Language);
+        fixture
+    };
+    let refused_de = "parakeet-unified-en does not take de: pick another language, or backspace \
+                      to the model step and pick cohere-2-nano, parakeet-v3 or cohere-2";
+    let refused_hi = "no catalog model takes hi: pick another language, or backspace twice and \
+                      pick local-whisper";
+    // (picked, language, the model written and its file, or the refusal)
+    let rows = [
+        (
+            None,
+            "en",
+            Ok(("parakeet-unified-en", "parakeet-unified-en-0.6b-Q8_0.gguf")),
+        ),
+        (
+            None,
+            "auto",
+            Ok(("cohere-2-nano", "cohere-transcribe-2.0-nano-Q8_0.gguf")),
+        ),
+        (Some("parakeet-unified-en"), "de", Err(refused_de)),
+        (None, "hi", Err(refused_hi)),
+    ];
+    for (picked, language, expected) in rows {
+        let mut fixture = on_the_language(picked);
+        answer(&mut fixture, "general.language", language);
+        let effects = press(&mut fixture.app, "\n");
+        match expected {
+            Ok((id, file)) => {
+                assert!(
+                    drawn(&fixture, 90, 30).iter().any(|r| r.contains("file")
+                        && r.contains(&format!("not downloaded · ~/models/{file}"))),
+                    "{language}: the file line"
+                );
+                let download = started(effects, id);
+                assert_eq!(model(&fixture).as_deref(), Some(id), "{language}");
+                let path = setup(&fixture).models.join(file);
+                fixture.app.update(Msg::Download(Download::Done {
+                    id: download,
+                    result: Ok(path),
+                }));
+                assert_eq!(setup(&fixture).step, Step::Mic, "{language}");
+                let asked = setup(&fixture).asked();
+                assert!(
+                    asked.iter().any(|k| k == "local-transcribe.model"),
+                    "{language}: the model is written"
+                );
+            }
+            Err(refusal) => {
+                assert!(effects.is_empty(), "{language}: {effects:?}");
+                assert_eq!(setup(&fixture).step, Step::Language, "{language}");
+                assert_eq!(status(&fixture), refusal, "{language}");
+            }
+        }
+    }
+
+    // Back from the microphone, another language settles on its own model:
+    // the first one's was no pick. A failed download stays for Enter.
+    let mut fixture = on_the_language(None);
+    answer(&mut fixture, "general.language", "en");
+    let id = started(press(&mut fixture.app, "\n"), "parakeet-unified-en");
+    let path = setup(&fixture)
+        .models
+        .join("parakeet-unified-en-0.6b-Q8_0.gguf");
+    fixture.app.update(Msg::Download(Download::Done {
+        id,
+        result: Ok(path),
+    }));
+    key(&mut fixture.app, KeyCode::Backspace);
+    answer(&mut fixture, "general.language", "de");
+    let id = started(press(&mut fixture.app, "\n"), "cohere-2-nano");
+    fixture.app.update(Msg::Download(Download::Done {
+        id,
+        result: Err(DownloadError::Failed(
+            "cohere-transcribe-2.0-nano-Q8_0.gguf does not match its sha256".into(),
+        )),
+    }));
+    assert_eq!(setup(&fixture).step, Step::Language);
+    assert_eq!(
+        status(&fixture),
+        "the download failed: cohere-transcribe-2.0-nano-Q8_0.gguf does not match its sha256; \
+         enter tries again"
+    );
+    assert_eq!(model(&fixture).as_deref(), Some("cohere-2-nano"));
+    started(press(&mut fixture.app, "\n"), "cohere-2-nano");
+
+    // Picked on the model step, the model the language step set stays a
+    // pick: back from the microphone to the model step after `auto`,
+    // cohere-2-nano picked on purpose, then English keeps it, on disk.
+    let mut fixture = on_the_language(None);
+    answer(&mut fixture, "general.language", "auto");
+    let id = started(press(&mut fixture.app, "\n"), "cohere-2-nano");
+    let path = setup(&fixture)
+        .models
+        .join("cohere-transcribe-2.0-nano-Q8_0.gguf");
+    fixture.app.update(Msg::Download(Download::Done {
+        id,
+        result: Ok(path),
+    }));
+    assert_eq!(setup(&fixture).step, Step::Mic);
+    key(&mut fixture.app, KeyCode::Backspace);
+    key(&mut fixture.app, KeyCode::Backspace);
+    assert_eq!(setup(&fixture).step, Step::Key);
+    assert_eq!(focused(&fixture).as_deref(), Some("local-transcribe.model"));
+    press(&mut fixture.app, " ");
+    assert_eq!(setup(&fixture).mode(), Mode::Picker);
+    type_text(&mut fixture.app, "cohere-2-nano");
+    press(&mut fixture.app, "\n");
+    assert_eq!(setup(&fixture).mode(), Mode::Browse);
+    press(&mut fixture.app, "\n");
+    assert_eq!(setup(&fixture).step, Step::Language);
+    answer(&mut fixture, "general.language", "en");
+    let effects = press(&mut fixture.app, "\n");
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::Download { .. })),
+        "no download: {effects:?}"
+    );
+    assert_eq!(setup(&fixture).step, Step::Mic);
+    assert_eq!(model(&fixture).as_deref(), Some("cohere-2-nano"));
 }
 
 /// Leaving setup with a download running cancels it, and keeps the
@@ -1046,8 +1211,9 @@ fn a_failed_download_stays_and_enter_tries_again() {
     started(press(&mut fixture.app, "\n"), "small.en");
 }
 
-/// The review warns of a local whisper model that is not on disk: the
-/// daemon cannot start without it.
+/// The review warns of a local model (whisper's, or a catalog one of
+/// local-transcribe's) that is not on disk: every dictation fails until it
+/// is.
 #[test]
 fn the_review_warns_of_a_model_not_downloaded() {
     let mut fixture = on_the_modes();
@@ -1056,14 +1222,20 @@ fn the_review_warns_of_a_model_not_downloaded() {
         .review_notes()
         .iter()
         .any(|n| n.text.contains("is not downloaded")));
-    answer(&mut fixture, "general.backend", "local-whisper");
-    let notes = setup(&fixture).review_notes();
-    assert!(
-        notes.iter().any(|n| n.tone == Tone::Warn
-            && n.text
-                .starts_with("ggml-base.en.bin is not downloaded, and the daemon")),
-        "{notes:?}"
-    );
+    for (backend, file) in [
+        ("local-whisper", "ggml-base.en.bin"),
+        ("local-transcribe", "cohere-transcribe-2.0-nano-Q8_0.gguf"),
+    ] {
+        answer(&mut fixture, "general.backend", backend);
+        answer(&mut fixture, "local-transcribe.model", "cohere-2-nano");
+        let notes = setup(&fixture).review_notes();
+        assert!(
+            notes.iter().any(|n| n.tone == Tone::Warn
+                && n.text
+                    .starts_with(&format!("{file} is not downloaded, and every dictation"))),
+            "{backend}: {notes:?}"
+        );
+    }
 }
 
 /// The rows each optional step shows once it is set up, with groq for

@@ -16,6 +16,12 @@ jobs:
   check:
     name: Check, Lint & Test
     runs-on: ubuntu-latest
+    # The tests run ggml (whisrs-engine), and the restored target/ may come
+    # from a runner with another CPU: a native build SIGILLs there. These are
+    # the release rows' x86_64 pins (see release.yml).
+    env:
+      GGML_NATIVE: "OFF"
+      TRANSCRIBE_CMAKE_ARGS: -DGGML_NATIVE=OFF
     steps:
       - uses: actions/checkout@v4
 
@@ -29,7 +35,10 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      # Keyed on the pins, so a target/ built without them is not restored.
       - uses: Swatinem/rust-cache@v2
+        with:
+          env-vars: GGML TRANSCRIBE
 
       - name: Check formatting
         run: cargo fmt -- --check
@@ -86,11 +95,12 @@ jobs:
       - name: Test without recording
         run: cargo test --no-default-features --features tray,overlay,hooks
 
-      # The GPU features are passthroughs to whisper-rs and are never compiled
-      # here: a Vulkan build needs shaderc, and no runner has a CUDA or ROCm
-      # toolchain. Resolving them takes about a second and is enough to catch an
-      # upstream feature rename, which would otherwise surface as a resolver
-      # error for the first user running `cargo install whisrs --features cuda`.
+      # The GPU features are passthroughs to whisper-rs and transcribe-cpp and
+      # are never compiled here: a Vulkan build needs shaderc and the SPIR-V
+      # headers, and no runner has a CUDA or ROCm toolchain. Resolving them
+      # takes about a second and is enough to catch an upstream feature
+      # rename, which would otherwise surface as a resolver error for the
+      # first user running `cargo install whisrs --features cuda`.
       # `--locked` also pins the lock file against a future upstream change that
       # adds a dependency edge to one of them (today only `vulkan` has one,
       # `dep:libc`).
@@ -111,7 +121,7 @@ jobs:
           - name: full (default features)
             runner: ubuntu-24.04
             features: ""
-          - name: minimal (no local-whisper)
+          - name: minimal (no local models)
             runner: ubuntu-24.04
             features: "--no-default-features --features tray,overlay,hooks,recording,mcp,opus"
           - name: full aarch64 (default features)
@@ -120,8 +130,6 @@ jobs:
     # Same runners and CPU baseline as release.yml, so a regression fails the
     # PR instead of the tag. ARM has only a full row: the minimal build has no
     # ggml.
-    env:
-      GGML_NATIVE: "OFF"
     steps:
       - uses: actions/checkout@v4
 
@@ -130,13 +138,20 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Pin ARM CPU baseline
-        if: runner.arch == 'ARM64'
-        run: echo "GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16" >> "$GITHUB_ENV"
+      # The same pins as release.yml, which says why.
+      - name: Pin CPU baseline
+        run: |
+          echo "GGML_NATIVE=OFF" >> "$GITHUB_ENV"
+          args=-DGGML_NATIVE=OFF
+          if [ "$RUNNER_ARCH" = ARM64 ]; then
+            echo "GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16" >> "$GITHUB_ENV"
+            args="$args -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16"
+          fi
+          echo "TRANSCRIBE_CMAKE_ARGS=$args" >> "$GITHUB_ENV"
 
       - uses: Swatinem/rust-cache@v2
         with:
-          env-vars: GGML
+          env-vars: GGML TRANSCRIBE
 
       - name: Release build
         run: cargo build --release ${{ matrix.features }}

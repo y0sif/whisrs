@@ -27,7 +27,7 @@ pub use config::types::*;
 pub use ipc::*;
 pub use service::RestartOutcome;
 
-#[cfg(feature = "local-whisper")]
+#[cfg(any(feature = "local-whisper", feature = "local-transcribe"))]
 pub(crate) use config::types::default_phrase_silence_ms;
 
 // ---------------------------------------------------------------------------
