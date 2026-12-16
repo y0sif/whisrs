@@ -11,6 +11,7 @@ use ratatui::Frame;
 use whisrs::config::profile::{self as profile_files, BASE};
 use whisrs::config::setup::key_test::{Target, Tested};
 use whisrs::config::setup::mic::{Probe, ProbeError};
+use whisrs::config::setup::model;
 use whisrs::service::ServiceManager;
 use whisrs::{InfoAnswer, OverlayConfig};
 
@@ -199,9 +200,10 @@ pub enum Effect {
         path: String,
         target: Target,
     },
-    /// Download a whisper model; answered with [`Msg::Download`].
+    /// Download a model into the models folder; answered with
+    /// [`Msg::Download`].
     Download {
-        name: String,
+        source: model::Source,
         id: u64,
     },
     /// Stop download `id`.

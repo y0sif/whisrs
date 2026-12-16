@@ -39,8 +39,11 @@ sudo apt install build-essential libasound2-dev libxkbcommon-dev pkg-config libc
 sudo dnf install gcc-c++ alsa-lib-devel libxkbcommon-devel pkg-config clang-devel cmake
 ```
 
-`clang` and `cmake` are needed because `local-whisper` (whisper.cpp via whisper-rs) is a
-default feature. To skip that toolchain, build without it:
+`clang` and `cmake` are needed because two default features build C++: `local-whisper`
+(whisper.cpp via whisper-rs) and `local-transcribe` (transcribe.cpp, in the `whisrs-engine`
+binary). A GPU feature needs more packages, listed in
+[GPU Acceleration](docs/gpu-acceleration.md#build-time-system-dependencies). To skip the C++
+toolchain, build without both:
 
 ```bash
 cargo build --no-default-features --features tray,overlay,hooks,recording,mcp,opus
@@ -95,11 +98,12 @@ for feature in vulkan cuda hipblas; do
   cargo metadata --locked --format-version 1 --features "$feature" > /dev/null
 done
 
-# Release builds, full and minimal, with no instructions above the release CPU baseline
-GGML_NATIVE=OFF cargo build --release
+# Release builds, full and minimal: no instructions above the release CPU baseline, and
+# whisper.cpp and transcribe.cpp never in one binary
+GGML_NATIVE=OFF TRANSCRIBE_CMAKE_ARGS=-DGGML_NATIVE=OFF cargo build --release
 scripts/check-cpu-baseline.sh
 GGML_NATIVE=OFF cargo build --release --no-default-features --features tray,overlay,hooks,recording,mcp,opus
-scripts/check-cpu-baseline.sh
+scripts/check-cpu-baseline.sh target/release/whisrsd target/release/whisrs  # not the full build's engine
 ```
 
 `cargo fmt` fixes what the first check reports.

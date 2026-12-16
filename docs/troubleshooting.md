@@ -60,7 +60,7 @@ whisrs measures the audio of every dictation, command and agent turn, and every 
   "Too quiet" and "noisy" judge only your own speech, what the mic records while nothing plays on the system track, so the echo of a lecture on your speakers is not judged as your voice. The transcript's front matter keeps each track's levels and warnings ([Recording](recording.md)).
 - **Your soft voice is missing from a recording while a video played on the laptop speakers.** whisrs removes the speakers' echo from the mic track, and a soft voice under that echo goes with it. Use headphones, or speak up.
 
-A streaming dictation that typed nothing because its audio held no speech says "Nothing typed: the audio was ..." with one of the reasons above. With the overlay on (`[general] overlay`), the dictation and `[[llm_commands]]` skip notifications and "Nothing typed" do not show; command mode and agent turns always show theirs.
+A streaming dictation that typed nothing because its audio held no speech says "Nothing typed: the audio was ..." with one of the reasons above. With the default `[audio] vad`, `local-transcribe` does not type the start cue of `[general] audio_feedback` reaching the mic from laptop speakers: a sound that starts in the first 0.8 s after the key press is typed only once the dictation holds as much speech as arms auto-stop, so a short or soft word said that early, before a pause, is dropped too. Headphones keep the cue out of the mic. With the overlay on (`[general] overlay`), the dictation and `[[llm_commands]]` skip notifications and "Nothing typed" do not show; command mode and agent turns always show theirs.
 
 Every skip is in the daemon log either way (`journalctl --user -u whisrs`). Each dictation, command and agent turn also logs its levels there (speech, background, SNR, peak and clipping) and when the speech detector heard something ("heard at 0.35 to 8.20 s", or "heard nothing"). SNR, the signal-to-noise ratio, is how far the speech is above the background in dB: speech recognition copes down to about 10 dB and gets worse below about 6 dB.
 
@@ -168,15 +168,23 @@ Confirm what the daemon actually received:
 tr '\0' '\n' < /proc/$(pgrep -x whisrsd)/environ | grep -E 'WAYLAND|DISPLAY|DBUS'
 ```
 
-## Model download fails (local whisper)
+## Model download fails
 
-If automatic download during `whisrs setup` fails, download the model manually from HuggingFace:
+If the download in `whisrs setup` fails, fetch the file yourself into `~/.local/share/whisrs/models/`. For `local-whisper`, that is <https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin> (or another `ggml-*.bin`), named in `[local-whisper] model_path`. For `local-transcribe`, set `[local-transcribe] model` to the full path of the `.gguf` file you fetched (from `/` or `~/`: a relative path is refused); a path is not checked against a sha256.
 
-```
-https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
-```
+## local-transcribe errors
 
-Place it in `~/.local/share/whisrs/models/` and update `model_path` in your config.
+`local-transcribe` runs its model in `whisrs-engine`, a worker that `whisrsd` starts beside itself ([Offline models](configuration.md#offline-models)). When a dictation fails, the notification says why:
+
+- **"whisrs-engine was not found beside this program or on PATH"**: install `whisrs-engine` in the same folder as `whisrsd`. The full release tarballs and `cargo install --locked whisrs` include it; the `-minimal` build has none, so it has no local models.
+- **"whisrs-engine at ... speaks protocol N, this whisrsd needs M"**: the engine and the daemon come from different builds. Reinstall both from one release or one build; `whisrs-engine --version` and `whisrsd --version` should match.
+- **"no local-transcribe model at ..."**: the model file is missing. Run `whisrs setup` to download it, or set `[local-transcribe] model`.
+- **"no local-transcribe model for language ..."**: no catalog model lists `[general] language`, or `model` is neither a catalog model nor a full path. Set `[local-transcribe] model`, or use `local-whisper`.
+- **"[local-transcribe] model = ... does not take language ..."**: the dictation asked for a language the model does not list, from a `-l` on the toggle or a recording's language (a `[general] language` it does not take is a config error at startup). Nothing is transcribed. Switch to a model the message names, for example with a [profile](configuration.md#profiles) per language, or dictate in one the model takes. A run the engine refuses outright ("unsupported request") ends the dictation with that error the same way.
+- **"whisrs-engine cannot load the model ... built without a GPU backend"**: `device = "gpu"` on a build without a GPU backend. Set `device = "auto"`, or install a [GPU build](gpu-acceleration.md).
+- **"whisrs-engine stopped (...); the next transcription restarts it"**: the worker crashed or hung during a transcription, and the message quotes its last warnings and errors (the daemon log has the rest of its lines, and its debug lines when you run `RUST_LOG=debug whisrsd` in the foreground). Only the job it was on fails (a dictation keeps the text it typed before; `whisrs recording retry` redoes a recording), and the next one starts a new worker. A worker that stops between transcriptions (for example, killed to free memory) fails nothing: the next dictation starts a new one.
+
+The daemon log (`journalctl --user -u whisrs`) says more. At startup, a `config:` line flags a model that does not take `[general] language`, `device = "gpu"` on a build without a GPU backend, or a missing model file. The engine's own lines follow, including the model it loaded and the device it runs on.
 
 ## Garbled output / wrong characters on non-US layouts
 

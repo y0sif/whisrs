@@ -60,13 +60,16 @@ cd "$REPO_ROOT"
 if [ "$SYSTEM_INSTALL" -eq 1 ]; then
     step 1 "Building release binaries..."
     cargo build --release
-    info "Built:" "target/release/whisrs, target/release/whisrsd"
+    info "Built:" "target/release/whisrs, target/release/whisrsd, target/release/whisrs-engine"
 
     info "Installing:" "system-wide → /usr/local/bin (sudo)"
     sudo install -m755 target/release/whisrs  /usr/local/bin/whisrs
     sudo install -m755 target/release/whisrsd /usr/local/bin/whisrsd
+    # whisrsd runs the transcribe.cpp models in whisrs-engine, found beside it.
+    sudo install -m755 target/release/whisrs-engine /usr/local/bin/whisrs-engine
     info "Installed:" "/usr/local/bin/whisrs"
     info "Installed:" "/usr/local/bin/whisrsd"
+    info "Installed:" "/usr/local/bin/whisrs-engine"
 else
     step 1 "Installing via cargo install --path ..."
     cargo install --path . --locked --force 2>&1 | tail -5
@@ -74,6 +77,7 @@ else
     if [ -f "$HOME/.cargo/bin/whisrs" ]; then
         info "Installed:" "$HOME/.cargo/bin/whisrs"
         info "Installed:" "$HOME/.cargo/bin/whisrsd"
+        info "Installed:" "$HOME/.cargo/bin/whisrs-engine"
     else
         error "cargo install did not produce ~/.cargo/bin/whisrs — check output above."
         exit 1

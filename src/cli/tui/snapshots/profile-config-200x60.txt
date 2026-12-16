@@ -9,7 +9,6 @@
 
 
 
-
                                                   ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
                                                   │ whisrs ▁▃▅▃▁                                                       config · profile offline · ●  │
                                                   │                                                                                                  │
@@ -28,6 +27,8 @@
                                                   │   Recording               segmentation      silence                                        base  │
                                                   │   Hooks                   phrase silence    400 ms                                         base  │
                                                   │                           flash_attn        off                                            base  │
+                                                  │                           transcribe model  by language (cohere-2-nano)                    base  │
+                                                  │                           device            auto                                           base  │
                                                   │                           sidecar url       http://127.0.0.1:8765/transcribe               base  │
                                                   │                           sidecar model     microsoft/VibeVoice-ASR-HF                     base  │
                                                   │                           sidecar api_key   not set, optional                         base only  │
@@ -38,14 +39,13 @@
                                                   │                           realtime api_key  not set, optional                         base only  │
                                                   │                                                                                                  │
                                                   │                           The transcription backend. Its key or model is below. local-vosk and   │
-                                                  │                           local-parakeet are not implemented yet; set their model_path in        │
-                                                  │                           config.toml. offline sets this; x puts back config.toml's value.       │
-                                                  │                           local-whisper: whisper.cpp on this machine, offline.                   │
+                                                  │                           local-parakeet are not implemented yet (local-transcribe runs          │
+                                                  │                           Parakeet); set their model_path in config.toml. offline sets this; x   │
+                                                  │                           puts back config.toml's value. local-whisper: whisper.cpp on this      │
                                                   │                                                                                                  │
                                                   │   ! unknown key [general] silense_timeout_ms is ignored                                          │
                                                   ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
                                                     j/k move · tab pane · h/l change · enter pick · x base · w save · e $EDITOR · / filter · ? help
-
 
 
 

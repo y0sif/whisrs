@@ -65,7 +65,7 @@ pub fn key_summary_from(config: &Config, env: impl Fn(&str) -> Option<String>) -
             "WHISRS_OPENAI_API_KEY",
             config.openai.as_ref().map(|o| o.api_key.as_str()),
         ),
-        "local-whisper" | "local" | "local-vosk" | "local-parakeet" => {
+        "local-whisper" | "local" | "local-transcribe" | "local-vosk" | "local-parakeet" => {
             return KeySummary::NotNeeded;
         }
         "openai-compatible-realtime" => {
@@ -377,7 +377,13 @@ api_key = "tts-SECRET-gggg"
     /// The backends with no key to show, or an optional one.
     #[test]
     fn key_summary_of_keyless_and_optional_key_backends() {
-        for backend in ["local-whisper", "local", "local-vosk", "local-parakeet"] {
+        for backend in [
+            "local-whisper",
+            "local",
+            "local-transcribe",
+            "local-vosk",
+            "local-parakeet",
+        ] {
             let toml = format!("[general]\nbackend = \"{backend}\"\n");
             assert_eq!(key_summary(&toml, &[]), KeySummary::NotNeeded, "{backend}");
         }

@@ -20,12 +20,14 @@ jobs:
     strategy:
       matrix:
         include:
+          # `engine` marks the builds that have whisrs-engine: not the minimal one.
           - name: Linux x86_64
             arch: x86_64
             runner: ubuntu-24.04
             artifact: whisrs-linux-x86_64
             features: ""
-          - name: Linux x86_64 (no local-whisper)
+            engine: true
+          - name: Linux x86_64 (no local models)
             arch: x86_64
             runner: ubuntu-24.04
             artifact: whisrs-linux-x86_64-minimal
@@ -35,7 +37,8 @@ jobs:
             runner: ubuntu-24.04-arm
             artifact: whisrs-linux-aarch64
             features: ""
-          - name: Linux aarch64 (no local-whisper)
+            engine: true
+          - name: Linux aarch64 (no local models)
             arch: aarch64
             runner: ubuntu-24.04-arm
             artifact: whisrs-linux-aarch64-minimal
@@ -55,18 +58,25 @@ jobs:
       # x86-64-v3 floor (AVX2/BMI2/FMA/F16C, no AVX-512). On ARM, OFF alone adds
       # no -march, so GGML_CPU_ARM_ARCH sets the floor: ARMv8.2 with dotprod
       # and fp16 (Pi 5, Apple M1, Neoverse N1 and newer, not the Pi 4).
+      # whisper-rs-sys reads these GGML_* variables; transcribe-cpp-sys ignores
+      # them and takes the same pins as CMake flags in TRANSCRIBE_CMAKE_ARGS.
       - name: Pin CPU baseline
         run: |
           echo "GGML_NATIVE=OFF" >> "$GITHUB_ENV"
+          args=-DGGML_NATIVE=OFF
           if [ "${{ matrix.arch }}" = aarch64 ]; then
             echo "GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16" >> "$GITHUB_ENV"
+            args="$args -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16"
           fi
+          echo "TRANSCRIBE_CMAKE_ARGS=$args" >> "$GITHUB_ENV"
 
       # whisper-rs-sys never reruns on GGML_* changes, so key the cache on them
-      # or a restored target/ keeps the old ggml build.
+      # or a restored target/ keeps the old ggml build. transcribe-cpp-sys does
+      # rerun on TRANSCRIBE_CMAKE_ARGS; keying on it too saves restoring a build
+      # it would redo.
       - uses: Swatinem/rust-cache@v2
         with:
-          env-vars: GGML
+          env-vars: GGML TRANSCRIBE
 
       - name: Build
         run: cargo build --release ${{ matrix.features }}
@@ -79,6 +89,9 @@ jobs:
           mkdir -p staging
           cp target/release/whisrs staging/
           cp target/release/whisrsd staging/
+          if [ "${{ matrix.engine }}" = true ]; then
+            cp target/release/whisrs-engine staging/
+          fi
           cp README.md LICENSE staging/
           cp -r contrib staging/
           cd staging

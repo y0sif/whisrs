@@ -36,10 +36,12 @@
 //! - [`PhraseSplitter::flush`] emits the trailing in-progress phrase at end of
 //!   stream (if it carries enough speech) exactly once.
 //!
-//! Local whisper recordings then group consecutive phrases into decode
-//! windows ([`decode_windows`]): one `full()` call per window instead of per
+//! The local backends' recordings then group consecutive phrases into decode
+//! windows ([`decode_windows`]): one decode per window instead of per
 //! phrase. A batch dictation longer than one window is grouped much the same
-//! way, into windows of about even length ([`dictation_windows`]).
+//! way, into windows of about even length ([`dictation_windows`]), and the
+//! windows' text joined back up (`join_window_texts`); those helpers are in
+//! the builds with a local backend only.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -645,6 +647,171 @@ impl PhraseSplitter {
         self.speech_frames = 0;
         self.trailing_silence = 0;
         self.continuation = false;
+    }
+}
+
+#[cfg(any(feature = "local-whisper", feature = "local-transcribe"))]
+pub(crate) use local::{
+    batch_windows, capped_phrases, decapitalize_first, i16_to_f32, join_window_texts,
+};
+
+/// What the two local backends (`local-whisper`, `local-transcribe`) do the
+/// same way with the splitter's phrases: cut a long batch dictation into
+/// windows, and join the windows' text back into one transcript.
+#[cfg(any(feature = "local-whisper", feature = "local-transcribe"))]
+mod local {
+    use audio_silence_gate::{Vad, VadConfig};
+    use prompt_echo::is_prompt_echo;
+    use tracing::{debug, warn};
+
+    use super::{dictation_windows, DecodeWindow, Phrase, PhraseSplitter};
+
+    /// The local backends' sample rate.
+    const SAMPLE_RATE: usize = 16_000;
+
+    /// The splitter behind recording phrases and [`batch_windows`], for the
+    /// configured `phrase_silence_ms` (capped by
+    /// [`crate::transcription::recording_phrase_silence_ms`]), fed the whole
+    /// buffer in one call or, with `feed_len`, that many samples at a time.
+    /// Both give the same phrases. A free function, so a blocking task can
+    /// run it.
+    ///
+    /// Speech is decided by `cfg`, an open profile: these are cut points (a
+    /// recording track may carry voices at any level), so a quiet voice must
+    /// not be dropped.
+    pub(crate) fn capped_phrases(
+        samples: &[i16],
+        phrase_silence_ms: u64,
+        feed_len: Option<usize>,
+        cfg: VadConfig,
+    ) -> Vec<Phrase> {
+        let mut splitter = PhraseSplitter::new(
+            SAMPLE_RATE,
+            cfg,
+            crate::transcription::recording_phrase_silence_ms(phrase_silence_ms),
+        );
+        let mut phrases = match feed_len {
+            None => splitter.feed(samples),
+            Some(len) => samples
+                .chunks(len)
+                .flat_map(|chunk| splitter.feed(chunk))
+                .collect(),
+        };
+        phrases.extend(splitter.flush());
+        phrases
+    }
+
+    /// The windows a batch dictation past one decode window is cut into at
+    /// pauses (or at 28 s in continuous speech), about
+    /// [`super::MAX_DECODE_WINDOW_SECS`] at most ([`dictation_windows`]),
+    /// one decode each.
+    ///
+    /// The splitter is fed a second at a time: fed the whole buffer in one
+    /// call, it costs time with the square of its length, since each frame
+    /// it drops moves the rest of the buffer. It still belongs in a blocking
+    /// task, not on the async thread.
+    pub(crate) fn batch_windows(
+        samples: &[i16],
+        phrase_silence_ms: u64,
+        vad: Vad,
+    ) -> Vec<DecodeWindow> {
+        let phrases = capped_phrases(
+            samples,
+            phrase_silence_ms,
+            Some(SAMPLE_RATE),
+            VadConfig::open(vad),
+        );
+        let windows = dictation_windows(&phrases, SAMPLE_RATE);
+        debug!(
+            "{} phrase(s) in {} decode window(s) for a {:.1}s dictation",
+            phrases.len(),
+            windows.len(),
+            samples.len() as f64 / SAMPLE_RATE as f64
+        );
+        windows
+    }
+
+    /// Convert i16 PCM samples to f32 in the range [-1.0, 1.0].
+    pub(crate) fn i16_to_f32(samples: &[i16]) -> Vec<f32> {
+        samples
+            .iter()
+            .map(|&s| s as f32 / i16::MAX as f32)
+            .collect()
+    }
+
+    /// Lowercase the first character of `text` if it is an uppercase letter.
+    ///
+    /// Applied to continuation phrases (those starting at a forced mid-speech
+    /// cut): a model capitalizes each decode independently, so a
+    /// continuation's leading capital is spurious mid-sentence. Char-safe for
+    /// UTF-8; `char::to_lowercase` may expand to multiple chars.
+    pub(crate) fn decapitalize_first(text: &str) -> String {
+        let mut chars = text.chars();
+        match chars.next() {
+            // The standalone pronoun "I" (and contractions: "I'm", "I'll") is
+            // correctly capitalized mid-sentence; lowercasing it is visibly
+            // wrong.
+            Some('I') if !chars.clone().next().is_some_and(|c| c.is_alphabetic()) => {
+                text.to_string()
+            }
+            Some(c) if c.is_alphabetic() && c.is_uppercase() => {
+                let mut out: String = c.to_lowercase().collect();
+                out.push_str(chars.as_str());
+                out
+            }
+            _ => text.to_string(),
+        }
+    }
+
+    /// Fewest words a window needs before [`join_window_texts`] drops it as a
+    /// prompt echo: the word-run threshold of `prompt_echo::is_prompt_echo`
+    /// (6), whose substring check also flags shorter text. A short window the
+    /// prompt contains, such as a closing "Claude Code." after a vocabulary
+    /// prompt, is more likely real speech; dropping it here would lose it
+    /// silently, where the daemon's check keeps it inside the joined text.
+    /// Words are counted as that crate counts them: runs of alphanumeric
+    /// characters.
+    const MIN_ECHO_WINDOW_WORDS: usize = 6;
+
+    /// Join a batch dictation's window texts, in order, with one space. A
+    /// blank window adds nothing, a window starting at a forced cut is
+    /// lowercased ([`decapitalize_first`]), since it continues a sentence,
+    /// and a window of at least [`MIN_ECHO_WINDOW_WORDS`] words that echoes
+    /// `prompt` (the prompt the windows were decoded with, if any) is
+    /// dropped: the daemon's own echo check sees only the joined text, where
+    /// one window's echo would pass.
+    pub(crate) fn join_window_texts(
+        windows: &[DecodeWindow],
+        texts: Vec<String>,
+        prompt: Option<&str>,
+    ) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(texts.len());
+        for (window, text) in windows.iter().zip(texts) {
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let words = text
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .count();
+            if words >= MIN_ECHO_WINDOW_WORDS
+                && prompt.is_some_and(|prompt| is_prompt_echo(text, prompt))
+            {
+                warn!(
+                    "discarding likely prompt-echo window at {:.2}s ({} chars)",
+                    window.range.start as f64 / SAMPLE_RATE as f64,
+                    text.len()
+                );
+                continue;
+            }
+            parts.push(if window.continuation {
+                decapitalize_first(text)
+            } else {
+                text.to_string()
+            });
+        }
+        parts.join(" ")
     }
 }
 

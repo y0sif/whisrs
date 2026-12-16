@@ -27,7 +27,11 @@ Resolves the \fB[audio] device\fR input and logs which device it will record fro
 .IP \(bu 2
 Auto-detects the active window manager/compositor
 .IP \(bu 2
-Initializes the selected transcription backend
+Initializes the selected transcription backend (for
+.BR local\-transcribe ,
+starts
+.B whisrs\-engine
+and loads the model in the background)
 .IP \(bu 2
 Binds the Unix domain socket and begins accepting commands
 .SH OPTIONS
@@ -120,6 +124,17 @@ whisper.cpp on this machine (the
 build feature, on by default). Fully offline. Streaming, phrase by phrase;
 batch when \fB[local\-whisper] segmentation\fR is \fBnone\fR.
 .TP
+.B local\-transcribe
+Parakeet and Cohere Transcribe models (transcribe.cpp) on this machine, run in
+.BR whisrs\-engine ,
+a worker process the daemon starts from its own folder, else from
+.BR PATH .
+Fully offline. Streaming, phrase by phrase. When the worker crashes or hangs
+during a job, that job fails with a notification and the next one starts a new
+worker; a worker that stopped between jobs is replaced without failing one. The
+.B local\-transcribe
+build feature (on by default) builds the engine; the minimal build has none.
+.TP
 .B asr\-sidecar
 Any HTTP server, local or hosted (OpenRouter, for example), that takes
 OpenAI's transcription request format at
@@ -129,7 +144,9 @@ WAV audio as multipart form data, answered with JSON whose
 field is the transcript.
 .TP
 .BR local\-vosk ", " local\-parakeet
-Placeholders for native backends not built yet.
+Placeholders that transcribe nothing. For Parakeet, use
+.B local\-transcribe
+with a Parakeet model.
 .SH SOCKET
 The daemon creates a Unix domain socket at:
 .PP
@@ -225,6 +242,14 @@ The active profile's name (defaults to
 .TP
 .I $XDG_RUNTIME_DIR/whisrs.sock
 IPC socket.
+.TP
+.I $XDG_DATA_HOME/whisrs/models/
+The models
+.B whisrs setup
+downloads for
+.B local\-whisper
+and
+.BR local\-transcribe .
 .TP
 .I ~/.cache/whisrs/recovery/
 Audio recovery files saved on transcription failure (the newest 10 are

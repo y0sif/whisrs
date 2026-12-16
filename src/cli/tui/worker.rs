@@ -319,10 +319,10 @@ impl Workers {
         });
     }
 
-    /// Download whisper model `name` into `dir` as download `id` (its
-    /// `.part` is `model::part_path`); its progress and end come back as
+    /// Download `source` into `dir` as download `id` (its `.part` is
+    /// `model::part_path`); its progress and end come back as
     /// [`Msg::Download`], tagged `id`.
-    pub fn download(&self, name: String, dir: PathBuf, id: u64) {
+    pub fn download(&self, source: model::Source, dir: PathBuf, id: u64) {
         let cancel = Arc::new(AtomicBool::new(false));
         lock(&self.downloads).insert(id, Arc::clone(&cancel));
         let (tx, from) = (self.tx.clone(), self.tools.models_from.clone());
@@ -331,7 +331,7 @@ impl Workers {
             let mut said = None::<Instant>;
             let result = model::download_from(
                 &from,
-                &name,
+                &source,
                 &dir,
                 id,
                 |done, total| {

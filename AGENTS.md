@@ -2,10 +2,10 @@
 
 whisrs is voice input for the Linux desktop: dictation, read-aloud, LLM rewrites of the selection,
 voice turns for coding agents, and recordings of the mic and system audio, transcribed after the
-stop. It is a Cargo workspace. The root package builds two binaries
-from one library: `whisrsd`, the daemon that owns audio, transcription, typing and the feature runtimes,
-and `whisrs`, a thin CLI client that sends one command over a Unix socket. Five supporting crates
-live in `crates/`.
+stop. It is a Cargo workspace whose root package builds three binaries. `whisrsd`, the daemon that
+owns audio, transcription, typing and the feature runtimes, and `whisrs`, a thin CLI client that
+sends one command over a Unix socket, share one library; `whisrs-engine` is the worker whisrsd runs
+`local-transcribe` models in. Five supporting crates live in `crates/`.
 
 ## Build and check
 
@@ -37,6 +37,7 @@ Run it: `whisrs setup` (TUI wizard, needs a terminal), then `whisrsd` or
 | `src/daemon/` | `whisrsd`: `main.rs` (IPC server, `handle_command`), `context.rs` (shared state, state broadcast), `startup.rs` |
 | `src/daemon/` (flows) | `dictation.rs`, `pipeline.rs` (streaming and batch paths), `command_mode.rs`, `injection.rs`, `selection.rs`, `speak.rs`, `retry.rs` |
 | `src/daemon/` (the rest) | `agent.rs`, `recording.rs`, `profile.rs`, `hooks.rs`, `notify.rs`, `factory.rs` |
+| `src/engine/` | `whisrs-engine`: transcribe.cpp in a worker process; its wire protocol is `src/transcription/local_transcribe/protocol.rs` |
 | `src/lib.rs`, `ipc.rs`, `state.rs`, `service.rs` | `WhisrsError` and re-exports; the wire protocol; the state machine; systemd and OpenRC control |
 | `src/config/` | config types and validation, the format-preserving write, profiles, vocabulary, key masking, picker catalogs, `setup/` (the wizard's side effects) |
 | `src/transcription/` | `TranscriptionBackend`, every backend, the backend factory, phrase splitting, retries |
@@ -65,7 +66,7 @@ the GPU ones (`vulkan`, `cuda`, `hipblas`), which CI only checks resolve. Rules:
   instead.
 - The minimal release build is
   `--no-default-features --features tray,overlay,hooks,recording,mcp,opus` (everything but
-  whisper.cpp). It appears in `.github/workflows/ci.yml`,
+  the C++ engines, whisper.cpp and transcribe.cpp). It appears in `.github/workflows/ci.yml`,
   `.github/workflows/release.yml`, `CONTRIBUTING.md` and two comments in `src/config/types.rs`:
   change them together.
 - `flake.nix` builds the default features.
@@ -78,6 +79,8 @@ the GPU ones (`vulkan`, `cuda`, `hipblas`), which CI only checks resolve. Rules:
   and `Deserialize`.
 - Platform behavior sits behind traits: `KeyInjector` and `ClipboardBackend` (`xkb-type`),
   `WindowTracker`, `TranscriptionBackend`, `TtsBackend`.
+- One ggml per process: `whisrs-engine` never `use whisrs::`, and the library never names
+  `transcribe_cpp`. `scripts/check-cpu-baseline.sh` checks the release binaries' symbols.
 - A trait method with a useful default is a trap: make it required, or check every implementor.
 - A dictation feature goes into both transcription paths in `src/daemon/pipeline.rs`:
   `run_streaming_pipeline` and `transcribe_batch_audio`. One alone silently skips the other

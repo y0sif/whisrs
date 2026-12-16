@@ -32,7 +32,7 @@ What actually happened.
 - **Distro:** (e.g., Arch Linux, Ubuntu 24.04)
 - **Audio backend:** (PipeWire / PulseAudio / ALSA)
 - **Keyboard layout:** (QWERTY / Dvorak / AZERTY / other)
-- **Transcription backend:** (groq / deepgram / deepgram-streaming / openai / openai-realtime / openai-compatible-realtime / local-whisper / asr-sidecar)
+- **Transcription backend:** (groq / deepgram / deepgram-streaming / openai / openai-realtime / openai-compatible-realtime / local-whisper / local-transcribe / asr-sidecar)
 - **whisrs version:** (`whisrs --version`)
 
 ## Daemon Logs

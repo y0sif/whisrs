@@ -13,6 +13,7 @@ use super::asr_sidecar::AsrSidecarBackend;
 use super::deepgram::{DeepgramRestBackend, DeepgramStreamingBackend};
 use super::groq::GroqBackend;
 use super::local_parakeet::ParakeetBackend;
+use super::local_transcribe::LocalTranscribeBackend;
 use super::local_vosk::VoskBackend;
 use super::local_whisper::LocalWhisperBackend;
 use super::openai_compatible_realtime::OpenAiCompatibleRealtimeBackend;
@@ -27,7 +28,7 @@ use crate::config::catalog;
 use crate::config::types::default_asr_sidecar_model;
 #[cfg(feature = "recording")]
 use crate::RecordingConfig;
-use crate::{Config, LocalWhisperConfig};
+use crate::{Config, LocalWhisperConfig, TranscribeDevice};
 
 fn resolve_groq_api_key(config: &Config) -> Option<String> {
     if let Ok(key) = std::env::var("WHISRS_GROQ_API_KEY") {
@@ -226,6 +227,7 @@ pub fn create_backend_named(name: &str, config: &Config) -> Arc<dyn Transcriptio
                 .with_segmentation(&local_whisper.segmentation, local_whisper.phrase_silence_ms),
             )
         }
+        "local-transcribe" => Arc::new(local_transcribe_backend(config)),
         "local-vosk" => {
             let model_path = config
                 .local_vosk
@@ -312,6 +314,46 @@ fn local_whisper_settings(config: &Config) -> LocalWhisperConfig {
     config.local_whisper.clone().unwrap_or_default()
 }
 
+/// Build the `local-transcribe` backend: the model file
+/// [`Config::local_transcribe_model`] names (the same one `Config::validate`
+/// checks), on `[local-transcribe] device`, run by the engine
+/// [`super::local_transcribe::locate_engine`] finds. Starts nothing; the
+/// daemon warms it ([`LocalTranscribeBackend::warm`]).
+pub fn local_transcribe_backend(config: &Config) -> LocalTranscribeBackend {
+    let model = config.local_transcribe_model();
+    let device = local_transcribe_device(config);
+    match &model {
+        Some(file) => info!(
+            "using local-transcribe backend (model: {}, device: {})",
+            file.path.display(),
+            device_name(device)
+        ),
+        None => warn!(
+            "local-transcribe has no model for language {:?}: set [local-transcribe] model",
+            config.general.language
+        ),
+    }
+    LocalTranscribeBackend::new(model, device, None)
+}
+
+/// `[local-transcribe] device`, an absent section at its default.
+fn local_transcribe_device(config: &Config) -> TranscribeDevice {
+    config
+        .local_transcribe
+        .as_ref()
+        .map(|l| l.device)
+        .unwrap_or_default()
+}
+
+/// A [`TranscribeDevice`] as `config.toml` spells it.
+fn device_name(device: TranscribeDevice) -> &'static str {
+    match device {
+        TranscribeDevice::Auto => "auto",
+        TranscribeDevice::Cpu => "cpu",
+        TranscribeDevice::Gpu => "gpu",
+    }
+}
+
 /// The model a request to backend `name` carries.
 pub fn model_for_backend(name: &str, config: &Config) -> String {
     match name {
@@ -342,6 +384,15 @@ pub fn model_for_backend(name: &str, config: &Config) -> String {
             .map(|v| v.model.clone())
             .unwrap_or_else(|| "Whisper-Tiny".to_string()),
         "local-whisper" | "local" => "base.en".to_string(),
+        // The catalog id, or the path as written; empty when no model takes
+        // the language.
+        "local-transcribe" => config
+            .local_transcribe_model()
+            .map(|file| match file.entry {
+                Some(entry) => entry.id.to_string(),
+                None => file.path.display().to_string(),
+            })
+            .unwrap_or_default(),
         "local-vosk" => "small-en-us".to_string(),
         "local-parakeet" => "eou-120m".to_string(),
         "asr-sidecar" | "asr" | "vibevoice" => asr_sidecar_model(config),
@@ -382,8 +433,9 @@ pub fn canonical_backend_name(name: &str) -> &str {
 /// What decides backend `name`'s output beyond its [`TranscriptionConfig`]:
 /// for local whisper the model file, the phrase cut (`phrase_silence_ms`,
 /// as recordings cap it: [`super::recording_phrase_silence_ms`]) and
-/// `flash_attn` (which can change the decoded text slightly); the
-/// endpoint for the ASR sidecar. Empty for cloud backends, whose model is in
+/// `flash_attn` (which can change the decoded text slightly); for
+/// local-transcribe the model file and the device; the endpoint for the ASR
+/// sidecar. Empty for cloud backends, whose model is in
 /// the request. Recordings key their chunk cache on it, so changing it
 /// re-transcribes.
 ///
@@ -402,6 +454,16 @@ pub fn backend_identity(name: &str, config: &Config) -> String {
             )
         }
         "asr-sidecar" => format!("url={}", asr_sidecar_url(config)),
+        // The file, not the catalog id: a model swapped under the same name
+        // re-transcribes. The device can change the numbers slightly.
+        "local-transcribe" => format!(
+            "model_path={}\ndevice={}",
+            config
+                .local_transcribe_model()
+                .map(|file| file.path.display().to_string())
+                .unwrap_or_default(),
+            device_name(local_transcribe_device(config))
+        ),
         _ => String::new(),
     }
 }
@@ -427,11 +489,13 @@ pub fn recording_backend_name(config: &Config) -> anyhow::Result<String> {
     match name {
         "deepgram-streaming" => Ok("deepgram".to_string()),
         "openai-realtime" | "openai-compatible-realtime" => Err(super::live_only_error(name)),
-        "deepgram" | "groq" | "openai" | "local-whisper" | "local" | "asr-sidecar" | "asr"
-        | "vibevoice" | "local-vosk" | "local-parakeet" => Ok(name.to_string()),
+        "deepgram" | "groq" | "openai" | "local-whisper" | "local" | "local-transcribe"
+        | "asr-sidecar" | "asr" | "vibevoice" | "local-vosk" | "local-parakeet" => {
+            Ok(name.to_string())
+        }
         other => anyhow::bail!(
             "unknown recording backend '{other}'. Use one of: groq, openai, deepgram, \
-             local-whisper, asr-sidecar"
+             local-whisper, local-transcribe, asr-sidecar"
         ),
     }
 }
@@ -479,17 +543,19 @@ pub fn recording_transcription_config(
 
 /// The model a recording on backend `name` runs, for the log: the request's
 /// model, except for local whisper, whose request carries a fixed name while
-/// `[local-whisper] model_path` decides, so its file name. Nothing sent or
-/// cached depends on this.
+/// `[local-whisper] model_path` decides, so its file name, and
+/// local-transcribe, whose request carries a catalog id or a path, so the id
+/// or the path's file name. Nothing sent or cached depends on this.
 #[cfg(feature = "recording")]
 pub fn recording_model_label(name: &str, config: &Config, request: &TranscriptionConfig) -> String {
+    let file_name = |path: &str| {
+        std::path::Path::new(path)
+            .file_name()
+            .map_or_else(|| path.to_string(), |f| f.to_string_lossy().into_owned())
+    };
     match canonical_backend_name(name) {
-        "local-whisper" => {
-            let path = local_whisper_settings(config).model_path;
-            std::path::Path::new(&path)
-                .file_name()
-                .map_or_else(|| path.clone(), |f| f.to_string_lossy().into_owned())
-        }
+        "local-whisper" => file_name(&local_whisper_settings(config).model_path),
+        "local-transcribe" => file_name(&request.model),
         _ => request.model.clone(),
     }
 }
@@ -530,6 +596,7 @@ mod tests {
             local_whisper: None,
             local_vosk: None,
             local_parakeet: None,
+            local_transcribe: None,
             asr_sidecar: Some(crate::AsrSidecarConfig {
                 url: "http://127.0.0.1:8765/transcribe".to_string(),
                 model: "microsoft/VibeVoice-ASR-HF".to_string(),
@@ -942,6 +1009,17 @@ mod tests {
                     backend: whisper(),
                     chunk_secs: Some(600),
                 },
+                // Built without starting the engine.
+                RecordingCase {
+                    name: "local-transcribe",
+                    resolves_to: Some("local-transcribe"),
+                    backend: Box::new(LocalTranscribeBackend::new(
+                        None,
+                        TranscribeDevice::Auto,
+                        None,
+                    )),
+                    chunk_secs: Some(600),
+                },
                 RecordingCase {
                     name: "asr-sidecar",
                     resolves_to: Some("asr-sidecar"),
@@ -1142,6 +1220,26 @@ mod tests {
             );
             // What the request carries (and the cache keys on) is unchanged.
             assert_eq!(request.model, "base.en");
+            // local-transcribe: a catalog id as it is, a path by its file.
+            for (model, label) in [
+                ("cohere-2-nano", "cohere-2-nano"),
+                (
+                    "/m/parakeet-tdt-0.6b-v3-Q8_0.gguf",
+                    "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+                ),
+            ] {
+                let config: Config = toml::from_str(&format!(
+                    "[general]\nbackend = \"local-transcribe\"\n\
+                     [local-transcribe]\nmodel = \"{model}\"\n"
+                ))
+                .unwrap();
+                let request = recording_transcription_config("local-transcribe", &config, "en");
+                assert_eq!(request.model, model);
+                assert_eq!(
+                    recording_model_label("local-transcribe", &config, &request),
+                    label
+                );
+            }
             let groq: Config = toml::from_str("[general]\nbackend = \"groq\"\n").unwrap();
             let request = recording_transcription_config("groq", &groq, "en");
             assert_eq!(

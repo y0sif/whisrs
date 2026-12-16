@@ -1096,6 +1096,9 @@ fn setup_nodes(ctx: &Ctx, setup: &setup::Setup) -> Vec<Node> {
     if setup.editor_rows() > 0 {
         nodes.extend(config_nodes(ctx, &setup.editor, On::Setup));
     }
+    if setup.transcribe_step() || setup.transcribe_language_step() {
+        nodes.extend(transcribe_file(ctx, setup));
+    }
     if step == Step::Mic {
         nodes.extend(meter(&app.mic));
     }
@@ -1196,27 +1199,54 @@ fn model(ctx: &Ctx, setup: &setup::Setup, live: bool) -> Vec<Node> {
         ))
         .focused(live)
         .actions(on(live, [Action::Activate, Action::SetValue]))];
-    if let Some(download) = &setup.download {
-        let node = Node::new("download", Role::ProgressBar)
-            .label(format!("downloading {}", m.name))
-            .description("esc cancels it")
-            .focused(ctx.free && setup.model_picker().is_none())
-            .actions(on(ctx.free, [Action::Dismiss]));
-        // Whole percent, so a chunk that moves nothing republishes nothing.
-        nodes.push(match download.total {
-            Some(total) if total > 0 => {
-                let percent = (download.done as f64 / total as f64 * 100.0).floor();
-                node.range(percent / 100.0 * total as f64, 0.0, total as f64)
-                    .value(format!("{percent:.0}%"))
-            }
-            _ => {
-                let mib = (download.done / (1 << 20)) as f64;
-                node.range(mib * f64::from(1 << 20), 0.0, f64::INFINITY)
-                    .value(format!("{mib:.0} MiB"))
-            }
-        });
-    }
+    nodes.extend(download(ctx, setup));
     nodes
+}
+
+/// local-transcribe's catalog model file, under its rows, and its
+/// download.
+fn transcribe_file(ctx: &Ctx, setup: &setup::Setup) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    if let Some((path, have)) = setup.transcribe_file() {
+        let path = super::tilde(&path, ctx.app.env.get("HOME"));
+        nodes.push(
+            Node::new("file", Role::Text)
+                .label("file")
+                .value(path.display().to_string())
+                .description(if have {
+                    "downloaded"
+                } else if setup.transcribe_step() {
+                    "not downloaded: enter on the language step downloads it"
+                } else {
+                    "not downloaded: enter downloads it, checks its sha256 and goes on"
+                }),
+        );
+    }
+    nodes.extend(download(ctx, setup));
+    nodes
+}
+
+/// The model download on its way, if one is.
+fn download(ctx: &Ctx, setup: &setup::Setup) -> Option<Node> {
+    let download = setup.download.as_ref()?;
+    let node = Node::new("download", Role::ProgressBar)
+        .label(format!("downloading {}", download.name()))
+        .description("esc cancels it")
+        .focused(ctx.free && setup.model_picker().is_none())
+        .actions(on(ctx.free, [Action::Dismiss]));
+    // Whole percent, so a chunk that moves nothing republishes nothing.
+    Some(match download.total {
+        Some(total) if total > 0 => {
+            let percent = (download.done as f64 / total as f64 * 100.0).floor();
+            node.range(percent / 100.0 * total as f64, 0.0, total as f64)
+                .value(format!("{percent:.0}%"))
+        }
+        _ => {
+            let mib = (download.done / (1 << 20)) as f64;
+            node.range(mib * f64::from(1 << 20), 0.0, f64::INFINITY)
+                .value(format!("{mib:.0} MiB"))
+        }
+    })
 }
 
 /// The review: each answer, what changes in config.toml, the notes. A key
