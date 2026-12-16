@@ -46,6 +46,10 @@ pub struct LlmConfig {
     /// API base URL. Defaults to OpenAI. Set to Groq or other provider URL.
     #[serde(default = "default_llm_url")]
     pub api_url: String,
+    /// `reasoning_effort` of each chat request. `None` leaves it out, so the
+    /// model uses its default.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 impl Default for LlmConfig {
@@ -54,6 +58,7 @@ impl Default for LlmConfig {
             api_key: String::new(),
             model: default_llm_model(),
             api_url: default_llm_url(),
+            reasoning_effort: None,
         }
     }
 }
@@ -103,6 +108,8 @@ struct ChatRequest {
     messages: Vec<ChatMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
 }
 
 /// One message of a chat request ([`chat`]).
@@ -512,6 +519,7 @@ async fn chat_with_key(
         model: config.model.clone(),
         messages,
         temperature: (!refused).then_some(0.3),
+        reasoning_effort: config.reasoning_effort.clone(),
     };
 
     let client = reqwest::Client::new();
@@ -605,11 +613,13 @@ mod tests {
             api_key: "local-key".into(),
             model: "local-model".into(),
             api_url: url,
+            reasoning_effort: None,
         }
     }
 
     /// `chat` posts the messages as given and returns the reply untouched:
-    /// a fenced answer keeps its fence for the caller to read.
+    /// a fenced answer keeps its fence for the caller to read. A set
+    /// `reasoning_effort` goes with them.
     #[tokio::test]
     async fn chat_returns_the_reply_as_it_arrived() {
         use crate::transcription::test_server::serve_once;
@@ -622,8 +632,12 @@ mod tests {
             listener,
             r#"{"choices":[{"message":{"role":"assistant","content":"```json\n{\"S1\": null}\n```"}}]}"#,
         ));
+        let config = LlmConfig {
+            reasoning_effort: Some("low".into()),
+            ..local(url)
+        };
         let reply = chat(
-            &local(url),
+            &config,
             vec![
                 ChatMessage::system("sys"),
                 ChatMessage::user("hello".into()),
@@ -639,6 +653,7 @@ mod tests {
         assert_eq!(body["model"], "local-model");
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][1]["content"], "hello");
+        assert_eq!(body["reasoning_effort"], "low");
     }
 
     /// An answer that is not a chat completion, and an error answer, leave
@@ -675,7 +690,8 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Any other 400 is an error, sent once.
+    /// Any other 400 is an error, sent once. An unset `reasoning_effort`
+    /// stays off the wire.
     #[tokio::test]
     async fn a_refused_temperature_is_dropped_for_that_endpoint() {
         use crate::transcription::test_server::serve_responses;
@@ -702,16 +718,18 @@ mod tests {
         assert_eq!(send(&refusing).await.unwrap(), "done");
         let err = send(&other).await.unwrap_err();
         assert_eq!(crate::transcription::http_status(&err), Some(400));
-        let temperatures: Vec<Option<serde_json::Value>> = server
+        let bodies: Vec<serde_json::Value> = server
             .await
             .unwrap()
             .iter()
-            .map(|request| {
-                serde_json::from_slice::<serde_json::Value>(&request.body)
-                    .unwrap()
-                    .get("temperature")
-                    .cloned()
-            })
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        assert!(bodies
+            .iter()
+            .all(|body| body.get("reasoning_effort").is_none()));
+        let temperatures: Vec<Option<serde_json::Value>> = bodies
+            .iter()
+            .map(|body| body.get("temperature").cloned())
             .collect();
         let sent = Some(serde_json::json!(0.3));
         assert_eq!(temperatures, [sent.clone(), None, None, sent]);

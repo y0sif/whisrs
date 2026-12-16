@@ -1118,6 +1118,17 @@ const LLM: &[Field] = &[
         "The chat completions endpoint.",
     ),
     field(
+        "llm.reasoning_effort",
+        "reasoning_effort",
+        Kind::Suggest {
+            unset: Some("the model's default"),
+            check: None,
+            from: Source::List(catalog::LLM_REASONING_EFFORTS),
+        },
+        "How much a reasoning model thinks before it answers. Lower is faster. Sent as \
+         reasoning_effort; a model without the parameter refuses the request.",
+    ),
+    field(
         "general.llm_post_process",
         "post-process",
         Kind::Bool,
@@ -1642,6 +1653,7 @@ mod tests {
                 api_key: "k".into(),
                 model: "m".into(),
                 api_url: "u".into(),
+                reasoning_effort: some("low"),
             }),
             tts: Some(TtsConfig {
                 enabled: true,
