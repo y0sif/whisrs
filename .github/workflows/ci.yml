@@ -16,6 +16,12 @@ jobs:
   check:
     name: Check, Lint & Test
     runs-on: ubuntu-latest
+    # The tests run ggml (whisrs-engine), and the restored target/ may come
+    # from a runner with another CPU: a native build SIGILLs there. These are
+    # the release rows' x86_64 pins (see release.yml).
+    env:
+      GGML_NATIVE: "OFF"
+      TRANSCRIBE_CMAKE_ARGS: -DGGML_NATIVE=OFF
     steps:
       - uses: actions/checkout@v4
 
@@ -29,7 +35,10 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      # Keyed on the pins, so a target/ built without them is not restored.
       - uses: Swatinem/rust-cache@v2
+        with:
+          env-vars: GGML TRANSCRIBE
 
       - name: Check formatting
         run: cargo fmt -- --check
