@@ -91,11 +91,12 @@ Press your hotkey, speak, and press it again: the text appears at your cursor. I
 
 ## Usage
 
-Bind `whisrs toggle` to a key; `whisrs setup` writes the binding on Hyprland (`bind = $mainMod, W, exec, whisrs toggle`) and Sway (`bindsym $mod+w exec whisrs toggle`). Bind `whisrs toggle -l de` to a second key to dictate in German. On other desktops, bind it in the keyboard shortcut settings, or set `[hotkeys]` in config.toml, which whisrs reads from the keyboard itself on any desktop ([keys are physical positions](docs/troubleshooting.md#hotkey-keys-are-physical-positions-not-layout-characters)).
+Bind `whisrs toggle` to a key; `whisrs setup` writes the binding on Hyprland (`bind = $mainMod, W, exec, whisrs toggle`) and Sway (`bindsym $mod+w exec whisrs toggle`). Bind `whisrs toggle -l de` to a second key to dictate in German. On other desktops, bind it in the keyboard shortcut settings, or set `[hotkeys]` in config.toml, which whisrs reads from the keyboard (or a mouse button) itself on any desktop ([keys are physical positions](docs/troubleshooting.md#hotkey-keys-are-physical-positions-not-layout-characters)).
 
 | Command | What it does |
 |---|---|
 | `whisrs toggle [-l LANG]` | Start or stop dictation; `-l` sets the language for one session (`de`, `en-US`, `auto`) |
+| `whisrs hold start`, `whisrs hold stop` | [Push-to-talk](docs/configuration.md#push-to-talk): bind them to a key's press and release, or set `[hotkeys] hold` |
 | `whisrs cancel` | Stop and discard the audio |
 | `whisrs speak` | Read the selected text aloud (alias `read`; run it again to stop); `--text "..."` speaks the given text |
 | `whisrs command` | Speak an instruction, and the LLM rewrites the selected text |
