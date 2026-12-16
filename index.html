@@ -42,7 +42,7 @@
     "license": "https://opensource.org/licenses/MIT",
     "url": "https://y0sif.github.io/whisrs/",
     "downloadUrl": "https://github.com/y0sif/whisrs/releases",
-    "softwareVersion": "0.2.4",
+    "softwareVersion": "0.3.0",
     "image": "https://raw.githubusercontent.com/y0sif/whisrs/main/assets/demo.gif",
     "author": {
       "@type": "Person",
@@ -73,7 +73,7 @@
         "name": "Does whisrs work offline?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "whisrs works fully offline with the local-whisper backend, which runs whisper.cpp on your machine: no API key, and no audio leaves it. whisrs setup downloads the model for you. Read-aloud and LLM commands can run on local servers too."
+          "text": "whisrs works fully offline with the local-transcribe and local-whisper backends, which run Parakeet, Cohere Transcribe or whisper.cpp models on your machine: no API key, and no audio leaves it. whisrs setup downloads the model for you. Read-aloud and LLM commands can run on local servers too."
         }
       },
       {
@@ -89,7 +89,7 @@
         "name": "Which transcription backend should I pick?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "Groq, the default backend, is the easiest start: it has a free tier and needs only an API key. For text typed while you talk, pick deepgram-streaming or openai-realtime; for many hosted models behind one key, OpenRouter; for no cloud at all, local-whisper. See Transcription Backends."
+          "text": "Groq, the default backend, is the easiest start: it has a free tier and needs only an API key. For text typed while you talk, pick deepgram-streaming or openai-realtime; for many hosted models behind one key, OpenRouter; for no cloud at all, local-transcribe or local-whisper. See Transcription Backends."
         }
       },
       {
@@ -113,7 +113,7 @@
         "name": "Which speech recognition backends does whisrs support?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "whisrs supports eight backends: groq, deepgram, deepgram-streaming, openai, openai-realtime, openai-compatible-realtime, local-whisper and asr-sidecar. asr-sidecar reaches any OpenAI-compatible transcription server, your own (Parakeet, Nemotron, Moonshine) or hosted, such as OpenRouter. The Transcription Backends table says which of them type while you speak."
+          "text": "whisrs supports nine backends: groq, deepgram, deepgram-streaming, openai, openai-realtime, openai-compatible-realtime, local-whisper, local-transcribe and asr-sidecar. asr-sidecar reaches any OpenAI-compatible transcription server, your own (Parakeet, Nemotron, Moonshine) or hosted, such as OpenRouter. The Transcription Backends table says which of them type while you speak."
         }
       },
       {
@@ -137,7 +137,7 @@
         "name": "Which Linux distributions does whisrs support?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "whisrs runs on any Linux distribution with ALSA and libxkbcommon, on x86_64 and aarch64, under systemd or OpenRC. Install it with the install script, a prebuilt tarball, the AUR, cargo install whisrs --locked or the Nix flake (Install). The prebuilt full builds need AVX2 on x86_64 and ARMv8.2 with dotprod on aarch64 (Raspberry Pi 5 and Apple M1, not the Pi 4); on an older CPU, use a -minimal build (the install script picks it) or build from source. Building from source also needs clang and cmake for the bundled whisper.cpp."
+          "text": "whisrs runs on any Linux distribution with ALSA and libxkbcommon, on x86_64 and aarch64, under systemd or OpenRC. Install it with the install script, a prebuilt tarball, the AUR, cargo install whisrs --locked, nixpkgs or the Nix flake (Install). The prebuilt full builds need AVX2 on x86_64 and ARMv8.2 with dotprod on aarch64 (Raspberry Pi 5 and Apple M1, not the Pi 4); on an older CPU, use a -minimal build (the install script picks it) or build from source. Building from source also needs clang and cmake for the bundled whisper.cpp and transcribe.cpp."
         }
       }
     ]
@@ -433,7 +433,7 @@
   \ V  V / | | | | \__ \| |  \__ \
    \_/\_/  |_| |_|_|___/|_|  |___/</pre>
     <h1>Voice for the Linux desktop</h1>
-    <p>Press a hotkey, speak, and your words appear at the cursor, in any app on Wayland and X11 desktops. Speech recognition runs in the cloud (Groq, Deepgram, OpenAI, OpenRouter), on your own speech server, or fully offline through whisper.cpp. Other hotkeys read selected text aloud, rewrite it with an LLM, hand a task to a coding agent that answers out loud, or turn a meeting into a timestamped transcript. whisrs is a Rust daemon and a small CLI, open source under MIT.</p>
+    <p>Press a hotkey, speak, and your words appear at the cursor, in any app on Wayland and X11 desktops. Speech recognition runs in the cloud (Groq, Deepgram, OpenAI, OpenRouter), on your own speech server, or fully offline through whisper.cpp, Parakeet or Cohere Transcribe. Other hotkeys read selected text aloud, rewrite it with an LLM, hand a task to a coding agent that answers out loud, or turn a meeting into a timestamped transcript. whisrs is a Rust daemon and a small CLI, open source under MIT.</p>
     <img class="demo" src="https://raw.githubusercontent.com/y0sif/whisrs/main/assets/demo.gif" alt="whisrs demo: dictation, read aloud, and command mode" width="960" height="528">
     <div class="badges">
       <a href="https://crates.io/crates/whisrs"><img src="https://img.shields.io/crates/v/whisrs" alt="crates.io version"></a>
@@ -473,7 +473,7 @@
         </div>
         <div class="feature">
           <h3>Offline, on CPU or GPU</h3>
-          <p>whisper.cpp runs on your machine. A Vulkan, CUDA or HIP build moves it to the GPU. <a href="https://github.com/y0sif/whisrs/blob/main/docs/gpu-acceleration.md">GPU acceleration</a></p>
+          <p>whisper.cpp, Parakeet and Cohere Transcribe models run on your machine. A Vulkan, CUDA or HIP build moves them to the GPU. <a href="https://github.com/y0sif/whisrs/blob/main/docs/configuration.md#offline-models">Offline models</a>, <a href="https://github.com/y0sif/whisrs/blob/main/docs/gpu-acceleration.md">GPU acceleration</a></p>
         </div>
         <div class="feature">
           <h3>Read aloud</h3>
@@ -481,7 +481,7 @@
         </div>
         <div class="feature">
           <h3>Voice + LLM</h3>
-          <p>Rewrite the selected text with a spoken instruction, or give named instructions their own hotkeys. It works with any OpenAI-compatible endpoint, local ones included. <a href="https://github.com/y0sif/whisrs/blob/main/docs/configuration.md#llm-commands">LLM commands</a></p>
+          <p>Rewrite the selection with a spoken instruction, give named instructions their own hotkeys, or clean up every dictation. It works with any OpenAI-compatible endpoint, local ones included. <a href="https://github.com/y0sif/whisrs/blob/main/docs/configuration.md#llm-commands">LLM commands</a></p>
         </div>
         <div class="feature">
           <h3>Voice + coding agents</h3>
@@ -505,7 +505,7 @@
     <!-- Backends -->
     <section id="transcription-backends">
       <h2>Transcription Backends</h2>
-      <p>whisrs supports eight speech recognition backends: in the cloud, on your own server, or on your machine. Pick one in <code>whisrs setup</code> or <code>whisrs config</code>, or set <code>[general] backend</code>.</p>
+      <p>whisrs supports nine speech recognition backends: in the cloud, on your own server, or on your machine. Pick one in <code>whisrs setup</code> or <code>whisrs config</code>, or set <code>[general] backend</code>.</p>
       <div class="table-wrap">
         <table>
           <thead>
@@ -525,11 +525,12 @@
             <tr><td>OpenRouter (<code>asr-sidecar</code>)</td><td>When you stop</td><td>Cloud, many models behind one key</td><td>Paid</td></tr>
             <tr><td><code>asr-sidecar</code></td><td>When you stop</td><td>Your server (Parakeet, Nemotron, Moonshine, VibeVoice)</td><td>Free</td></tr>
             <tr><td><code>openai-compatible-realtime</code></td><td>While you talk</td><td>Your server (Lemonade, llama.cpp)</td><td>Free</td></tr>
+            <tr><td><code>local-transcribe</code></td><td>While you talk, phrase by phrase</td><td>Your machine (Parakeet, Cohere Transcribe)</td><td>Free</td></tr>
             <tr><td><code>local-whisper</code></td><td>While you talk, phrase by phrase</td><td>Your machine (whisper.cpp)</td><td>Free</td></tr>
           </tbody>
         </table>
       </div>
-      <p>For <a href="https://github.com/y0sif/whisrs/blob/main/docs/configuration.md#openrouter">OpenRouter</a>, pick <code>asr-sidecar</code> and OpenRouter as its server. For offline use, pick <code>local-whisper</code> and setup downloads a model. Local server recipes are in <a href="https://github.com/y0sif/whisrs/tree/main/contrib/asr-sidecars">contrib/asr-sidecars</a>.</p>
+      <p>For <a href="https://github.com/y0sif/whisrs/blob/main/docs/configuration.md#openrouter">OpenRouter</a>, pick <code>asr-sidecar</code> and OpenRouter as its server. For offline use, pick <code>local-transcribe</code> or <code>local-whisper</code>, and setup downloads the model (<a href="https://github.com/y0sif/whisrs/blob/main/docs/configuration.md#offline-models">offline models</a>). Local server recipes are in <a href="https://github.com/y0sif/whisrs/tree/main/contrib/asr-sidecars">contrib/asr-sidecars</a>.</p>
     </section>
 
     <!-- Supported Environments -->
@@ -546,7 +547,7 @@
             </tr>
           </thead>
           <tbody>
-            <tr><td>Hyprland, Niri, Sway</td><td>Yes</td><td>Yes</td></tr>
+            <tr><td>Hyprland, Niri, Sway, Umbriel</td><td>Yes</td><td>Yes</td></tr>
             <tr><td>X11, any desktop</td><td>Yes</td><td>Yes</td></tr>
             <tr><td>KDE Plasma (Wayland)</td><td>No</td><td>Yes</td></tr>
             <tr><td>GNOME (Wayland)</td><td>No</td><td>Recording pill through the bundled <a href="https://github.com/y0sif/whisrs/blob/main/docs/configuration.md#gnome-overlay">Shell extension</a>; no agent overlay</td></tr>
@@ -554,7 +555,7 @@
           </tbody>
         </table>
       </div>
-      <p>whisrs types through the Wayland virtual keyboard where the compositor offers it and through uinput everywhere else; on X11, XTEST is an option (<a href="https://github.com/y0sif/whisrs/blob/main/docs/configuration.md#typing">Typing</a>). Window tracking returns focus to the window you started in before typing, and tells a terminal from other windows; without it, text goes to the window focused when it is typed. Audio comes from the default input (your PipeWire or PulseAudio default source, through ALSA) or the one <code>[audio] device</code> names.</p>
+      <p>whisrs types through the Wayland virtual keyboard where the compositor offers it and through uinput everywhere else; on X11, XTEST is an option and types fastest (<a href="https://github.com/y0sif/whisrs/blob/main/docs/configuration.md#typing">Typing</a>). Window tracking returns focus to the window you started in before typing, and tells a terminal from other windows (<a href="https://github.com/y0sif/whisrs/blob/main/docs/configuration.md#terminal-detection">terminal detection</a>); without it, text goes to the window focused when it is typed. Audio comes from the default input (your PipeWire or PulseAudio default source, through ALSA) or the one <code>[audio] device</code> names.</p>
     </section>
 
     <!-- Comparison -->
@@ -577,7 +578,7 @@
           <tbody>
             <tr><td><strong>Platforms</strong></td><td>Linux</td><td>macOS, Windows, iPhone, Android</td><td>macOS, Windows, iOS, Android, Linux</td><td>macOS, Windows, Linux, iPhone, Android</td><td>Linux</td><td>Linux, Sailfish OS</td></tr>
             <tr><td><strong>On Linux</strong></td><td>Wayland and X11: Hyprland, Sway, Niri, GNOME, KDE, any X11 window manager</td><td>No native Linux app</td><td>Needs Wayland (Hyprland, KDE Plasma or GNOME) and systemd</td><td>X11 and Wayland</td><td>X11 by default; Wayland through ydotool, dotool or wtype</td><td>X11; Wayland needs the ydotool daemon</td></tr>
-            <tr><td><strong>Offline transcription</strong></td><td>whisper.cpp built in; Parakeet, Nemotron and others through local servers</td><td>No, dictation is transcribed in the cloud</td><td>Yes</td><td>Yes (Whisper, Parakeet)</td><td>Yes (VOSK)</td><td>Yes, and only offline (whisper.cpp, Vosk, Faster Whisper and more)</td></tr>
+            <tr><td><strong>Offline transcription</strong></td><td>whisper.cpp, Parakeet and Cohere Transcribe built in; Nemotron and others through local servers</td><td>No, dictation is transcribed in the cloud</td><td>Yes</td><td>Yes (Whisper, Parakeet)</td><td>Yes (VOSK)</td><td>Yes, and only offline (whisper.cpp, Vosk, Faster Whisper and more)</td></tr>
             <tr><td><strong>Cloud transcription</strong></td><td>Groq, Deepgram, OpenAI, OpenRouter, with your own key</td><td>Yes</td><td>Yes</td><td>Its own cloud, or your own API keys</td><td>No</td><td>No</td></tr>
             <tr><td><strong>Text reaches the app by</strong></td><td>Typed keystrokes, layout-aware (Wayland virtual keyboard, uinput or XTEST); paste optional</td><td>(no Linux app)</td><td>Paste</td><td>Needs <code>/dev/uinput</code> access to insert text</td><td>xdotool, ydotool, dotool or wtype</td><td>Insertion into the focused window</td></tr>
             <tr><td><strong>Interface</strong></td><td>Daemon + CLI bound to any hotkey; TUI setup and config editor</td><td>Desktop and mobile apps</td><td>App; a hotkey, paste on release</td><td>App with a global hotkey</td><td>Script with begin and end commands to bind to keys</td><td>GUI app (Flatpak); global shortcuts on KDE Plasma and GNOME</td></tr>
@@ -599,7 +600,7 @@
 
       <div class="faq-item">
         <h3>Does whisrs work offline?</h3>
-        <p>whisrs works fully offline with the <code>local-whisper</code> backend, which runs whisper.cpp on your machine: no API key, and no audio leaves it. <code>whisrs setup</code> downloads the model for you. Read-aloud and LLM commands can run on local servers too.</p>
+        <p>whisrs works fully offline with the <code>local-transcribe</code> and <code>local-whisper</code> backends, which run Parakeet, Cohere Transcribe or whisper.cpp models on your machine: no API key, and no audio leaves it. <code>whisrs setup</code> downloads the model for you. Read-aloud and LLM commands can run on local servers too.</p>
       </div>
 
       <div class="faq-item">
@@ -609,7 +610,7 @@
 
       <div class="faq-item">
         <h3>Which transcription backend should I pick?</h3>
-        <p>Groq, the default backend, is the easiest start: it has a free tier and needs only an API key. For text typed while you talk, pick <code>deepgram-streaming</code> or <code>openai-realtime</code>; for many hosted models behind one key, OpenRouter; for no cloud at all, <code>local-whisper</code>. See <a href="#transcription-backends">Transcription Backends</a>.</p>
+        <p>Groq, the default backend, is the easiest start: it has a free tier and needs only an API key. For text typed while you talk, pick <code>deepgram-streaming</code> or <code>openai-realtime</code>; for many hosted models behind one key, OpenRouter; for no cloud at all, <code>local-transcribe</code> or <code>local-whisper</code>. See <a href="#transcription-backends">Transcription Backends</a>.</p>
       </div>
 
       <div class="faq-item">
@@ -624,7 +625,7 @@
 
       <div class="faq-item">
         <h3>Which speech recognition backends does whisrs support?</h3>
-        <p>whisrs supports eight backends: <code>groq</code>, <code>deepgram</code>, <code>deepgram-streaming</code>, <code>openai</code>, <code>openai-realtime</code>, <code>openai-compatible-realtime</code>, <code>local-whisper</code> and <code>asr-sidecar</code>. <code>asr-sidecar</code> reaches any OpenAI-compatible transcription server, your own (Parakeet, Nemotron, Moonshine) or hosted, such as <a href="https://github.com/y0sif/whisrs/blob/main/docs/configuration.md#openrouter">OpenRouter</a>. The <a href="#transcription-backends">Transcription Backends</a> table says which of them type while you speak.</p>
+        <p>whisrs supports nine backends: <code>groq</code>, <code>deepgram</code>, <code>deepgram-streaming</code>, <code>openai</code>, <code>openai-realtime</code>, <code>openai-compatible-realtime</code>, <code>local-whisper</code>, <code>local-transcribe</code> and <code>asr-sidecar</code>. <code>asr-sidecar</code> reaches any OpenAI-compatible transcription server, your own (Parakeet, Nemotron, Moonshine) or hosted, such as <a href="https://github.com/y0sif/whisrs/blob/main/docs/configuration.md#openrouter">OpenRouter</a>. The <a href="#transcription-backends">Transcription Backends</a> table says which of them type while you speak.</p>
       </div>
 
       <div class="faq-item">
@@ -639,7 +640,7 @@
 
       <div class="faq-item">
         <h3>Which Linux distributions does whisrs support?</h3>
-        <p>whisrs runs on any Linux distribution with ALSA and libxkbcommon, on x86_64 and aarch64, under systemd or OpenRC. Install it with the install script, a prebuilt tarball, the AUR, <code>cargo install whisrs --locked</code> or the Nix flake (<a href="#install">Install</a>). The prebuilt full builds need AVX2 on x86_64 and ARMv8.2 with dotprod on aarch64 (Raspberry Pi 5 and Apple M1, not the Pi 4); on an older CPU, use a <code>-minimal</code> build (the install script picks it) or build from source. Building from source also needs clang and cmake for the bundled whisper.cpp.</p>
+        <p>whisrs runs on any Linux distribution with ALSA and libxkbcommon, on x86_64 and aarch64, under systemd or OpenRC. Install it with the install script, a prebuilt tarball, the AUR, <code>cargo install whisrs --locked</code>, nixpkgs or the Nix flake (<a href="#install">Install</a>). The prebuilt full builds need AVX2 on x86_64 and ARMv8.2 with dotprod on aarch64 (Raspberry Pi 5 and Apple M1, not the Pi 4); on an older CPU, use a <code>-minimal</code> build (the install script picks it) or build from source. Building from source also needs clang and cmake for the bundled whisper.cpp and transcribe.cpp.</p>
       </div>
     </section>
 
