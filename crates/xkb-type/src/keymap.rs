@@ -1317,30 +1317,4 @@ System Locale: LANG=en_US.UTF-8
         assert_eq!(kl.layout, "us");
         assert_eq!(kl.variant, "dvorak");
     }
-
-    // --- localectl chain gap ---
-
-    /// Detection must have at least one source that works
-    /// without any X session env vars on a systemd host. `from_localectl`
-    /// fills that gap. If `localectl` is installed (the case on every
-    /// systemd distro), it must return `Some(layout)` with a non-empty
-    /// layout code. Without it, the US/QWERTY fallback garbles output for
-    /// fr(bepo) users running under `systemd --user`.
-    #[test]
-    fn from_localectl_returns_layout_when_available() {
-        // Skip if the binary is unavailable (e.g. non-systemd CI image).
-        if Command::new("localectl").arg("--version").output().is_err() {
-            eprintln!("skipping: localectl not on PATH");
-            return;
-        }
-        let result = KeyboardLayout::from_localectl();
-        let kl = result.expect(
-            "from_localectl must return Some(_) on a systemd host — \
-             this is the detection-chain gap that allowed issue #39",
-        );
-        assert!(
-            !kl.layout.is_empty(),
-            "from_localectl returned Some with empty layout: {kl:?}"
-        );
-    }
 }

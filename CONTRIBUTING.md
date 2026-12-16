@@ -87,7 +87,7 @@ cargo test --no-default-features --features tray,overlay,hooks
 
 # The workspace crates (root `cargo test` skips their tests)
 cargo clippy -p xkb-type --all-features --all-targets -- -D warnings
-cargo test -p xkb-type --all-features -- --skip from_localectl_returns_layout_when_available
+cargo test -p xkb-type --all-features
 cargo clippy -p audio-silence-gate --all-targets -- -D warnings
 cargo test -p audio-silence-gate
 cargo clippy -p filler-remove -p asr-dedup -p prompt-echo --all-features --all-targets -- -D warnings
