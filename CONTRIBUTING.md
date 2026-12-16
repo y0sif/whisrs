@@ -128,6 +128,21 @@ The `whisrs config` TUI's render tests compare each screen with a snapshot of it
 rows in `src/cli/tui/snapshots/`. After a change to a screen that is meant, rewrite them
 with `WHISRS_UPDATE_SNAPSHOTS=1 cargo test --bin whisrs` and read the diff.
 
+## Other distros and desktops
+
+A change that can behave differently on another distro, desktop or init system (typing,
+hotkeys, window tracking, the overlay and tray, audio, `install.sh`, `whisrs setup`, the systemd
+and OpenRC services, udev) is worth trying there before the PR.
+[distrohop](https://github.com/y0sif/distrohop) runs those setups in VMs and has a whisrs
+scenario: it builds your checkout, installs it the way users do, runs setup and dictates into a
+terminal. `distrohop ls` lists the targets.
+
+```sh
+distrohop test whisrs-dictation --on arch-sway,ubuntu-gnome --local .
+```
+
+Say in the PR which targets you ran, or that you didn't.
+
 ## Code Style
 
 Follow the coding conventions in [AGENTS.md](AGENTS.md). Keep dependencies minimal: don't add a
