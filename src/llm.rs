@@ -745,8 +745,8 @@ mod tests {
         }
     }
 
-    /// `chat` posts the messages as given and returns the reply untouched:
-    /// a fenced answer keeps its fence for the caller to read. A set
+    /// A chat request posts the messages as given and returns the reply
+    /// untouched: a fenced answer keeps its fence for the caller to read. A set
     /// `reasoning_effort` goes with them. A key goes out as a bearer token; a
     /// server on this machine with no key anywhere is sent no Authorization
     /// header.
