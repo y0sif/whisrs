@@ -58,13 +58,11 @@ step 1 "Checking system dependencies..."
 
 if [ -e /etc/NIXOS ]; then
     # NixOS has no FHS loader or library dirs, so the prebuilt binaries cannot
-    # run there; the flake builds whisrs against the Nix store instead.
+    # run there; nixpkgs carries a build of each release instead.
     info "Detected:" "NixOS"
-    error "The prebuilt binaries do not run on NixOS. Install whisrs with Nix instead:"
-    echo ""
-    echo "    nix --extra-experimental-features 'nix-command flakes' profile install github:y0sif/whisrs"
-    echo ""
-    echo "  Then run: whisrs setup"
+    error "The prebuilt binaries do not run on NixOS. Install whisrs from nixpkgs instead:"
+    echo "  add whisrs to environment.systemPackages in your configuration, run"
+    echo "  sudo nixos-rebuild switch, then run whisrs setup."
     exit 1
 
 elif command -v pacman &>/dev/null; then

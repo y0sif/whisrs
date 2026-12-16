@@ -4,7 +4,7 @@ This page lists common whisrs problems by symptom, with the cause and the fix.
 
 ## /dev/uinput permission denied
 
-Copy the udev rule and add yourself to the `input` group:
+On NixOS, set `hardware.uinput.enable` and join the `uinput` group; `whisrs setup` shows how. Elsewhere, copy the udev rule and add yourself to the `input` group:
 
 ```bash
 sudo install -Dm644 contrib/70-whisrs.rules /etc/udev/rules.d/70-whisrs.rules
@@ -26,7 +26,7 @@ sudo modprobe uinput
 The rule also grants the `input` group an ACL on `/dev/uinput`, which matters when
 another rule (e.g. brltty) sets one. That line calls `/usr/bin/setfacl` and is
 skipped when the path does not exist, so on distributions that put `setfacl`
-elsewhere (NixOS, Guix) rewrite it after copying:
+elsewhere (Guix) rewrite it after copying:
 
 ```bash
 command -v setfacl >/dev/null && sudo sed -i "s|/usr/bin/setfacl|$(command -v setfacl)|g" /etc/udev/rules.d/70-whisrs.rules
@@ -35,8 +35,6 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 
 Keep the `command -v` guard: without `setfacl` installed, the substitution
 breaks that line for good, even after you install `acl`.
-
-The Nix package does this substitution at build time.
 
 ## No microphone detected
 

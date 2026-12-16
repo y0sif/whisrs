@@ -30,6 +30,9 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
 
+          # CI runs the test suite; skipping it here keeps an install to one build.
+          doCheck = false;
+
           inherit nativeBuildInputs buildInputs;
 
           postInstall = ''
