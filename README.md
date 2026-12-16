@@ -70,11 +70,9 @@ It compiles whisper.cpp and transcribe.cpp, so it needs a C++ toolchain, clang a
 <details>
 <summary>Nix</summary>
 
-```bash
-nix --extra-experimental-features 'nix-command flakes' profile install github:y0sif/whisrs
-```
+whisrs is in nixpkgs. On NixOS, add `whisrs` to `environment.systemPackages` in your configuration and run `sudo nixos-rebuild switch`. Then run `whisrs setup`.
 
-Or add `inputs.whisrs.url = "github:y0sif/whisrs";` to your flake. Then run `whisrs setup`.
+To build `main` from source, use the flake: `nix --extra-experimental-features 'nix-command flakes' profile install github:y0sif/whisrs`, or add `inputs.whisrs.url = "github:y0sif/whisrs";` to your flake.
 
 </details>
 
