@@ -1609,7 +1609,7 @@ impl Setup {
     /// `WHISRS_GROQ_API_KEY`. A server on this machine needs none.
     fn llm_key_resolves(&self) -> bool {
         let llm = self.editor.form.config().llm.clone().unwrap_or_default();
-        if local_url(&llm.api_url) || !llm.api_key.is_empty() {
+        if whisrs::llm::is_local_url(&llm.api_url) || !llm.api_key.is_empty() {
             return true;
         }
         let key = self
@@ -2845,14 +2845,6 @@ fn names(agents: Option<&Value>) -> String {
     } else {
         names.join(", ")
     }
-}
-
-/// Whether `url` is a server on this machine, which needs no key.
-fn local_url(url: &str) -> bool {
-    reqwest::Url::parse(url.trim())
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1"))
 }
 
 /// The backend recordings are transcribed with, or why there is none: one

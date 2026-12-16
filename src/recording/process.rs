@@ -3121,7 +3121,7 @@ mod tests {
         assert_eq!(meta.errors.len(), 1, "{:?}", meta.errors);
         assert!(
             meta.errors[0].starts_with(llm_names::NAMING_FAILED)
-                && meta.errors[0].contains("failed to reach the LLM API"),
+                && meta.errors[0].contains(&format!("could not reach the LLM server at {addr}")),
             "{:?}",
             meta.errors
         );

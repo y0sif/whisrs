@@ -68,10 +68,9 @@ const TYPING_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const AUDIO_GATE_MIN_MS: u64 = 300;
 
 /// Wall-clock budget for the toggle-path LLM post-processing call
-/// (`[general] llm_post_process`). `llm::rewrite_text` sets no client-side
-/// timeout, so without this a hung endpoint would strand the daemon in
-/// `Transcribing` and the dictation would never land. On expiry the raw
-/// transcript is injected instead.
+/// (`[general] llm_post_process`). `llm::rewrite_text` waits two minutes, far
+/// too long for a dictation to sit in `Transcribing` before it lands. On
+/// expiry the raw transcript is injected instead.
 const LLM_POST_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Everything [`run_streaming_pipeline`] needs, bundled so the single call

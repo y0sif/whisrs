@@ -951,7 +951,10 @@ pub const LLM_REASONING_EFFORTS: &[Entry] = &[
 /// Sources: https://developers.openai.com/api/reference/resources/chat,
 /// https://console.groq.com/docs/openai, https://openrouter.ai/docs/quickstart,
 /// https://ai.google.dev/gemini-api/docs/openai and
-/// https://docs.ollama.com/api/openai-compatibility, checked 2026-10-29.
+/// https://docs.ollama.com/api/openai-compatibility, checked 2026-10-29;
+/// llama.cpp's `llama-server` (port 8080 by default) checked 2026-12-16.
+/// The models of a server on this machine come from the server
+/// ([`crate::llm::local_models_url`]).
 pub const LLM_URLS: &[Entry] = &[
     ("https://api.openai.com/v1/chat/completions", "OpenAI"),
     ("https://api.groq.com/openai/v1/chat/completions", "Groq"),
@@ -966,6 +969,10 @@ pub const LLM_URLS: &[Entry] = &[
     (
         "http://localhost:11434/v1/chat/completions",
         "Ollama on this machine",
+    ),
+    (
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "llama.cpp server on this machine",
     ),
 ];
 
@@ -1046,7 +1053,7 @@ pub fn llm_models(api_url: &str) -> &'static [Entry] {
         "api.groq.com" => GROQ_CHAT_MODELS,
         "openrouter.ai" => OPENROUTER_CHAT_MODELS,
         "generativelanguage.googleapis.com" => GEMINI_CHAT_MODELS,
-        "localhost" | "127.0.0.1" | "[::1]" if port == Some("11434") => OLLAMA_CHAT_MODELS,
+        _ if port == Some("11434") && crate::llm::is_local_url(api_url) => OLLAMA_CHAT_MODELS,
         _ => &[],
     }
 }
@@ -1823,11 +1830,15 @@ mod tests {
         }
     }
 
-    /// Every URL offered has its model list.
+    /// Every URL offered has its model list: the catalog's, or the one a
+    /// server on this machine reports.
     #[test]
     fn every_llm_url_has_models() {
         for (url, _) in LLM_URLS {
-            assert!(!llm_models(url).is_empty(), "{url}");
+            assert!(
+                !llm_models(url).is_empty() || crate::llm::local_models_url(url).is_some(),
+                "{url}"
+            );
         }
         assert!(!llm_models("http://127.0.0.1:11434/v1/chat/completions").is_empty());
         assert!(llm_models("http://localhost:8080/v1/chat/completions").is_empty());

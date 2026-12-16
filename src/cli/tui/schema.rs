@@ -145,7 +145,8 @@ pub enum Source {
     /// The models of the form's `[asr-sidecar] url` host: OpenRouter's, or
     /// none for a server of your own.
     AsrSidecarModels,
-    /// The chat models of the form's `[llm] api_url` host.
+    /// The chat models of the form's `[llm] api_url` host; for a server on
+    /// this machine, the ones it reports, on a worker.
     LlmModels,
     /// Microphones, from the sound server, on a worker.
     Inputs,
@@ -159,23 +160,31 @@ pub enum Source {
 }
 
 impl Source {
-    /// The worker list it needs, if any.
-    pub fn list(self) -> Option<ListKind> {
+    /// The worker list it needs in `config`, if any.
+    pub fn list(self, config: &whisrs::Config) -> Option<ListKind> {
         match self {
             Source::Inputs | Source::Monitors => Some(ListKind::Devices),
             Source::ModelFiles | Source::TranscribeModels => Some(ListKind::Models),
+            Source::LlmModels => config
+                .llm
+                .as_ref()
+                .and_then(|llm| whisrs::llm::local_models_url(&llm.api_url))
+                .map(ListKind::LlmModels),
             _ => None,
         }
     }
 }
 
 /// A list that loads on a worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListKind {
     /// The sound server's input sources.
     Devices,
     /// The model files in the models folder: whisper's and `.gguf`.
     Models,
+    /// The models an LLM server on this machine reports at this URL
+    /// ([`whisrs::llm::local_models_url`]).
+    LlmModels(String),
 }
 
 /// An array of tables.
@@ -1094,7 +1103,7 @@ const LLM: &[Field] = &[
         Kind::Secret,
         "API key for the LLM provider: command mode, LLM commands, post-processing, recording \
          summaries and speaker names. Unset, WHISRS_OPENAI_API_KEY is used, else \
-         WHISRS_GROQ_API_KEY. A local server that needs no key still needs a placeholder here.",
+         WHISRS_GROQ_API_KEY. A server on this machine (localhost) needs none.",
     ),
     field(
         "llm.model",
@@ -1104,8 +1113,8 @@ const LLM: &[Field] = &[
             check: None,
             from: Source::LlmModels,
         },
-        "The chat model. Suggested for the OpenAI, Groq, OpenRouter, Gemini and Ollama URLs; any \
-         other name can be typed.",
+        "The chat model. Suggested for the OpenAI, Groq, OpenRouter and Gemini URLs; a server \
+         on this machine lists its own. Any other name can be typed.",
     ),
     field(
         "llm.api_url",
