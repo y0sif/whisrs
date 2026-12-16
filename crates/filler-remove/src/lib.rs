@@ -8,20 +8,20 @@
 //! # Built-in patterns: English fillers and Russian hesitations
 //!
 //! The default patterns target English filler words plus Russian hesitation
-//! sounds, which are Cyrillic and cannot match English text. Construct a
-//! built-in filter via [`FillerFilter::builtin`]. For other words or
-//! languages, supply your own custom filler words via [`FillerFilter::new`];
-//! they replace all built-ins.
+//! sounds. [`FillerFilter::for_language`] runs each list only for its own
+//! language (`en`, `ru`, with any region) and neither for another language
+//! or `auto`; [`FillerFilter::builtin`] runs both. Custom filler words, given
+//! to either constructor, replace all built-ins in every language.
 //!
 //! # Example
 //!
 //! ```rust
 //! use filler_remove::FillerFilter;
 //!
-//! // Built-in patterns (no custom words).
-//! let filter = FillerFilter::builtin();
-//! assert_eq!(filter.apply("um, I uh went to the store"), "I went to the store");
-//! assert_eq!(filter.apply("Э-э-э, я пошёл"), "Я пошёл");
+//! // Built-in patterns, which run only for their own language.
+//! let english = FillerFilter::for_language::<&str>(&[], "en-US").unwrap();
+//! assert_eq!(english.apply("um, I uh went to the store"), "I went to the store");
+//! assert_eq!(english.apply("Э-э-э, я пошёл"), "Э-э-э, я пошёл");
 //!
 //! // Custom words for other languages.
 //! let filter = FillerFilter::new(&["ну", "типа"]).unwrap();
@@ -89,7 +89,8 @@ static ENDS_IN_WORD_CHAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w\
 /// # Behavior
 ///
 /// - If `custom_words` is empty, the filter uses the built-in English patterns
-///   and Russian hesitations (already pre-compiled via [`LazyLock`]).
+///   and Russian hesitations (already pre-compiled via [`LazyLock`]), or only
+///   the list for its language when built with [`FillerFilter::for_language`].
 /// - If `custom_words` is non-empty, those words are compiled into custom
 ///   regexes (each wrapped with `\b...\b,?\s*`, no closing `\b` after a word
 ///   that ends in punctuation) and the built-in defaults are
@@ -104,6 +105,10 @@ static ENDS_IN_WORD_CHAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w\
 pub struct FillerFilter {
     /// Compiled custom-word patterns. Empty when using built-ins.
     custom: Vec<Regex>,
+    /// Whether the built-in English patterns run (only without custom words).
+    english: bool,
+    /// Whether the built-in Russian hesitations run (only without custom words).
+    russian: bool,
 }
 
 impl FillerFilter {
@@ -131,7 +136,35 @@ impl FillerFilter {
             let pattern_str = format!(r"(?i)\b{}{end},?\s*", regex::escape(word));
             custom.push(Regex::new(&pattern_str)?);
         }
-        Ok(Self { custom })
+        Ok(Self {
+            custom,
+            english: true,
+            russian: true,
+        })
+    }
+
+    /// Build a filter for speech in `language`: custom words as
+    /// [`FillerFilter::new`] takes them, in every language. Without any, the
+    /// built-in English patterns run only when the language is English and
+    /// the Russian hesitations only when it is Russian; any other language,
+    /// `auto`, `multi` or an empty one gets no built-in list.
+    ///
+    /// The primary subtag decides, case-insensitively: `en`, `EN`, `en-US`
+    /// and `en_US` are all English.
+    ///
+    /// # Errors
+    ///
+    /// As [`FillerFilter::new`].
+    pub fn for_language<S: AsRef<str>>(
+        custom_words: &[S],
+        language: &str,
+    ) -> Result<Self, regex::Error> {
+        let primary = language.trim().split(['-', '_']).next().unwrap_or_default();
+        Ok(Self {
+            english: primary.eq_ignore_ascii_case("en"),
+            russian: primary.eq_ignore_ascii_case("ru"),
+            ..Self::new(custom_words)?
+        })
     }
 
     /// Build a filter that uses only the built-in filler patterns.
@@ -143,7 +176,11 @@ impl FillerFilter {
     pub fn builtin() -> Self {
         // The built-in `LazyLock` already holds the compiled defaults; we
         // simply leave `custom` empty so `apply` dispatches to that path.
-        Self { custom: Vec::new() }
+        Self {
+            custom: Vec::new(),
+            english: true,
+            russian: true,
+        }
     }
 
     /// Number of compiled custom-word regexes held by this filter.
@@ -164,11 +201,15 @@ impl FillerFilter {
         let mut result = text.to_string();
 
         if self.custom.is_empty() {
-            // Use pre-compiled built-in patterns.
-            for re in BUILTIN_PATTERNS.iter() {
-                result = re.replace_all(&result, "").to_string();
+            // Use the pre-compiled built-in patterns this filter runs.
+            if self.english {
+                for re in BUILTIN_PATTERNS.iter() {
+                    result = re.replace_all(&result, "").to_string();
+                }
             }
-            result = remove_russian_hesitations(&result);
+            if self.russian {
+                result = remove_russian_hesitations(&result);
+            }
         } else {
             // Use pre-compiled custom-word patterns.
             for re in &self.custom {
@@ -670,6 +711,50 @@ mod tests {
         // accidentally remove the workaround that callers may still rely on.
         let filter = FillerFilter::new::<&str>(&[]).unwrap();
         assert_eq!(filter.apply("um hello"), "hello");
+    }
+
+    /// `for_language` runs the English list only for English and the Russian
+    /// one only for Russian, whatever the tag's case or region; every other
+    /// language gets neither. Custom words apply in any language.
+    #[test]
+    fn builtins_run_only_for_their_own_language() {
+        let cases: &[(&str, &[&str], &str, &str)] = &[
+            (
+                "de",
+                &[],
+                "Wir treffen uns um 8 Uhr",
+                "Wir treffen uns um 8 Uhr",
+            ),
+            (
+                "nl",
+                &[],
+                "Heeft u een kind of kleinkind?",
+                "Heeft u een kind of kleinkind?",
+            ),
+            ("mn", &[], "Би эм уусан", "Би эм уусан"),
+            ("en", &[], "Um, hello", "hello"),
+            ("en-US", &[], "Um, hello", "hello"),
+            ("EN", &[], "Um, hello", "hello"),
+            ("en_US", &[], "Um, hello", "hello"),
+            (" en ", &[], "Um, hello", "hello"),
+            ("en", &[], "эм, продолжим", "эм, продолжим"),
+            ("ru", &[], "Эээм, продолжим", "Продолжим"),
+            ("ru", &[], "um Привет мир", "um Привет мир"),
+            ("auto", &[], "um, эм, продолжим", "um, эм, продолжим"),
+            ("multi", &[], "um, эм, продолжим", "um, эм, продолжим"),
+            ("", &[], "um, эм, продолжим", "um, эм, продолжим"),
+            (
+                "de",
+                &["äh"],
+                "Wir treffen uns, äh, um 8 Uhr",
+                "Wir treffen uns, um 8 Uhr",
+            ),
+        ];
+        for (language, custom, input, expected) in cases {
+            let filter = FillerFilter::for_language(custom, language)
+                .unwrap_or_else(|e| panic!("{language:?} {custom:?}: {e}"));
+            assert_eq!(filter.apply(input), *expected, "{language:?}: {input:?}");
+        }
     }
 
     #[test]

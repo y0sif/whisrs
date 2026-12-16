@@ -7,21 +7,21 @@ Regex-based filler word and stutter removal from transcribed speech.
 ### Built-in patterns
 
 ```rust
-use filler_remove::remove_filler_words;
+use filler_remove::{remove_filler_words, FillerFilter};
 
 let cleaned = remove_filler_words("um, I uh went to the store", &[]);
 assert_eq!(cleaned, "I went to the store");
 
-// Russian hesitations are built in too.
-let cleaned = remove_filler_words("Э-э-э, я пошёл", &[]);
-assert_eq!(cleaned, "Я пошёл");
+// `for_language` runs the English list only for `en`, the Russian one only for `ru`.
+let german = FillerFilter::for_language::<&str>(&[], "de").unwrap();
+assert_eq!(german.apply("Wir treffen uns um 8 Uhr"), "Wir treffen uns um 8 Uhr");
 ```
 
 ### Custom filler words for other languages
 
 Built-in patterns cover English fillers and Russian hesitation sounds
-("э-э-э", "эм", "ммм"). For other words or languages, supply your own custom
-filler words (they replace the built-ins):
+("э-э-э", "эм", "ммм"), each run only for its language by `for_language`. For
+other words or languages, supply your own (they replace the built-ins):
 
 ```rust
 use filler_remove::remove_filler_words;

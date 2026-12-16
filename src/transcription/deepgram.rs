@@ -297,6 +297,11 @@ fn build_query_params<'a>(
     if format.numerals {
         params.push(("numerals", "true"));
     }
+    // Deepgram drops filler words by default, and outside English that takes
+    // real words with them (German "um"): ask to keep them there.
+    if crate::config::catalog::transcribe_language(&config.language).as_deref() != Some("en") {
+        params.push(("filler_words", "true"));
+    }
     // Keyterm prompting: one repeated `keyterm` per term. Deepgram rejects
     // weights/intensifiers and comma- or semicolon-separated lists, and caps the
     // set at 500 tokens per request (see `KEYTERM_MAX_WORDS`).
@@ -1079,8 +1084,9 @@ mod tests {
     }
 
     /// Every request carries the model, the language (`auto` going as
-    /// Deepgram's `multi`) and `smart_format`; `numerals` only when on, and
-    /// never `paragraphs`, which only the dictation request adds.
+    /// Deepgram's `multi`) and `smart_format`; `numerals` only when on,
+    /// `filler_words` for every language but English, and never
+    /// `paragraphs`, which only the dictation request adds.
     #[test]
     fn build_query_params_carries_model_language_and_formatting() {
         let default = DeepgramFormat::default();
@@ -1089,12 +1095,20 @@ mod tests {
             numerals: true,
             paragraphs: true,
         };
-        for (language, format, want_language, want_smart_format, want_numerals) in [
-            ("en", default, "en", "true", false),
-            ("fr", default, "fr", "true", false),
-            ("ja", default, "ja", "true", false),
-            ("auto", default, "multi", "true", false),
-            ("en", all_flipped, "en", "false", true),
+        for (
+            language,
+            format,
+            want_language,
+            want_smart_format,
+            want_numerals,
+            want_filler_words,
+        ) in [
+            ("en", default, "en", "true", false, false),
+            ("en-US", default, "en-US", "true", false, false),
+            ("fr", default, "fr", "true", false, true),
+            ("ja", default, "ja", "true", false, true),
+            ("auto", default, "multi", "true", false, true),
+            ("en", all_flipped, "en", "false", true, false),
         ] {
             let row = format!("{language}, {format:?}");
             let mut config = query_config("nova-3", &[]);
@@ -1110,12 +1124,17 @@ mod tests {
                     "{row}: {want:?} missing from {params:?}"
                 );
             }
-            let numerals = params.iter().find(|(k, _)| *k == "numerals");
-            assert_eq!(
-                numerals.map(|(_, v)| *v),
-                want_numerals.then_some("true"),
-                "{row}: {params:?}"
-            );
+            for (key, want) in [
+                ("numerals", want_numerals),
+                ("filler_words", want_filler_words),
+            ] {
+                let sent = params.iter().find(|(k, _)| *k == key);
+                assert_eq!(
+                    sent.map(|(_, v)| *v),
+                    want.then_some("true"),
+                    "{row}: {key} in {params:?}"
+                );
+            }
             assert!(
                 !params.iter().any(|(k, _)| *k == "paragraphs"),
                 "{row}: paragraphs sent: {params:?}"

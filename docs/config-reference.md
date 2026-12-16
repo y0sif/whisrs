@@ -22,8 +22,8 @@ Guide: [Batch and streaming backends](configuration.md#batch-and-streaming-backe
 | `backend` | string | `groq` | `groq`, `deepgram-streaming`, `deepgram`, `openai-realtime`, `openai`, `openai-compatible-realtime`, `local-whisper`, `local-transcribe`, `asr-sidecar`, `local-vosk` (coming soon), `local-parakeet` (coming soon) | The transcription backend. Its key or model is below. local-vosk and local-parakeet are not implemented yet (local-transcribe runs Parakeet); set their model_path in config.toml. |
 | `vocabulary` | list | none | strings | Names and terms sent to the backend as a hint. With a vocabulary.txt, a changed list is written back there whole. |
 | `prompt` | string | unset | text | Free-form context for the backend: style, register. Local whisper sends it with every phrase, so write it in the language you dictate in. |
-| `remove_filler_words` | bool | `false` | `true`, `false` | Strip filler words (um, uh) from each dictation. |
-| `filler_words` | list | built-in list | strings | Your own filler words. Empty uses the built-in list. |
+| `remove_filler_words` | bool | `false` | `true`, `false` | Strip filler words (um, uh) from each dictation. Built-in list: English and Russian. |
+| `filler_words` | list | built-in list | strings | Your own filler words; other languages and auto need them. Empty uses the built-in list. |
 | `overlay` | bool | `false` | `true`, `false` | Show a small pill on screen while you dictate or hear text read aloud. Recordings show none. Needs the `overlay` build feature. |
 | `llm_post_process` | bool | `false` | `true`, `false` | Run every dictation through the LLM with llm_instruction before it is typed. Batch backends only. |
 | `llm_instruction` | string | `Fix punctuation, capitalization and obvious transcription errors in the following text. Keep the wording and the meaning unchanged. Return only the corrected text, with no explanations and no quotes.` | text | What the LLM does with each dictation when post-processing is on. |

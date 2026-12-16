@@ -155,7 +155,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     // batch loop below isn't recompiling regexes on every typed delta.
     let filler_filter = if filler_enabled {
         Some(
-            FillerFilter::new(&filler_words)
+            FillerFilter::for_language(&filler_words, &language)
                 .context("invalid custom filler word in configuration")?,
         )
     } else {
@@ -1099,7 +1099,7 @@ pub(crate) async fn transcribe_batch_audio(
 
     // Apply filler word removal if enabled.
     let text = if opts.apply_filler && context.config.general.remove_filler_words {
-        let filter = FillerFilter::new(&context.config.general.filler_words)
+        let filter = FillerFilter::for_language(&context.config.general.filler_words, language)
             .context("invalid custom filler word in configuration")?;
         let cleaned = if types_paragraphs(&context.config) {
             remove_fillers_by_line(&filter, &text)
@@ -3020,17 +3020,25 @@ pub(crate) mod tests {
     /// not just the streaming batcher, keep the breaks of a transcript in
     /// paragraphs (and only those), and stay off for command mode, whose
     /// transcript is an instruction for the LLM rather than text to type.
+    /// The built-in English fillers stay off in German, where "um" is a word.
     #[tokio::test]
     async fn batch_path_cleans_dictation_only_and_keeps_its_line_breaks() {
         const TWO: &str = "Um, edit the package build file.\n\nThen push it.";
-        for (spoken, paragraphs, want) in [
+        for (spoken, language, paragraphs, want) in [
             (
                 "edit the package build file",
+                "en",
                 false,
                 "edit the PKGBUILD file",
             ),
-            (TWO, true, "edit the PKGBUILD file.\n\nThen push it."),
-            (TWO, false, "edit the PKGBUILD file. Then push it."),
+            (TWO, "en", true, "edit the PKGBUILD file.\n\nThen push it."),
+            (TWO, "en", false, "edit the PKGBUILD file. Then push it."),
+            (
+                "Wir treffen uns um 8 Uhr",
+                "de",
+                false,
+                "Wir treffen uns um 8 Uhr",
+            ),
         ] {
             let mut context = context_with_backend(StubBackend {
                 text: spoken,
@@ -3051,22 +3059,22 @@ pub(crate) mod tests {
             let dictated = transcribe_batch_audio(
                 &audio_that_passes_the_gate(),
                 &context,
-                "en",
+                language,
                 &BatchOptions::dictation(),
             )
             .await
             .expect("the stub backend never fails");
-            assert_eq!(dictated, want, "{spoken:?}");
+            assert_eq!(dictated, want, "{language}: {spoken:?}");
 
             let instruction = transcribe_batch_audio(
                 &audio_that_passes_the_gate(),
                 &context,
-                "en",
+                language,
                 &BatchOptions::command_mode(),
             )
             .await
             .expect("the stub backend never fails");
-            assert_eq!(instruction, spoken, "{spoken:?}");
+            assert_eq!(instruction, spoken, "{language}: {spoken:?}");
         }
     }
 
