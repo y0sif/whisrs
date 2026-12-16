@@ -612,10 +612,10 @@ pub struct GeneralConfig {
     /// `whisrs log --clear`.
     #[serde(default = "default_true")]
     pub history: bool,
-    /// Enable automatic filler word removal from transcriptions.
+    /// Enable filler word removal from transcriptions (built in for `en` and `ru`).
     #[serde(default)]
     pub remove_filler_words: bool,
-    /// Custom filler words to remove. When empty, uses the built-in list.
+    /// Custom filler words, for any language. Empty: the built-in list (`en`, `ru` only).
     #[serde(default)]
     pub filler_words: Vec<String>,
     /// Enable audio feedback (tones on start/stop/done).

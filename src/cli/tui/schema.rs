@@ -818,7 +818,7 @@ const VOCABULARY: &[Field] = &[
         "general.remove_filler_words",
         "remove fillers",
         Kind::Bool,
-        "Strip filler words (um, uh) from each dictation.",
+        "Strip filler words (um, uh) from each dictation. Built-in list: English and Russian.",
     ),
     field(
         "general.filler_words",
@@ -827,7 +827,7 @@ const VOCABULARY: &[Field] = &[
             empty: "built-in list",
             items: None,
         },
-        "Your own filler words. Empty uses the built-in list.",
+        "Your own filler words; other languages and auto need them. Empty uses the built-in list.",
     ),
 ];
 

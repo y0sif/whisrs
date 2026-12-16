@@ -138,24 +138,27 @@ async fn process_with_timing(
         plan.method.label()
     );
 
-    let filler = if config.general.remove_filler_words {
-        Some(
-            FillerFilter::new(&config.general.filler_words)
-                .context("invalid custom filler word in configuration")?,
-        )
-    } else {
-        None
-    };
     let replacer = Replacer::new(&config.replacements)
         .context("invalid [replacements] key in configuration")?;
-    let filters = SegmentFilters {
-        prompt: backend
-            .sends_prompt(&mic_request.tcfg)
-            .then(|| mic_request.tcfg.prompt.clone())
-            .flatten(),
-        filler,
-        replacer,
+    let prompt = backend
+        .sends_prompt(&mic_request.tcfg)
+        .then(|| mic_request.tcfg.prompt.clone())
+        .flatten();
+    // Per track, as the filler list follows the track's language.
+    let filters = |kind| -> anyhow::Result<SegmentFilters> {
+        let filler = config
+            .general
+            .remove_filler_words
+            .then(|| FillerFilter::for_language(&config.general.filler_words, &language(kind)))
+            .transpose()
+            .context("invalid custom filler word in configuration")?;
+        Ok(SegmentFilters {
+            prompt: prompt.clone(),
+            filler,
+            replacer: replacer.clone(),
+        })
     };
+    let (mic_filters, system_filters) = (filters(TrackKind::Mic)?, filters(TrackKind::System)?);
 
     let echo_cache = mic_request.cache.echo_cancelled();
     let cancelled_mic = echo_cancelled_mic(dir, &meta).await;
@@ -277,7 +280,11 @@ async fn process_with_timing(
             Method::Sidecar { .. } => Labels::Turns(&track.turns),
             _ => Labels::Backend,
         };
-        let segments = finish_track(track.speech.segments, labels, &filters, track.offset_ms);
+        let filters = match track.kind {
+            TrackKind::Mic => &mic_filters,
+            TrackKind::System => &system_filters,
+        };
+        let segments = finish_track(track.speech.segments, labels, filters, track.offset_ms);
         match track.kind {
             TrackKind::Mic => mic.extend(segments),
             TrackKind::System => system.extend(segments),
@@ -1669,10 +1676,12 @@ mod tests {
         );
     }
 
+    /// Each track's fillers follow its language: the built-in English list
+    /// runs on the English system track, not on the German mic.
     #[tokio::test]
     async fn two_tracks_are_merged_sorted_and_labelled() {
         let backend = FakeBackend::new(
-            &[(3000, "um, hello from me"), (6000, "hello from them")],
+            &[(3000, "um acht bin ich da"), (6000, "um, hello from them")],
             None,
         );
         let (tmp, _) = recording(&[
@@ -1687,6 +1696,7 @@ mod tests {
                 Some(track(8.0, &[(3.0, 1.0, 6000)])),
             ),
         ]);
+        edit_meta(tmp.path(), |meta| meta.mic_language = Some("de".into()));
         let meta = run(tmp.path(), backend).await;
 
         assert_eq!(meta.status, RecordingState::Done);
@@ -1699,11 +1709,11 @@ mod tests {
         assert_eq!(
             lines,
             [
-                (1000, "me", "hello from me"),
+                (1000, "me", "um acht bin ich da"),
                 (3200, "others", "hello from them"),
-                (5000, "me", "hello from me"),
+                (5000, "me", "um acht bin ich da"),
             ],
-            "filler stripped, system offset applied, sorted by start"
+            "filler stripped in English only, system offset applied, sorted by start"
         );
         assert_eq!(meta.speakers[0].name, "Tester");
         assert_eq!(meta.speakers[1].id, "others");
