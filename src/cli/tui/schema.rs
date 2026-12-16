@@ -1103,7 +1103,7 @@ const LLM: &[Field] = &[
         Kind::Secret,
         "API key for the LLM provider: command mode, LLM commands, post-processing, recording \
          summaries and speaker names. Unset, WHISRS_OPENAI_API_KEY is used, else \
-         WHISRS_GROQ_API_KEY. A local server that needs no key still needs a placeholder here.",
+         WHISRS_GROQ_API_KEY. A server on this machine (localhost) needs none.",
     ),
     field(
         "llm.model",
@@ -1113,8 +1113,8 @@ const LLM: &[Field] = &[
             check: None,
             from: Source::LlmModels,
         },
-        "The chat model. Suggested for the OpenAI, Groq, OpenRouter, Gemini and Ollama URLs; any \
-         other name can be typed.",
+        "The chat model. Suggested for the OpenAI, Groq, OpenRouter and Gemini URLs; a server \
+         on this machine lists its own. Any other name can be typed.",
     ),
     field(
         "llm.api_url",

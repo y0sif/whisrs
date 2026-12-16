@@ -54,11 +54,8 @@ They differ in:
   streaming one waits for the release however long it takes (`whisrs cancel` ends the wait).
 - **Upload size.** A batch cloud backend gets the whole dictation as WAV, about 32 kB per
   second of speech, so on a slow uplink sending it is most of the wait after you stop.
-  `[audio] upload_format = "opus"` sends dictation, command mode, `[[llm_commands]]` and
-  agent turns as Ogg Opus at 24 kb/s instead, about a tenth of the bytes, to `openai`,
-  `groq`, `deepgram` and `asr-sidecar` (only if your server reads Ogg). Recordings keep
-  their own format. `whisrsd` warns at startup when it does nothing: on another backend,
-  or in a build without `opus`.
+  `[audio] upload_format = "opus"` sends about a tenth of the bytes (to `asr-sidecar` only
+  if your server reads Ogg); `whisrsd` warns when it does nothing.
 - **Rate limits.** Batch dictation waits out a rate limit for up to a minute, and resends once
   when the connection breaks, then saves the audio for `whisrs transcribe-recovery`.
 - **local-whisper with `segmentation = "none"`** types nothing until you stop, then waits
@@ -155,9 +152,9 @@ logs an `is_terminal_class(...)` line with the verdict.
 ## LLM commands
 
 Three features send text to the `[llm]` chat endpoint, which can be any OpenAI-compatible
-`/chat/completions` URL, a local server included (LM Studio, Ollama, llama.cpp). whisrs
-sends nothing without a key, so give a local server any placeholder, such as
-`api_key = "not-needed"`.
+`/chat/completions` URL. One at `localhost`, `127.0.0.1` or `[::1]` needs no key: a
+[llama.cpp](#a-local-model), Ollama or LM Studio server on your machine. A thinking model's
+reasoning (`<think>` blocks) is dropped from every reply.
 
 - **Command mode** (`whisrs command`, `[hotkeys] command`) rewrites the selection:
   highlight some text, press the key and say what to do with it ("make this formal"). It
@@ -182,6 +179,20 @@ hotkey = "Super+Shift+T"
 set_hotkey = "Super+Shift+Alt+T"
 instruction = "Translate the following text into German. Return only the translation, with no explanations and no quotes."
 ```
+
+### A local model
+
+To keep the text on your machine, run llama.cpp's `llama-server` (a distro package or a
+llama.cpp release) with a model that handles both cleanup and command mode, thinking off:
+
+```sh
+llama-server -hf nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB:Q4_K_M --reasoning-budget 0 -c 16384 --port 8080
+```
+
+On a Vulkan build, add `--backend-sampling`, or replies come several times slower on the
+GPU. With less memory, use `-hf unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M`, which never
+reasons. Then, in `whisrs config`, pick "llama.cpp server on this machine" for `[llm] api_url`
+and the model from the list the server reports.
 
 ### Generate text with no selection
 
@@ -235,8 +246,6 @@ worker `whisrsd` starts beside itself ([errors](troubleshooting.md#local-transcr
   `cohere-2-nano` for `auto`, else the first of `cohere-2-nano` and `parakeet-v3` that lists
   it. A language none of them lists needs `local-whisper`.
 - `[general] vocabulary` reaches only the models marked Yes; `prompt` reaches none of them.
-- `device` is `auto` (the GPU when the build and the machine have one, else the CPU), `cpu`
-  or `gpu` (an error without one).
 
 ## ASR sidecar servers
 
@@ -371,9 +380,8 @@ recording holds speech.
 - `"rms"`: a plain loudness test (louder than about -50 dBFS is speech). Use it if the model
   handles your mic badly; in a noisy room it may never auto-stop.
 
-Audio that is not sent is skipped with a notification that names the reason and the level.
-[Noisy room or quiet mic](troubleshooting.md#noisy-room-or-quiet-mic) explains each reason,
-the levels the daemon logs, and what to do.
+Audio that is not sent is skipped with a notification naming the reason and the level;
+[Noisy room or quiet mic](troubleshooting.md#noisy-room-or-quiet-mic) explains each one.
 
 ## Recording
 
@@ -405,9 +413,8 @@ NixOS
 
 A term that starts with `#` is written with a leading backslash (`\#rust`); a `#` anywhere
 else is literal, so `C# dev` needs nothing. At startup the file is merged into `[general]
-vocabulary` (config.toml's terms first, duplicates dropped). A missing file is ignored.
-When the file exists, `whisrs config` shows the merged list and writes a changed one to
-`vocabulary.txt` whole (comments dropped), with an empty `vocabulary` in config.toml.
+vocabulary` (config.toml's terms first, duplicates dropped). `whisrs config` writes a
+changed list back to `vocabulary.txt` whole, comments dropped.
 
 ## Word replacements
 
@@ -452,13 +459,10 @@ replaces the list. Every `api_key`, `[hotkeys]`, `[[llm_commands]]`, `[[agents]]
 `[recording] dir` stay in `config.toml`: a profile that sets one has it ignored, with a
 warning.
 
-- `whisrs profile` lists `base` and the profiles (the active one `*`, a broken one with
-  why), with the daemon running or not. `whisrs profile offline` switches, `base` goes back
-  to `config.toml` alone, and `next` goes base, then the profiles by name, past any that
-  does not load, as do `[hotkeys] next_profile` and the tray's Profile menu.
-- The daemon refuses a switch while it dictates, reads aloud, records, processes a
-  recording or runs an agent turn. Otherwise it checks the profile, notifies and restarts on
-  it. With the daemon stopped, the name is written for its next start.
+`whisrs profile` lists the profiles and `whisrs profile offline` switches to one: the daemon
+checks it, refuses while it is busy, and restarts on it. `base` goes back to `config.toml`
+alone; `next`, `[hotkeys] next_profile` and the tray's Profile menu step through them
+(`man whisrs`).
 
 The active name is one line in `$XDG_STATE_HOME/whisrs/active-profile`; none, or `base`, is
 `config.toml` alone. A profile that does not load never stops the daemon: it warns,
@@ -477,8 +481,6 @@ daemon's environment, and `journalctl --user -t whisrsd -f` shows its output.
 `WHISRS_GROQ_API_KEY`, `WHISRS_DEEPGRAM_API_KEY`, `WHISRS_OPENAI_API_KEY` and
 `WHISRS_ASR_SIDECAR_API_KEY` override the matching `api_key` in `config.toml`. With one set,
 leave the `api_key` line out (keep the section if you set `model` there).
-The `groq`, `openai` and `deepgram` read-aloud backends use them too, and `[llm]` uses
-`WHISRS_OPENAI_API_KEY`, else `WHISRS_GROQ_API_KEY`, while its `api_key` is unset.
 
 `RUST_LOG` sets the daemon's log level (`RUST_LOG=debug whisrsd`).
 
@@ -486,10 +488,8 @@ The `groq`, `openai` and `deepgram` read-aloud backends use them too, and `[llm]
 
 `[general] overlay = true` shows a small pill while you dictate, transcribe or hear text
 read aloud, and the recording and transcribing notifications stay quiet (errors still show).
-`[overlay]` sets its theme (`carbon`, `ember`, `cyan` or `custom`), size and place; with
-`custom`, `[overlay.colors]` sets each colour (`#RGB`, `#RRGGBB` or `#RRGGBBAA`), and one
-left unset is ember's. The agents' own overlay is in
-[agents.md](agents.md#the-agent-overlay).
+`[overlay]` sets its theme, size and place ([keys](config-reference.md#overlay)), and the
+agents' own overlay is in [agents.md](agents.md#the-agent-overlay).
 
 ## GNOME overlay
 

@@ -213,8 +213,8 @@ Guide: [LLM commands](configuration.md#llm-commands).
 
 | Key | Type | Default | Values | Description |
 |---|---|---|---|---|
-| `api_key` | API key | unset | your key | API key for the LLM provider: command mode, LLM commands, post-processing, recording summaries and speaker names. Unset, WHISRS_OPENAI_API_KEY is used, else WHISRS_GROQ_API_KEY. A local server that needs no key still needs a placeholder here. |
-| `model` | string | `gpt-4o-mini` | the provider's chat models | The chat model. Suggested for the OpenAI, Groq, OpenRouter, Gemini and Ollama URLs; any other name can be typed. |
+| `api_key` | API key | unset | your key | API key for the LLM provider: command mode, LLM commands, post-processing, recording summaries and speaker names. Unset, WHISRS_OPENAI_API_KEY is used, else WHISRS_GROQ_API_KEY. A server on this machine (localhost) needs none. |
+| `model` | string | `gpt-4o-mini` | the provider's chat models | The chat model. Suggested for the OpenAI, Groq, OpenRouter and Gemini URLs; a server on this machine lists its own. Any other name can be typed. |
 | `api_url` | string | `https://api.openai.com/v1/chat/completions` | `https://api.openai.com/v1/chat/completions`, `https://api.groq.com/openai/v1/chat/completions`, `https://openrouter.ai/api/v1/chat/completions`, `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`, `http://localhost:11434/v1/chat/completions`, `http://127.0.0.1:8080/v1/chat/completions`, or another URL | The chat completions endpoint. |
 | `reasoning_effort` | string | unset (the model's default) | `none`, `minimal`, `low`, `medium`, `high`, or any other | How much a reasoning model thinks before it answers. Lower is faster. Sent as reasoning_effort; a model without the parameter refuses the request. |
 
