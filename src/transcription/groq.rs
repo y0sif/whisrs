@@ -33,7 +33,7 @@ impl GroqBackend {
     /// Create a new Groq backend with the given API key.
     pub fn new(api_key: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: super::cloud_client(),
             api_key,
             url: GROQ_TRANSCRIPTION_URL.to_string(),
         }

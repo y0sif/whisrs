@@ -41,7 +41,9 @@ use whisrs::history::HistoryEntry;
 use whisrs::llm;
 use whisrs::replacements::Replacer;
 use whisrs::state::Action;
-use whisrs::transcription::retry::{retry_rate_limits_only, DICTATION_RATE_LIMIT_BUDGET};
+use whisrs::transcription::retry::{
+    is_transport_error, retry_rate_limits_only, DICTATION_RATE_LIMIT_BUDGET,
+};
 use whisrs::transcription::{
     http_status, needs_space_between, transcription_prompt, StreamText, TranscriptionBackend,
     TranscriptionConfig,
@@ -811,8 +813,9 @@ pub(crate) struct BatchOptions<'a> {
     /// the file is removed only once the backend answered.
     pub(crate) speech_gate: bool,
     /// Wait out a rate limit (429, 503) for up to
-    /// [`DICTATION_RATE_LIMIT_BUDGET`] before failing. Dictation only: its
-    /// audio is saved for recovery anyway, and the user is waiting for it.
+    /// [`DICTATION_RATE_LIMIT_BUDGET`] before failing, and send the audio
+    /// once more after a broken connection. Dictation only: its audio is
+    /// saved for recovery anyway, and the user is waiting for it.
     pub(crate) wait_out_rate_limits: bool,
     /// Which flow is asking; picks the notification/log wording.
     pub(crate) origin: BatchOrigin<'a>,
@@ -1025,12 +1028,22 @@ pub(crate) async fn transcribe_batch_audio(
 
     let config = batch_transcription_config(&context.config, language, opts.use_prompt);
 
-    // A failed dictation keeps its audio for `whisrs transcribe-recovery`, so a
-    // rate limit is the only failure worth waiting out with the user at the
-    // keyboard.
+    // A failed dictation keeps its audio for `whisrs transcribe-recovery`, so
+    // with the user at the keyboard only a rate limit is waited out. A broken
+    // connection is sent again once, at once: a new connection often gets
+    // through where the stalled one did not.
     let transcribe = || context.transcription_backend.transcribe(&wav_data, &config);
     let result = if opts.wait_out_rate_limits {
-        retry_rate_limits_only(DICTATION_RATE_LIMIT_BUDGET, transcribe).await
+        match retry_rate_limits_only(DICTATION_RATE_LIMIT_BUDGET, transcribe).await {
+            Err(e) if is_transport_error(&e) => {
+                info!(
+                    "transcription lost the connection ({}); sending again",
+                    e.root_cause()
+                );
+                retry_rate_limits_only(DICTATION_RATE_LIMIT_BUDGET, transcribe).await
+            }
+            result => result,
+        }
     } else {
         transcribe().await
     };
@@ -2828,12 +2841,13 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// A dictation waits out a rate limit and sends the same audio again; any
-    /// other error, or a rate limit asking to wait past the budget, ends it at
-    /// once with the audio saved. The stub answers once its one failure is
-    /// spent, so a transcript means a second call and an error means one.
+    /// A dictation waits out a rate limit, or meets a broken connection, and
+    /// sends the same audio again; any other error, or a rate limit asking to
+    /// wait past the budget, ends it at once with the audio saved. The stub
+    /// answers once its one failure is spent, so a transcript means a second
+    /// call and an error means one.
     #[tokio::test(start_paused = true)]
-    async fn dictation_waits_out_only_a_rate_limit() {
+    async fn dictation_sends_again_after_a_rate_limit_or_a_broken_connection() {
         let failure = |status, retry_after| -> anyhow::Error {
             whisrs::transcription::RetryableHttpError {
                 status,
@@ -2842,8 +2856,15 @@ pub(crate) mod tests {
             }
             .into()
         };
+        let refused = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            drop(listener);
+            anyhow::Error::from(reqwest::Client::new().get(url).send().await.unwrap_err())
+        };
         for (name, first, want) in [
             ("a rate limit", failure(429, 0), Ok("sent again")),
+            ("a broken connection", refused, Ok("sent again")),
             ("a server error", failure(502, 0), Err("API error (502)")),
             (
                 "a rate limit past the budget",

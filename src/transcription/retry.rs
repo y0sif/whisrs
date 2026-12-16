@@ -1,7 +1,7 @@
 //! Waiting out rate limits (HTTP 429/503) and riding out server errors
 //! (500, 502, 504, Cloudflare's 520 to 524) and network failures for long
 //! jobs such as recordings. Batch dictation waits out rate limits only
-//! ([`retry_rate_limits_only`]).
+//! ([`retry_rate_limits_only`]), and sends once more after a transport error.
 //!
 //! One retry layer per request: [`retry_rate_limited`] retries an operation
 //! that fails with a [`RetryableHttpError`] or a transport error
