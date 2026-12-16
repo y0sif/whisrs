@@ -186,7 +186,7 @@ llama.cpp release) with a model that handles both cleanup and command mode, thin
 each reply takes tens of seconds and post-processing falls back to the raw transcript:
 
 ```sh
-llama-server -hf nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB:Q4_K_M --reasoning-budget 0 -c 16384 --port 8080
+llama-server -hf nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB:Q4_K_M --reasoning off -c 16384 --port 8080
 ```
 
 On a Vulkan build, add `--backend-sampling`, or replies come several times slower on the
