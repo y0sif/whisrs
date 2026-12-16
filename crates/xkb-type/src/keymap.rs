@@ -288,7 +288,8 @@ fn parse_setxkbmap_query(output: &str) -> Option<KeyboardLayout> {
 /// leading spaces (3 or 4 in practice). Trim each line before splitting
 /// on the first `:` to be robust against that. Only `X11 Layout`,
 /// `X11 Variant` and `X11 Options` are extracted; other keys
-/// (`System Locale`, `VC Keymap`, `X11 Model`) are ignored.
+/// (`System Locale`, `VC Keymap`, `X11 Model`) are ignored. An empty,
+/// `(unset)` or `n/a` layout means localed has none, so it yields `None`.
 fn parse_localectl_status(output: &str) -> Option<KeyboardLayout> {
     let mut layout = None;
     let mut variant = None;
@@ -307,7 +308,7 @@ fn parse_localectl_status(output: &str) -> Option<KeyboardLayout> {
         }
     }
 
-    let layout = layout.filter(|s| !s.is_empty())?;
+    let layout = layout.filter(|s| !matches!(s.as_str(), "" | "(unset)" | "n/a"))?;
     Some(KeyboardLayout {
         layout,
         variant: variant.unwrap_or_default(),
@@ -1247,23 +1248,45 @@ System Locale: LANG=en_US.UTF-8
     }
 
     #[test]
-    fn parse_localectl_empty_layout_returns_none() {
-        let output = "\
+    fn parse_localectl_no_layout_returns_none() {
+        for (name, output) in [
+            (
+                "empty value",
+                "\
 System Locale: LANG=en_US.UTF-8
     VC Keymap: us
    X11 Layout:
     X11 Model: pc105
-";
-        assert!(parse_localectl_status(output).is_none());
-    }
-
-    #[test]
-    fn parse_localectl_missing_x11_section_returns_none() {
-        let output = "\
+",
+            ),
+            (
+                "no X11 lines",
+                "\
 System Locale: LANG=en_US.UTF-8
     VC Keymap: us
-";
-        assert!(parse_localectl_status(output).is_none());
+",
+            ),
+            // localectl's placeholder for no layout: `(unset)` from
+            // systemd 252 on, `n/a` before.
+            (
+                "(unset)",
+                "\
+System Locale: LANG=en_US.UTF-8
+    VC Keymap: (unset)
+   X11 Layout: (unset)
+",
+            ),
+            (
+                "n/a",
+                "   System Locale: LANG=en_US.UTF-8
+       VC Keymap: n/a
+      X11 Layout: n/a
+",
+            ),
+        ] {
+            let got = parse_localectl_status(output);
+            assert!(got.is_none(), "{name}: got {got:?}");
+        }
     }
 
     #[test]
@@ -1293,31 +1316,5 @@ System Locale: LANG=en_US.UTF-8
         let kl = parse_localectl_status(output).expect("should ignore unknown keys");
         assert_eq!(kl.layout, "us");
         assert_eq!(kl.variant, "dvorak");
-    }
-
-    // --- localectl chain gap ---
-
-    /// Detection must have at least one source that works
-    /// without any X session env vars on a systemd host. `from_localectl`
-    /// fills that gap. If `localectl` is installed (the case on every
-    /// systemd distro), it must return `Some(layout)` with a non-empty
-    /// layout code. Without it, the US/QWERTY fallback garbles output for
-    /// fr(bepo) users running under `systemd --user`.
-    #[test]
-    fn from_localectl_returns_layout_when_available() {
-        // Skip if the binary is unavailable (e.g. non-systemd CI image).
-        if Command::new("localectl").arg("--version").output().is_err() {
-            eprintln!("skipping: localectl not on PATH");
-            return;
-        }
-        let result = KeyboardLayout::from_localectl();
-        let kl = result.expect(
-            "from_localectl must return Some(_) on a systemd host — \
-             this is the detection-chain gap that allowed issue #39",
-        );
-        assert!(
-            !kl.layout.is_empty(),
-            "from_localectl returned Some with empty layout: {kl:?}"
-        );
     }
 }

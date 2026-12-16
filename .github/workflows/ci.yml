@@ -63,13 +63,12 @@ jobs:
       # (key planning, the per-key gate) run here, with every feature so the
       # wayland-vk and xtest code is linted and tested too. The us(qwerty-fr)
       # test skips itself when the host lacks that layout, a third-party one
-      # xkeyboard-config does not ship. The localectl test is skipped here,
-      # since the runner's localectl may report no X11 layout.
+      # xkeyboard-config does not ship.
       - name: Clippy xkb-type
         run: cargo clippy -p xkb-type --all-features --all-targets -- -D warnings
 
       - name: Test xkb-type
-        run: cargo test -p xkb-type --all-features -- --skip from_localectl_returns_layout_when_available
+        run: cargo test -p xkb-type --all-features
 
       # Likewise for audio-silence-gate: its detector tests.
       - name: Clippy audio-silence-gate
