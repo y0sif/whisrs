@@ -56,7 +56,18 @@ esac
 
 step 1 "Checking system dependencies..."
 
-if command -v pacman &>/dev/null; then
+if [ -e /etc/NIXOS ]; then
+    # NixOS has no FHS loader or library dirs, so the prebuilt binaries cannot
+    # run there; the flake builds whisrs against the Nix store instead.
+    info "Detected:" "NixOS"
+    error "The prebuilt binaries do not run on NixOS. Install whisrs with Nix instead:"
+    echo ""
+    echo "    nix --extra-experimental-features 'nix-command flakes' profile install github:y0sif/whisrs"
+    echo ""
+    echo "  Then run: whisrs setup"
+    exit 1
+
+elif command -v pacman &>/dev/null; then
     info "Detected:" "Arch Linux"
     needed=()
     for pkg in alsa-lib libxkbcommon ca-certificates curl tar; do

@@ -71,7 +71,7 @@ It compiles whisper.cpp and transcribe.cpp, so it needs a C++ toolchain, clang a
 <summary>Nix</summary>
 
 ```bash
-nix profile install github:y0sif/whisrs
+nix --extra-experimental-features 'nix-command flakes' profile install github:y0sif/whisrs
 ```
 
 Or add `inputs.whisrs.url = "github:y0sif/whisrs";` to your flake. Then run `whisrs setup`.
