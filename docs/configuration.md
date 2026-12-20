@@ -310,7 +310,8 @@ pause, so text appears as you talk; `"manual-commit"` sends one result when you 
 `whisrs setup` fills in Lemonade's `url`, `ws://localhost:12345/realtime`; Lemonade must
 load the model (not only `pull` it), or it returns empty text. NVIDIA's Nemotron 3.5 ASR
 Streaming in [`nemo-speech`](../contrib/asr-sidecars/nemo-speech/) works with `lemonade`
-too, run with `--endpointing` to type each phrase at a pause.
+too, run with `--endpointing` to type each phrase at a pause. On GNOME, the separate
+[whisrs-ibus](https://github.com/deebot/whisrs-ibus) shows Lemonade's drafts as you talk.
 
 ## Read aloud
 
@@ -354,9 +355,8 @@ and `w` writes only `[audio] device`. By hand, the value is one of:
   settings.
 - A PulseAudio or PipeWire source name, such as
   `alsa_input.usb-Blue_Microphones_Yeti-00.analog-stereo`, from `pactl list short sources`
-  (second column). The description your sound settings show works too (`wpctl status`
-  lists them). A monitor source (a name ending in `.monitor`) records what your speakers
-  play.
+  (second column). The description your sound settings show works too (`wpctl status` lists
+  them). A monitor source (a name ending in `.monitor`) records what your speakers play.
 - An ALSA PCM name, such as `pipewire`, `plughw:1,0` or `sysdefault:CARD=PCH` (see
   `arecord -L`), also without a sound server.
 
