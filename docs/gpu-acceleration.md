@@ -51,13 +51,26 @@ the build stops at `Could not find a package configuration file provided by
 likewise need their full toolkits (`cuda` / `rocm-hip-sdk`), not just the
 driver.
 
+### Nix
+
+The flake's `vulkan` output brings its build dependencies with it. It is not in
+a binary cache, so it compiles on your machine:
+
+```bash
+nix --extra-experimental-features 'nix-command flakes' profile install github:y0sif/whisrs#vulkan
+```
+
+It runs on NixOS with `hardware.graphics.enable = true`. With Nix on another
+distro, a Nix-built Vulkan loader usually cannot load the distro's GPU driver,
+so use the packages above and `cargo install` instead.
+
 ## Verify it worked
 
 Both binaries that run a model should link against the Vulkan loader:
 
 ```bash
-ldd ~/.cargo/bin/whisrsd | grep vulkan
-ldd ~/.cargo/bin/whisrs-engine | grep vulkan
+ldd "$(command -v whisrsd)" | grep vulkan
+ldd "$(command -v whisrs-engine)" | grep vulkan
 ```
 
 A command with no output means that binary is a CPU build. Then start the daemon in the

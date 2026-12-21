@@ -3,8 +3,9 @@ name: Nix
 # Guards the substitution contract flake.nix's postInstall relies on: it rewrites
 # the FHS /usr/bin/setfacl path in contrib/70-whisrs.rules to the Nix-built
 # setfacl, and --replace-fail means an edit that drops the literal breaks the
-# build loudly — but only on a machine that runs `nix build`. Scoped to the
-# paths that can break that contract, since the build itself (whisper.cpp,
+# build loudly — but only on a machine that runs `nix build`. Also builds the
+# vulkan output, whose missing build inputs only show in a real build. Scoped to
+# the paths that can break either, since the build itself (whisper.cpp,
 # cmake, libclang) is not cheap.
 on:
   push:
@@ -83,3 +84,6 @@ jobs:
           fi
 
           echo "OK: udev rule references a real Nix store setfacl binary (${SETFACL_PATH}), not /usr/bin/setfacl."
+
+      - name: Build vulkan
+        run: nix build .#vulkan --no-link -L

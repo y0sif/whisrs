@@ -72,7 +72,7 @@ It compiles whisper.cpp and transcribe.cpp, so it needs a C++ toolchain, clang a
 
 whisrs is in nixpkgs. On NixOS, add `whisrs` to `environment.systemPackages` in your configuration and run `sudo nixos-rebuild switch`. Then run `whisrs setup`.
 
-To build `main` from source, use the flake: `nix --extra-experimental-features 'nix-command flakes' profile install github:y0sif/whisrs`, or add `inputs.whisrs.url = "github:y0sif/whisrs";` to your flake.
+To build `main` from source, use the flake: `nix --extra-experimental-features 'nix-command flakes' profile install github:y0sif/whisrs`, or add `inputs.whisrs.url = "github:y0sif/whisrs";` to your flake. For a [Vulkan GPU build](docs/gpu-acceleration.md#nix), install `github:y0sif/whisrs#vulkan` instead.
 
 </details>
 
