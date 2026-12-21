@@ -59,7 +59,8 @@ Run it: `whisrs setup` (TUI wizard, needs a terminal), then `whisrsd` or
 ## Feature flags
 
 The features and what each pulls in are `[features]` in `Cargo.toml`. All are on by default but
-the GPU ones (`vulkan`, `cuda`, `hipblas`), which CI only checks resolve. Rules:
+the GPU ones (`vulkan`, `cuda`, `hipblas`), which CI only checks resolve (the Nix workflow also
+builds `vulkan`). Rules:
 
 - `Config` and the IPC wire types are not feature-gated: mixed builds still talk, and a left-out
   feature's keys are ignored silently. `recording`, `mcp` and `opus` say "built without"
@@ -69,7 +70,7 @@ the GPU ones (`vulkan`, `cuda`, `hipblas`), which CI only checks resolve. Rules:
   the C++ engines, whisper.cpp and transcribe.cpp). It appears in `.github/workflows/ci.yml`,
   `.github/workflows/release.yml`, `CONTRIBUTING.md` and two comments in `src/config/types.rs`:
   change them together.
-- `flake.nix` builds the default features.
+- `flake.nix` builds the default features as `default`, plus a `vulkan` output.
 
 ## Coding conventions
 
