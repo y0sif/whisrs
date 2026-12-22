@@ -365,9 +365,9 @@ picked; a name that matches nothing warns, lists the valid names and uses the de
 
 ## Speech detection
 
-`[audio] vad` decides what counts as speech: when auto-stop fires, whether a dictation,
-command or agent turn is worth sending, where the offline backends cut phrases, and where a
-recording holds speech.
+`[audio] vad` controls auto-stop, which turns get sent, offline phrase breaks and speech in
+recordings. With `[general] audio_feedback` on, dictation reduces the start tone when it
+detects it in the mic audio. Streaming can buffer up to 150 ms of audio at the start.
 
 - `"earshot"` (the default): a small learned voice detector. A steady fan, a hum or a key
   click is not speech, and a quiet voice is. A noise that switches on (dishes, a fan
