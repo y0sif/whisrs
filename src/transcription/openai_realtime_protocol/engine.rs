@@ -14,14 +14,8 @@ use super::wire::{AudioBufferAppend, AudioBufferCommit, ServerMessage};
 
 const FINAL_COMPLETION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-// Short post-commit wait used once we have already typed at least one
-// transcript this session. Server VAD can finalize the last turn before
-// recording stops, leaving the trailing end-of-stream commit with nothing to
-// flush and no post-commit completion to follow. Since we already have output
-// (and for append-only profiles any final completion is a duplicate that gets
-// deduped anyway), we only grant a brief grace for a real completion before
-// finalizing gracefully, instead of stalling the daemon for the full timeout.
-// A profile whose server completes every commit waits for that completion.
+// Server VAD can leave an empty commit unanswered. Use a short wait after
+// typing text only when the server has no known or guaranteed work left.
 const POST_COMMIT_GRACE_AFTER_TEXT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Immutable connection options for the shared realtime engine.
@@ -52,6 +46,10 @@ struct StreamState {
     // Set after we observe the completion event that corresponds to the
     // committed tail of the stream.
     final_completion_seen: bool,
+    // Lemonade queues one final per speech stop and one more for a nonempty
+    // commit. Finals have no item IDs and can race the commit acknowledgement.
+    pending_lemonade_finals: usize,
+    lemonade_needs_commit_ack: bool,
     // For providers that send replaceable interim text, keep only the latest
     // interim string per item so later events can supersede earlier ones.
     latest_interim_by_item: HashMap<String, String>,
@@ -102,16 +100,14 @@ impl StreamState {
         self.input_closed && self.commit_sent && !self.final_completion_seen
     }
 
-    // When input has already closed and we have already typed at least one
-    // transcript this session, a missing post-commit completion (timeout, clean
-    // close, or empty-commit error) is not a real failure: server VAD can finish
-    // the final turn before recording stops, leaving the trailing commit with
-    // nothing to flush. In that case we finalize gracefully and keep the typed
-    // text instead of erroring into the recovery-save path. When nothing was
-    // ever emitted, the original error/bail behavior is kept so genuine failures
-    // still surface.
+    fn lemonade_pending(&self) -> bool {
+        self.pending_lemonade_finals > 0 || self.lemonade_needs_commit_ack
+    }
+
+    // Server VAD may leave the trailing commit empty. Keep the typed text
+    // only when the server owes us no further results.
     fn can_finalize_without_post_commit_completion(&self) -> bool {
-        self.input_closed && self.emitted_any_text
+        self.input_closed && self.emitted_any_text && !self.lemonade_pending()
     }
 
     fn note_input_closed(&mut self) {
@@ -228,9 +224,10 @@ impl StreamState {
             self.emitted_any_text = true;
         }
 
-        // The stream only becomes terminal once we have closed input, sent an
-        // explicit commit, and received the completion for that committed tail.
-        let finalizes_stream = self.awaiting_post_commit_completion();
+        // Even a blank final consumes one queued turn. Servers that send only
+        // completed events still finish on the first one after the commit.
+        self.pending_lemonade_finals = self.pending_lemonade_finals.saturating_sub(1);
+        let finalizes_stream = self.awaiting_post_commit_completion() && !self.lemonade_pending();
         if finalizes_stream {
             self.final_completion_seen = true;
         }
@@ -375,22 +372,9 @@ impl OpenAiRealtimeProtocolEngine {
         let stream_result: anyhow::Result<()> = async {
             loop {
                 if state.awaiting_post_commit_completion() {
-                    // Once we have committed the buffered tail, stop reading from
-                    // the audio channel and wait specifically for the final
-                    // completion event. This prevents us from returning early on
-                    // providers that emit multiple completed events over a session.
-                    //
-                    // Timeout selection: if we have already typed at least one
-                    // transcript, a missing post-commit completion is benign
-                    // (server VAD finalized the last turn before stop), so we only
-                    // grant a short grace period before finalizing gracefully and
-                    // never stall the daemon for the full timeout. If nothing has
-                    // been emitted yet we are still waiting for the only result,
-                    // so we keep the full FINAL_COMPLETION_TIMEOUT. A profile whose
-                    // server completes every commit keeps it too: that completion
-                    // always comes, and a server slower than real time can be
-                    // quiet for longer than the grace while it catches up.
-                    let post_commit_timeout = if state.emitted_any_text
+                    // Give queued work the full timeout even after earlier
+                    // turns have reached the typing channel.
+                    let post_commit_timeout = if state.can_finalize_without_post_commit_completion()
                         && !profile.completes_every_commit()
                     {
                         self.post_commit_grace_timeout()
@@ -404,8 +388,6 @@ impl OpenAiRealtimeProtocolEngine {
                     let msg_result = match timed_out {
                         Ok(msg_result) => msg_result,
                         Err(_) => {
-                            // A post-commit timeout only fails the stream if we
-                            // never typed anything; otherwise keep the text.
                             if state.can_finalize_without_post_commit_completion() {
                                 warn!(
                                     "no post-commit completion from {} within grace period; finalizing with already-typed transcript",
@@ -421,8 +403,6 @@ impl OpenAiRealtimeProtocolEngine {
                     };
 
                     let Some(msg_result) = msg_result else {
-                        // Clean close with no post-commit completion: finalize
-                        // gracefully if we already typed text, else surface it.
                         if state.can_finalize_without_post_commit_completion() {
                             warn!(
                                 "realtime endpoint {} closed before post-commit completion; finalizing with already-typed transcript",
@@ -477,9 +457,6 @@ impl OpenAiRealtimeProtocolEngine {
                             // audio is still arriving is different from closing after
                             // input ended but before the provider produced its final turn.
                             if state.input_closed {
-                                // Closed after input ended without a post-commit
-                                // completion: finalize gracefully if we already
-                                // typed text, else surface the failure.
                                 if state.can_finalize_without_post_commit_completion() {
                                     warn!(
                                         "realtime endpoint {} closed after input ended without a post-commit completion; finalizing with already-typed transcript",
@@ -597,9 +574,6 @@ impl OpenAiRealtimeProtocolEngine {
                             if let Some(transcript) = &server_msg.transcript {
                                 debug!("realtime completed: {transcript}");
                             }
-                            // Completed is both a content event and, after an explicit
-                            // commit, the signal that the provider has finished the tail
-                            // of the current stream.
                             let action = state.on_completed(
                                 profile,
                                 server_msg.item_id.as_deref(),
@@ -622,11 +596,6 @@ impl OpenAiRealtimeProtocolEngine {
                                 .error
                                 .map(|e| e.message)
                                 .unwrap_or_else(|| "unknown error".to_string());
-                            // An empty-commit error after input closed means the
-                            // final turn was already completed before recording
-                            // stopped, so the trailing commit had nothing to
-                            // flush. If we already typed a transcript, treat this
-                            // as a graceful finalize rather than a failure.
                             if is_empty_commit_error(&err_msg)
                                 && state.can_finalize_without_post_commit_completion()
                             {
@@ -650,26 +619,36 @@ impl OpenAiRealtimeProtocolEngine {
                         | "transcription_session.updated" => {
                             debug!("session event: {}", server_msg.msg_type);
                         }
-                        "input_audio_buffer.committed"
-                        | "input_audio_buffer.speech_started"
-                        | "input_audio_buffer.speech_stopped" => {
-                            debug!("audio buffer event: {}", server_msg.msg_type);
+                        "input_audio_buffer.speech_stopped"
+                            if profile == OpenAiRealtimeProfile::Lemonade =>
+                        {
+                            state.pending_lemonade_finals += 1;
+                            state.lemonade_needs_commit_ack = true;
                         }
-                        "input_audio_buffer.cleared" => {
-                            debug!("audio buffer event: {}", server_msg.msg_type);
-                            // Lemonade may clear the committed buffer without
-                            // emitting a second completed item when the last
-                            // utterance already finalized before stop. In that
-                            // case, treat buffer-cleared as the terminal post-
-                            // commit flush signal instead of waiting until the
-                            // timeout fires.
+                        "input_audio_buffer.committed" | "input_audio_buffer.cleared"
                             if profile == OpenAiRealtimeProfile::Lemonade
-                                && state.awaiting_post_commit_completion()
-                            {
-                                debug!("post-commit buffer cleared observed; finalizing stream");
+                                && state.awaiting_post_commit_completion() =>
+                        {
+                            debug!("audio buffer event: {}", server_msg.msg_type);
+                            // NeMo sends no speech_stopped and can acknowledge an
+                            // empty commit with committed after its last transcript.
+                            let expects_final =
+                                state.lemonade_needs_commit_ack || !state.emitted_any_text;
+                            state.lemonade_needs_commit_ack = false;
+                            if server_msg.msg_type == "input_audio_buffer.committed" {
+                                if expects_final {
+                                    state.pending_lemonade_finals += 1;
+                                }
+                            } else if state.pending_lemonade_finals == 0 {
                                 state.final_completion_seen = true;
                                 return Ok(true);
                             }
+                        }
+                        "input_audio_buffer.committed"
+                        | "input_audio_buffer.cleared"
+                        | "input_audio_buffer.speech_started"
+                        | "input_audio_buffer.speech_stopped" => {
+                            debug!("audio buffer event: {}", server_msg.msg_type);
                         }
                         other => {
                             debug!("unhandled server message type: {other}");
@@ -685,9 +664,6 @@ impl OpenAiRealtimeProtocolEngine {
             }
             Ok(tungstenite::Message::Close(_)) => {
                 if state.awaiting_post_commit_completion() {
-                    // Server-initiated close before the post-commit completion:
-                    // finalize gracefully if we already typed text, else surface
-                    // the failure so genuine problems still reach the user.
                     if state.can_finalize_without_post_commit_completion() {
                         warn!(
                             "realtime endpoint {} sent close before post-commit completion; finalizing with already-typed transcript",
@@ -698,6 +674,12 @@ impl OpenAiRealtimeProtocolEngine {
                     }
                     anyhow::bail!(
                         "realtime transcription endpoint {} closed before final completion after commit",
+                        self.config.endpoint_display
+                    );
+                }
+                if state.pending_lemonade_finals > 0 {
+                    anyhow::bail!(
+                        "realtime transcription endpoint {} closed with pending transcriptions",
                         self.config.endpoint_display
                     );
                 }
