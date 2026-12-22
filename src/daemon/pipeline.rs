@@ -116,6 +116,28 @@ pub(crate) struct StreamingPipelineParams {
     pub(crate) history: bool,
 }
 
+/// Both the live loop and its drain must deliver the buffered tail, even
+/// when the user stops before the first full sweep.
+async fn next_dictation_chunk(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<i16>>,
+    cue: &mut Option<feedback::StartCueFilter>,
+) -> Option<Vec<i16>> {
+    while let Some(filter) = cue {
+        if filter.is_finished() {
+            *cue = None;
+            break;
+        }
+        let chunk = match rx.recv().await {
+            Some(samples) => filter.push(&samples),
+            None => filter.finish(),
+        };
+        if !chunk.is_empty() {
+            return Some(chunk);
+        }
+    }
+    rx.recv().await
+}
+
 /// The streaming pipeline: reads audio in real-time, sends to API, types text.
 /// Also monitors for silence auto-stop.
 pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> Result<String> {
@@ -311,7 +333,9 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         SAMPLE_RATE,
     );
 
-    while let Some(chunk) = audio_rx.recv().await {
+    let mut cue =
+        (audio_feedback && audio_feedback_volume > 0.0).then(feedback::StartCueFilter::new);
+    while let Some(chunk) = next_dictation_chunk(&mut audio_rx, &mut cue).await {
         // Check for auto-stop.
         if auto_stop.feed(&chunk) {
             info!("silence auto-stop triggered after {silence_timeout_ms}ms");
@@ -336,6 +360,12 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                     state_tx.publish(&ds);
                 }
             }
+            // A short timeout can fire inside the filter's final buffer,
+            // which can still contain the end of the first word.
+            if cue.is_some() {
+                drop(ds);
+                let _ = audio_tx.send(chunk).await;
+            }
             break;
         }
 
@@ -357,7 +387,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     );
 
     // Drain remaining audio from the capture channel into the backend.
-    while let Some(chunk) = audio_rx.recv().await {
+    while let Some(chunk) = next_dictation_chunk(&mut audio_rx, &mut cue).await {
         if audio_tx.send(chunk).await.is_err() {
             break;
         }
@@ -1370,7 +1400,7 @@ pub(crate) async fn process_recording_batch(
     context: &DaemonContext,
     language: &str,
 ) -> Result<DictationOutcome> {
-    let samples = match capture {
+    let mut samples = match capture {
         Some(cap) => cap.stop_and_collect().await?,
         None => anyhow::bail!("no audio capture to collect"),
     };
@@ -1380,6 +1410,11 @@ pub(crate) async fn process_recording_batch(
     }
 
     info!("collected {} audio samples", samples.len());
+
+    let general = &context.config.general;
+    if general.audio_feedback && general.audio_feedback_volume > 0.0 {
+        feedback::StartCueFilter::filter_prefix(&mut samples);
+    }
 
     let text =
         transcribe_batch_audio(&samples, context, language, &BatchOptions::dictation()).await?;
@@ -2321,6 +2356,30 @@ pub(crate) mod tests {
             .iter()
             .map(|x| (x * gain).round().clamp(-32768.0, 32767.0) as i16)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn streaming_delivers_the_buffered_tail_once() {
+        for (case, len) in [("quick stop", 1_600), ("past the cue window", 19_200)] {
+            let samples: Vec<i16> = (0..len).collect();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            for chunk in samples.chunks(800) {
+                assert!(tx.send(chunk.to_vec()).is_ok(), "{case}");
+            }
+            drop(tx);
+            let mut cue = Some(feedback::StartCueFilter::new());
+            let mut delivered = Vec::new();
+            let mut saw_tail = false;
+            while let Some(chunk) = next_dictation_chunk(&mut rx, &mut cue).await {
+                // Auto-stop must still recognize the last buffered chunk.
+                saw_tail |= cue
+                    .as_ref()
+                    .is_some_and(feedback::StartCueFilter::is_finished);
+                delivered.extend(chunk);
+            }
+            assert!(saw_tail, "{case}");
+            assert_eq!(delivered, samples, "{case}");
+        }
     }
 
     /// A streaming backend that takes the audio and sends no text.

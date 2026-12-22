@@ -8,15 +8,20 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use tracing::warn;
 
+mod cue;
+pub use cue::StartCueFilter;
+
 /// Sample rate for generated tones.
 const TONE_SAMPLE_RATE: u32 = 44_100;
 
-/// Play the "start recording" sound: a short rising tone (800Hz -> 1200Hz, ~150ms).
+/// Play the "start recording" sound: a short rising tone (~150ms).
 pub fn play_start(volume: f32) {
     std::thread::Builder::new()
         .name("whisrs-feedback".into())
         .spawn(move || {
-            let samples = generate_sweep(800.0, 1200.0, 0.15, volume);
+            let samples: Vec<_> = start_sweep(TONE_SAMPLE_RATE)
+                .map(|(s, _)| s * volume)
+                .collect();
             play_samples(&samples);
         })
         .ok();
@@ -51,29 +56,28 @@ pub fn play_done(volume: f32) {
         .ok();
 }
 
-/// Generate a frequency sweep from `start_hz` to `end_hz` over `duration_secs`.
+fn start_sweep(rate: u32) -> impl Iterator<Item = (f32, f32)> {
+    sweep(rate, 800.0, 1200.0, 0.15)
+}
+
+// The two components share the envelope. Playback uses the sine and the
+// microphone match also needs the cosine to fit a phase shift.
+fn sweep(rate: u32, start_hz: f32, end_hz: f32, duration: f32) -> impl Iterator<Item = (f32, f32)> {
+    let n = (rate as f32 * duration) as usize;
+    let fade = (rate as f32 * 0.02) as usize;
+    (0..n).map(move |i| {
+        let t = i as f32 / rate as f32;
+        let freq = start_hz + (end_hz - start_hz) * (i as f32 / n as f32);
+        let (sin, cos) = (std::f32::consts::TAU * freq * t).sin_cos();
+        let gain = i.min(n - i).min(fade) as f32 / fade as f32;
+        (gain * sin, gain * cos)
+    })
+}
+
 fn generate_sweep(start_hz: f32, end_hz: f32, duration_secs: f32, volume: f32) -> Vec<f32> {
-    let num_samples = (TONE_SAMPLE_RATE as f32 * duration_secs) as usize;
-    let mut samples = Vec::with_capacity(num_samples);
-    let fade_samples = (TONE_SAMPLE_RATE as f32 * 0.02) as usize; // 20ms fade
-
-    for i in 0..num_samples {
-        let t = i as f32 / TONE_SAMPLE_RATE as f32;
-        let progress = i as f32 / num_samples as f32;
-        let freq = start_hz + (end_hz - start_hz) * progress;
-        let mut sample = (2.0 * std::f32::consts::PI * freq * t).sin() * volume;
-
-        // Apply fade-in/fade-out envelope to avoid clicks.
-        if i < fade_samples {
-            sample *= i as f32 / fade_samples as f32;
-        } else if i > num_samples - fade_samples {
-            sample *= (num_samples - i) as f32 / fade_samples as f32;
-        }
-
-        samples.push(sample);
-    }
-
-    samples
+    sweep(TONE_SAMPLE_RATE, start_hz, end_hz, duration_secs)
+        .map(|(s, _)| s * volume)
+        .collect()
 }
 
 /// Generate a pure tone at `freq_hz` for `duration_secs`.
