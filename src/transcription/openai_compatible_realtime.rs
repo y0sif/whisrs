@@ -187,7 +187,8 @@ mod tests {
     use serde_json::Value;
     use tokio::net::TcpListener;
     use tokio::time::{sleep, timeout, Duration};
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::{error::ProtocolError, Error, Message};
 
     const LOCAL_URL: &str = "ws://localhost:1234/realtime";
 
@@ -362,15 +363,26 @@ mod tests {
         })
     }
 
-    fn completed(item_id: &str, transcript: &str) -> Value {
+    fn untagged(transcript: &str) -> Value {
         serde_json::json!({
             "type": "conversation.item.input_audio_transcription.completed",
-            "item_id": item_id,
             "transcript": transcript
         })
     }
 
+    fn completed(item_id: &str, transcript: &str) -> Value {
+        let mut event = untagged(transcript);
+        event["item_id"] = item_id.into();
+        event
+    }
+
+    fn buffer(event: &str) -> Value {
+        serde_json::json!({ "type": format!("input_audio_buffer.{event}") })
+    }
+
+    #[derive(Default)]
     struct StreamCase {
+        name: &'static str,
         profile: &'static str,
         /// Server events sent while the audio is still streaming.
         live: Vec<Value>,
@@ -383,14 +395,19 @@ mod tests {
         closes: bool,
         typed_tail: &'static [&'static str],
         session_rate: Option<u32>,
+        error: Option<&'static str>,
     }
 
     #[tokio::test]
-    async fn mock_ws_happy_path_types_live_text_and_the_tail_after_commit() {
+    async fn mock_ws_types_live_text_and_waits_for_pending_finals_after_commit() {
+        let lemonade = || StreamCase {
+            profile: "lemonade",
+            ..Default::default()
+        };
         let cases = [
             // Interim deltas are never typed, completed phrases are.
             StreamCase {
-                profile: "lemonade",
+                name: "completed only",
                 live: vec![
                     delta("item-1", "hel"),
                     completed("item-1", "hello world"),
@@ -399,10 +416,72 @@ mod tests {
                 ],
                 typed_live: &["hello world", "good morning"],
                 after_commit: vec![completed("item-3", "tail flush")],
-                quiet_after_first: Duration::ZERO,
-                closes: false,
                 typed_tail: &["tail flush"],
-                session_rate: None,
+                ..lemonade()
+            },
+            StreamCase {
+                name: "cleared with nothing pending",
+                live: vec![untagged("hello there")],
+                typed_live: &["hello there"],
+                after_commit: vec![buffer("cleared")],
+                ..lemonade()
+            },
+            StreamCase {
+                name: "cleared before queued finals",
+                live: vec![
+                    buffer("speech_stopped"),
+                    untagged("first"),
+                    buffer("speech_stopped"),
+                    buffer("speech_stopped"),
+                ],
+                typed_live: &["first"],
+                after_commit: vec![buffer("cleared"), untagged(""), untagged("last")],
+                quiet_after_first: Duration::from_millis(2500),
+                typed_tail: &["last"],
+                ..lemonade()
+            },
+            StreamCase {
+                name: "queued final before commit acknowledgement",
+                live: vec![buffer("speech_stopped")],
+                after_commit: vec![untagged("first"), buffer("committed"), untagged("tail")],
+                typed_tail: &["first", "tail"],
+                ..lemonade()
+            },
+            StreamCase {
+                name: "commit queues another final",
+                live: vec![buffer("speech_stopped")],
+                after_commit: vec![buffer("committed"), untagged("first"), untagged("tail")],
+                typed_tail: &["first", "tail"],
+                ..lemonade()
+            },
+            StreamCase {
+                name: "timeout before any text",
+                error: Some("timed out waiting for final transcription completion"),
+                ..lemonade()
+            },
+            StreamCase {
+                name: "NeMo acknowledges an empty commit without a final",
+                live: vec![untagged("first")],
+                typed_live: &["first"],
+                after_commit: vec![buffer("committed")],
+                ..lemonade()
+            },
+            StreamCase {
+                name: "timeout with a committed tail",
+                live: vec![buffer("speech_stopped"), untagged("first")],
+                typed_live: &["first"],
+                after_commit: vec![buffer("committed")],
+                error: Some("timed out waiting for final transcription completion"),
+                ..lemonade()
+            },
+            StreamCase {
+                name: "close with a queued final",
+                live: vec![untagged("first"), buffer("speech_stopped")],
+                typed_live: &["first"],
+                after_commit: vec![buffer("cleared")],
+                closes: true,
+                error: Some("closed before final completion"),
+                ..lemonade()
             },
             // Deltas are typed as they arrive. The commit is acknowledged, the
             // server goes quiet for longer than the 2 s grace (a server slower
@@ -410,6 +489,7 @@ mod tests {
             // word it still held arrives as one more delta of the same item,
             // and its completed adds nothing.
             StreamCase {
+                name: "llama.cpp",
                 profile: "llamacpp",
                 live: vec![delta("item_1", " Hello"), delta("item_1", " there")],
                 typed_live: &[" Hello", " there"],
@@ -425,13 +505,18 @@ mod tests {
                 closes: true,
                 typed_tail: &[" friend"],
                 session_rate: Some(16_000),
+                error: None,
             },
         ];
 
         for case in cases {
-            let name = case.profile;
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
+            let name = case.name;
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|e| panic!("{name}: bind: {e}"));
+            let addr = listener
+                .local_addr()
+                .unwrap_or_else(|e| panic!("{name}: address: {e}"));
             let (live, after_commit, quiet, closes) = (
                 case.live,
                 case.after_commit,
@@ -465,19 +550,24 @@ mod tests {
                 }
                 match ws.next().await {
                     Some(Ok(Message::Close(_))) | None => {}
+                    Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)))
+                        if closes && case.error.is_some() => {}
                     other => panic!("{name}: expected the client's close, got {other:?}"),
                 }
                 (session, commit)
             });
 
-            let backend = OpenAiCompatibleRealtimeBackend::new(
+            let mut backend = OpenAiCompatibleRealtimeBackend::new(
                 format!("ws://{addr}/realtime"),
                 "Whisper-Tiny".to_string(),
-                name.to_string(),
+                case.profile.to_string(),
                 "server-vad".to_string(),
                 None,
             )
-            .unwrap();
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            if case.error.is_some() {
+                backend = backend.with_final_completion_timeout(Duration::from_millis(250));
+            }
             let (audio_tx, audio_rx) = mpsc::channel::<AudioChunk>(8);
             let (text_tx, mut text_rx) = mpsc::channel::<String>(8);
             let backend_task = tokio::spawn(async move {
@@ -486,7 +576,10 @@ mod tests {
                     .await
             });
 
-            audio_tx.send(vec![1; 160]).await.unwrap();
+            audio_tx
+                .send(vec![1; 160])
+                .await
+                .unwrap_or_else(|e| panic!("{name}: send audio: {e}"));
             for expected in case.typed_live {
                 let typed = timeout(Duration::from_secs(1), text_rx.recv())
                     .await
@@ -503,10 +596,20 @@ mod tests {
                 tail.push(text);
             }
             assert_eq!(tail, case.typed_tail, "{name}: typed after the stop");
-            let result = backend_task.await.unwrap();
-            assert!(result.is_ok(), "{name}: {result:?}");
+            let result = backend_task
+                .await
+                .unwrap_or_else(|e| panic!("{name}: backend: {e}"));
+            match (case.error, &result) {
+                (Some(expected), Err(e)) => {
+                    assert!(e.to_string().contains(expected), "{name}: {e}")
+                }
+                (None, Ok(())) => {}
+                (expected, _) => panic!("{name}: expected error {expected:?}, got {result:?}"),
+            }
 
-            let (session, commit) = server.await.unwrap();
+            let (session, commit) = server
+                .await
+                .unwrap_or_else(|e| panic!("{name}: server: {e}"));
             assert_eq!(session["type"], "session.update", "{name}");
             assert_eq!(session["session"]["model"], "Whisper-Tiny", "{name}");
             assert_eq!(
@@ -571,114 +674,6 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn mock_ws_timeout_after_commit_uses_short_test_timeout() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = accept_async(stream).await.unwrap();
-
-            let session = recv_json(&mut ws).await;
-            assert_eq!(session["type"], "session.update");
-
-            let append = recv_json(&mut ws).await;
-            assert_eq!(append["type"], "input_audio_buffer.append");
-
-            let commit = recv_json(&mut ws).await;
-            assert_eq!(commit["type"], "input_audio_buffer.commit");
-
-            sleep(Duration::from_millis(250)).await;
-        });
-
-        let backend = lemonade(&format!("ws://{addr}/realtime"))
-            .with_final_completion_timeout(Duration::from_millis(50));
-        let (audio_tx, audio_rx) = mpsc::channel::<AudioChunk>(4);
-        let (text_tx, _text_rx) = mpsc::channel::<String>(4);
-
-        audio_tx.send(vec![3; 160]).await.unwrap();
-        drop(audio_tx);
-
-        let err = backend
-            .transcribe_stream(audio_rx, text_tx, &test_request())
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("timed out waiting for final transcription completion"),
-            "unexpected timeout-path error: {err}"
-        );
-
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn mock_ws_buffer_cleared_after_commit_finishes_cleanly() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = accept_async(stream).await.unwrap();
-
-            let session = recv_json(&mut ws).await;
-            assert_eq!(session["type"], "session.update");
-
-            let append = recv_json(&mut ws).await;
-            assert_eq!(append["type"], "input_audio_buffer.append");
-
-            ws.send(Message::Text(
-                serde_json::json!({
-                    "type": "conversation.item.input_audio_transcription.completed",
-                    "transcript": "hello there"
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-
-            let commit = recv_json(&mut ws).await;
-            assert_eq!(commit["type"], "input_audio_buffer.commit");
-
-            ws.send(Message::Text(
-                serde_json::json!({
-                    "type": "input_audio_buffer.cleared"
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-
-            match ws.next().await.unwrap().unwrap() {
-                Message::Close(_) => {}
-                other => panic!("expected close frame, got {other:?}"),
-            }
-        });
-
-        let backend = lemonade(&format!("ws://{addr}/realtime"));
-        let (audio_tx, audio_rx) = mpsc::channel::<AudioChunk>(4);
-        let (text_tx, mut text_rx) = mpsc::channel::<String>(4);
-
-        let backend_task = tokio::spawn(async move {
-            backend
-                .transcribe_stream(audio_rx, text_tx, &test_request())
-                .await
-        });
-
-        audio_tx.send(vec![8; 160]).await.unwrap();
-        let first = timeout(Duration::from_secs(1), text_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(first, "hello there");
-
-        drop(audio_tx);
-
-        assert!(backend_task.await.unwrap().is_ok());
         server.await.unwrap();
     }
 }

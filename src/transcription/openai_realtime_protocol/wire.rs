@@ -198,7 +198,7 @@ pub(crate) struct LemonadeSessionUpdate {
 #[derive(Debug, Serialize)]
 struct LemonadeSessionConfig {
     model: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // Lemonade keeps server VAD enabled unless manual mode sends an explicit null.
     turn_detection: Option<LemonadeTurnDetectionConfig>,
 }
 
