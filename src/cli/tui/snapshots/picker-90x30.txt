@@ -15,7 +15,7 @@
    │   LLM commands                                                                   │
    │   Recording                                                                      │
    │   Hooks                                                                          │
-   │                                                                                  │
+   │   Profile services                                                               │
    │                                                                                  │
    │                                                                                  │
    │                                                                                  │

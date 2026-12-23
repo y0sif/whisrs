@@ -278,7 +278,11 @@ pub fn save(screen: &ConfigScreen, paths: &Paths, overwrite: bool) -> Result<Sav
             return Err(SaveError::Changed(file));
         }
     }
-    write_out(screen.form.config(), &screen.vocabulary, paths, None)
+    let config = screen.form.config();
+    if screen.form.is_dirty_at("profile_services") {
+        profile::validate_services(&config.profile_services).map_err(SaveError::Failed)?;
+    }
+    write_out(config, &screen.vocabulary, paths, None)
 }
 
 /// Write `keys` (dotted) of `answers` onto config.toml as it is on disk now,
@@ -3046,6 +3050,9 @@ fn help(screen: &ConfigScreen, item: Option<&Item>) -> String {
                 article(entries.noun),
                 entries.noun
             ),
+            Body::Map(map) if screen.refusal(map.path).is_some() => {
+                format!("Edit {} in the base config.", section.title)
+            }
             Body::Map(map) => format!(
                 "{} a adds one, enter edits its {}, d deletes it.",
                 map.help, map.value_label
@@ -3710,6 +3717,9 @@ pub fn draw_rows(
         let empty = match (screen.view(), section.body) {
             (View::List { .. }, _) => "empty: a adds an item".to_string(),
             (_, Body::Entries(entries)) => format!("no {}s yet: a adds one", entries.noun),
+            (_, Body::Map(map)) if screen.refusal(map.path).is_some() => {
+                format!("no {}s yet", map.value_label)
+            }
             (_, Body::Map(map)) => format!("no {}s yet: a adds one", map.value_label),
             _ if !screen.filter.is_empty() => format!("nothing matches /{}", screen.filter),
             _ => String::new(),
@@ -4096,6 +4106,34 @@ mod tests {
         press(&mut fixture.app, "d");
         assert!(config(&fixture).replacements.is_empty());
         assert!(!fixture.app.config.form.is_dirty());
+    }
+
+    #[test]
+    fn saving_checks_service_assignments_only_when_edited() {
+        let mut fixture = app("[profile_services]\noffline = \"*.service\"\n");
+        let paths = paths(fixture.dir.path());
+        open(&mut fixture, "General");
+        to_row(&mut fixture, "notifications");
+        press(&mut fixture.app, " ");
+        let saved = save(&fixture.app.config, &paths, false).expect("unrelated edit");
+        fixture.app.update(crate::tui::app::Msg::Saved(Ok(saved)));
+
+        open(&mut fixture, "Profile services");
+        for (unit, valid) in [("whisrs.service", false), ("llama-server.service", true)] {
+            press(&mut fixture.app, "\n");
+            chord(&mut fixture.app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+            type_text(&mut fixture.app, unit);
+            press(&mut fixture.app, "\n");
+            match save(&fixture.app.config, &paths, false) {
+                Ok(saved) if valid => {
+                    assert_eq!(saved.loaded.form.config().profile_services["offline"], unit)
+                }
+                Err(SaveError::Failed(why)) if !valid => {
+                    assert!(why.contains("profile_services"), "{why}")
+                }
+                _ => panic!("unexpected save result for {unit}"),
+            }
+        }
     }
 
     #[test]
@@ -5784,9 +5822,11 @@ mod profile_tests {
             said(&fixture).text,
             "Replacements is edited on base: e sets it in profiles/offline.toml"
         );
-        section(&mut fixture, "Agents");
-        press(&mut fixture.app, "a");
-        assert_eq!(said(&fixture).text, profile::BASE_ONLY_NOTE);
+        for title in ["Agents", "Profile services"] {
+            section(&mut fixture, title);
+            press(&mut fixture.app, "a");
+            assert_eq!(said(&fixture).text, profile::BASE_ONLY_NOTE, "{title}");
+        }
         assert!(!on(&fixture).is_dirty());
     }
 

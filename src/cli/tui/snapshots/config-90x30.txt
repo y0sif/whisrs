@@ -15,7 +15,7 @@
    │   LLM commands            whisper model     ~/.local/share/whisrs/models/ggml-…  │
    │   Recording               segmentation      silence                              │
    │   Hooks                   phrase silence    400 ms                               │
-   │                           flash_attn        off                                  │
+   │   Profile services        flash_attn        off                                  │
    │                           transcribe model  by language (parakeet-unified-en)    │
    │                           device            auto                                 │
    │                           sidecar url       http://127.0.0.1:8765/transcribe     │

@@ -10,8 +10,12 @@
 //! [`restart_self`]: its service manager when it runs under its service, else
 //! a re-exec of its own binary.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use crate::config::profile;
 
 /// systemd unit name, as installed under `~/.config/systemd/user`.
 pub const SYSTEMD_UNIT: &str = "whisrs.service";
@@ -77,6 +81,54 @@ impl ServiceManager {
             Self::OpenRc => "OpenRC",
             Self::None => "no service manager",
         }
+    }
+
+    /// Apply the base config's service assignments to the profile that loaded.
+    /// Only systemd user services are supported.
+    pub async fn apply_profile_services(
+        self,
+        services: &BTreeMap<String, String>,
+        active: Option<&str>,
+    ) -> Result<(), String> {
+        self.apply_services_with(services, active, systemctl).await
+    }
+
+    async fn apply_services_with(
+        self,
+        services: &BTreeMap<String, String>,
+        active: Option<&str>,
+        mut run: impl AsyncFnMut(&[&str]) -> Result<String, String>,
+    ) -> Result<(), String> {
+        if self != Self::Systemd || services.is_empty() {
+            return Ok(());
+        }
+        profile::validate_services(services)?;
+        let mut unused: BTreeSet<_> = services.values().map(String::as_str).collect();
+        if let Some(unit) = services.get(active.unwrap_or(profile::BASE)) {
+            // start leaves a running unit alone. Wait for success before
+            // stopping anything the previous profile might still need.
+            run(&["start", "--", unit])
+                .await
+                .map_err(|why| format!("cannot start {unit}: {why}"))?;
+            unused.remove(unit.as_str());
+        }
+        // A missing unit can reject a whole batch. Queue each stop separately
+        // under one deadline so a slow shutdown cannot delay the other units.
+        tokio::time::timeout(SYSTEMCTL_TIMEOUT, async {
+            let mut failures = Vec::new();
+            for unit in unused {
+                if let Err(why) = run(&["stop", "--no-block", "--", unit]).await {
+                    failures.push(format!("cannot stop {unit}: {why}"));
+                }
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join(", "))
+            }
+        })
+        .await
+        .map_err(|_| "timed out queuing profile service stops".to_string())?
     }
 
     /// Whether a whisrs service is installed for this manager.
@@ -401,6 +453,31 @@ fn queued(status: std::process::ExitStatus) -> bool {
     false
 }
 
+/// How long a `systemctl --user` call may take.
+const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run `systemctl --user args`: its stdout, or why it gave none.
+pub(crate) async fn systemctl(args: &[&str]) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new("systemctl");
+    cmd.arg("--user")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().map_err(|e| format!("systemctl: {e}"))?;
+    match tokio::time::timeout(SYSTEMCTL_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into()),
+        Ok(Ok(out)) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Ok(Err(e)) => Err(format!("systemctl: {e}")),
+        Err(_) => Err(format!(
+            "systemctl --user {} did not answer in {} seconds",
+            args.first().copied().unwrap_or(""),
+            SYSTEMCTL_TIMEOUT.as_secs()
+        )),
+    }
+}
+
 /// Run a command, reporting whether it exited successfully.
 ///
 /// A missing binary is indistinguishable from a failed run here, which is what
@@ -443,6 +520,47 @@ fn capture_ok(program: &str, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn services_follow_the_loaded_profile() {
+        use ServiceManager::{OpenRc, Systemd};
+
+        let a = "a.service";
+        let b = "b.service";
+        let stop_a = "stop --no-block -- a.service";
+        let stop_b = "stop --no-block -- b.service";
+        let keep_a = vec!["start -- a.service", stop_b];
+        let keep_b = vec!["start -- b.service", stop_a];
+        for (manager, active, base, fail, expected) in [
+            (Systemd, None, a, false, keep_a),
+            (Systemd, Some("shared"), a, false, keep_b),
+            (Systemd, Some("cloud"), a, false, vec![stop_a, stop_b]),
+            (Systemd, Some("cloud"), a, true, vec![stop_a, stop_b]),
+            (Systemd, Some("local"), a, true, vec!["start -- b.service"]),
+            (Systemd, Some("local"), "*.service", false, vec![]),
+            (OpenRc, Some("local"), a, false, vec![]),
+        ] {
+            let services = BTreeMap::from([
+                ("base".into(), base.into()),
+                ("local".into(), b.into()),
+                ("shared".into(), b.into()),
+            ]);
+            let mut calls = Vec::new();
+            let result = manager
+                .apply_services_with(&services, active, async |args: &[&str]| {
+                    calls.push(args.join(" "));
+                    if fail && calls.len() == 1 {
+                        Err("unit failed".into())
+                    } else {
+                        Ok(String::new())
+                    }
+                })
+                .await;
+            let case = format!("{manager:?} {active:?} base={base} fail={fail}");
+            assert_eq!(calls, expected, "{case}");
+            assert_eq!(result.is_err(), fail || base == "*.service", "{case}");
+        }
+    }
 
     #[test]
     fn detects_systemd_from_runtime_marker() {

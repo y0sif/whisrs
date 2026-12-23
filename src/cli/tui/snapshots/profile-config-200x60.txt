@@ -26,7 +26,7 @@
                                                   │   LLM commands            whisper model     /m/ggml-base.bin                            profile  │
                                                   │   Recording               segmentation      silence                                        base  │
                                                   │   Hooks                   phrase silence    400 ms                                         base  │
-                                                  │                           flash_attn        off                                            base  │
+                                                  │   Profile services        flash_attn        off                                            base  │
                                                   │                           transcribe model  by language (cohere-2-nano)                    base  │
                                                   │                           device            auto                                           base  │
                                                   │                           sidecar url       http://127.0.0.1:8765/transcribe               base  │

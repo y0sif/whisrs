@@ -111,7 +111,7 @@ Guide: [Word replacements](configuration.md#word-replacements).
 
 | Key | Type | Default | Values | Description |
 |---|---|---|---|---|
-| `"phrase"` | string | none | the text it becomes | Whole-word fix-ups applied to every dictation and recording transcript: package build becomes PKGBUILD. |
+| `"phrase"` | string | none | replacement | Whole-word fix-ups applied to every dictation and recording transcript: package build becomes PKGBUILD. |
 
 ## [input]
 
@@ -262,6 +262,14 @@ Needs the `hooks` build feature. Guide: [Hooks](configuration.md#hooks).
 | `media_auto_pause` | bool | `false` | `true`, `false` | Pause the media that is playing while whisrs listens to you, and resume exactly that after. Recordings pause nothing. |
 | `on_record_start` | string | unset | text | A shell command run when whisrs starts listening to you: dictation, command mode, LLM commands and agent voice turns. Recordings run none. |
 | `on_record_stop` | string | unset | text | A shell command run when whisrs stops listening to you. Recordings run none. |
+
+## [profile_services]
+
+Guide: [Profiles](configuration.md#profiles).
+
+| Key | Type | Default | Values | Description |
+|---|---|---|---|---|
+| `"profile"` | string | none | service | Assign a dedicated systemd user service (e.g. llama-server.service) to a profile or base. On startup whisrsd starts the loaded profile's service and stops the others listed here. |
 
 ## [local-vosk]
 

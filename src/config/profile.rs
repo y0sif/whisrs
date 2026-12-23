@@ -17,7 +17,7 @@
 //! predicts it ([`Check::Client`]), since a missing API key can live in the
 //! daemon's environment alone.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -43,17 +43,19 @@ pub const NAME_MAX: usize = 32;
 /// one section but `[replacements]`, whose keys are words. Hotkeys stay so a
 /// profile can never drop the key that switches out of it; `[recording] dir`
 /// stays so every reader of the recordings folder finds the same one.
-pub const BASE_ONLY: [&str; 5] = [
+/// Only the base config can grant control of a user service.
+pub const BASE_ONLY: [&str; 6] = [
     "hotkeys",
     "llm_commands",
     "agents",
+    "profile_services",
     "*.api_key",
     "recording.dir",
 ];
 
 /// Why a key in [`BASE_ONLY`] is ignored in a profile.
-pub const BASE_ONLY_NOTE: &str =
-    "api keys, hotkeys, [[llm_commands]], [[agents]] and [recording] dir stay in config.toml";
+pub const BASE_ONLY_NOTE: &str = "api keys, hotkeys, [[llm_commands]], [[agents]], \
+    [profile_services] and [recording] dir stay in config.toml";
 
 /// What `next` answers with no profile to switch to.
 pub const NO_PROFILES: &str =
@@ -90,6 +92,34 @@ pub fn check_name(name: &str) -> Result<(), String> {
         return Err(format!(
             "'{name}' is not a profile name: use 1 to {NAME_MAX} of a-z, 0-9, - and _"
         ));
+    }
+    Ok(())
+}
+
+/// Check the whole assignment table before starting or stopping any unit.
+/// A bad entry could otherwise make a needed service look unused.
+pub fn validate_services(services: &BTreeMap<String, String>) -> Result<(), String> {
+    for (name, unit) in services {
+        if name != BASE {
+            check_name(name).map_err(|why| format!("[profile_services] {why}"))?;
+        }
+        if unit == crate::service::SYSTEMD_UNIT {
+            return Err(format!("[profile_services] {name} cannot manage {unit}"));
+        }
+        let literal = unit.strip_suffix(".service").is_some_and(|stem| {
+            !stem.starts_with('-')
+                && stem.splitn(2, '@').all(|part| {
+                    !part.is_empty()
+                        && part.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                        })
+                })
+        });
+        if !literal || unit.len() > 255 {
+            return Err(format!(
+                "[profile_services] {name} needs a plain service name such as llama-server.service"
+            ));
+        }
     }
     Ok(())
 }
@@ -877,6 +907,30 @@ max_duration_minutes = 90
     }
 
     #[test]
+    fn service_assignments_require_a_profile_and_a_literal_user_service() {
+        for (name, unit, valid) in [
+            ("base", "local_llm-v2.1.service", true),
+            ("offline", "llama-server.service", true),
+            ("offline", "llama-server@small.service", true),
+            ("next", "llama-server.service", false),
+            ("bad name", "llama-server.service", false),
+            ("offline", "whisrs.service", false),
+            ("offline", ".service", false),
+            ("offline", "model.socket", false),
+            ("offline", "model@.service", false),
+            ("offline", "@small.service", false),
+            ("offline", "model@one@two.service", false),
+            ("offline", "-a.service", false),
+            ("offline", "*.service", false),
+            ("offline", "dir/model.service", false),
+            ("offline", &format!("{}.service", "x".repeat(248)), false),
+        ] {
+            let map = BTreeMap::from([(name.to_string(), unit.to_string())]);
+            assert_eq!(validate_services(&map).is_ok(), valid, "{name}: {unit}");
+        }
+    }
+
+    #[test]
     fn base_only_covers_its_list() {
         for path in [
             "hotkeys",
@@ -1022,6 +1076,7 @@ max_duration_minutes = 90
         let eff = eff(Some(
             "[hotkeys]\ntoggle = \"Super+P\"\n\
              [groq]\napi_key = \"gsk_profile\"\nmodel = \"whisper-large-v3\"\n\
+             [profile_services]\noffline = \"model.service\"\n\
              [recording]\ndir = \"/profile/recordings\"\nmax_duration_minutes = 30\n\
              [[llm_commands]]\nname = \"x\"\nhotkey = \"Super+X\"\ninstruction = \"y\"\n\
              [[agents]]\nname = \"jarvis\"\n",
@@ -1034,15 +1089,17 @@ max_duration_minutes = 90
                 "groq.api_key",
                 "hotkeys",
                 "llm_commands",
+                "profile_services",
                 "recording.dir"
             ]
         );
-        assert_eq!(eff.warnings.len(), 5, "{:?}", eff.warnings);
+        assert_eq!(eff.warnings.len(), 6, "{:?}", eff.warnings);
         assert_eq!(
             eff.warnings[1],
             format!("profiles/offline.toml: groq.api_key is ignored ({BASE_ONLY_NOTE})")
         );
         let config = &eff.config;
+        assert!(config.profile_services.is_empty());
         assert_eq!(
             config.hotkeys.as_ref().unwrap().toggle.as_deref(),
             Some("Super+Shift+D")

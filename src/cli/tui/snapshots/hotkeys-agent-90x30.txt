@@ -15,7 +15,7 @@
    │   LLM commands            The hotkey of agent jarvis: records a voice turn for   │
    │   Recording               this agent. Its other settings are under Agents.       │
    │   Hooks                                                                          │
-   │                                                                                  │
+   │   Profile services                                                               │
    │                                                                                  │
    │                                                                                  │
    │                                                                                  │

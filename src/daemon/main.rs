@@ -369,6 +369,26 @@ async fn main() -> Result<()> {
     // this daemon's.
     let _ = std::fs::remove_file(whisrs::service::socket_aside(&sock_path));
 
+    // Catch a restart even while the startup tasks below are being launched.
+    let mut sigterm =
+        signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+    let mut sigint = signal(SignalKind::interrupt()).context("failed to install SIGINT handler")?;
+
+    // Only the daemon that owns the socket may change profile services.
+    // A slow start must not hold up dictation or IPC.
+    if !context.config.profile_services.is_empty() {
+        let ctx = Arc::clone(&context);
+        let mut services = context.profile.services.lock().await;
+        *services = Some(tokio::spawn(async move {
+            if let Err(why) = whisrs::service::ServiceManager::detect()
+                .apply_profile_services(&ctx.config.profile_services, ctx.profile.active.as_deref())
+                .await
+            {
+                tracing::warn!("profile services: {why}");
+            }
+        }));
+    }
+
     // Only now, with the socket ours: a second whisrsd that exits at the
     // check above must not also recover and process the same recordings.
     // Recording processing runs on its own task, one recording at a time, so a
@@ -405,9 +425,6 @@ async fn main() -> Result<()> {
     // SIGTERM (systemd stop/restart, tray Quit) and SIGINT both remove the
     // socket before exiting, and finalize a recording in progress, so it is
     // transcribed on the next start.
-    let mut sigterm =
-        signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
-    let mut sigint = signal(SignalKind::interrupt()).context("failed to install SIGINT handler")?;
     let sock_path_clone = sock_path.clone();
     let shutdown_ctx = Arc::clone(&context);
     tokio::spawn(async move {
@@ -503,12 +520,14 @@ fn is_recording_status(cmd: &Command) -> bool {
     )
 }
 
-/// What a stop does before the process ends, on SIGTERM or SIGINT and
-/// before a re-exec: a recording in progress is finalized, so the next start
-/// transcribes it.
-pub(crate) async fn shut_down(_context: &DaemonContext) {
+/// Finalize a recording and finish any service commands before the next
+/// daemon can start on a different profile.
+pub(crate) async fn shut_down(context: &DaemonContext) {
     #[cfg(feature = "recording")]
-    crate::recording::shutdown(_context).await;
+    crate::recording::shutdown(context).await;
+    if let Some(task) = context.profile.services.lock().await.take() {
+        let _ = task.await;
+    }
 }
 
 async fn handle_command(

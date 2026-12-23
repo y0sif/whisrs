@@ -36,7 +36,6 @@ pub const HOME: IdSpace = IdSpace::new("home");
 pub const SECTION: IdSpace = IdSpace::new("section");
 pub const ROW: IdSpace = IdSpace::new("row");
 pub const ENTRY: IdSpace = IdSpace::new("entry");
-pub const PAIR: IdSpace = IdSpace::new("pair");
 pub const ITEM: IdSpace = IdSpace::new("item");
 pub const HEADING: IdSpace = IdSpace::new("heading");
 pub const TESTING: IdSpace = IdSpace::new("testing");
@@ -635,6 +634,14 @@ impl Place {
     }
 }
 
+/// A replacement and a service assignment can have the same key.
+pub fn pair_space(screen: &ConfigScreen) -> IdSpace {
+    match SECTIONS[screen.section()].body {
+        schema::Body::Map(map) if map.path == "profile_services" => IdSpace::new("service"),
+        _ => IdSpace::new("pair"),
+    }
+}
+
 fn row(
     ctx: &Ctx,
     screen: &ConfigScreen,
@@ -741,7 +748,7 @@ fn row(
                 }),
         ),
         Item::Pair(key) => place.put(
-            Node::new(PAIR.id(key), Role::ListItem)
+            Node::new(pair_space(screen).id(key), Role::ListItem)
                 .label(label)
                 .value(value)
                 .actions(if live && lists {

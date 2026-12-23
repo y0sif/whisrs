@@ -2526,11 +2526,8 @@ pub fn dialog_lines(dialog: &Dialog, ui: &Ui, width: usize) -> Vec<Line<'static>
                     ("e", "edit its file in $EDITOR"),
                     ("esc", "back to Home"),
                     ("q", "quit"),
-                    (
-                        "",
-                        "A profile holds only what differs from config.toml. Api keys, hotkeys, \
-                         [[llm_commands]], [[agents]] and [recording] dir stay in config.toml.",
-                    ),
+                    ("", "A profile holds only what differs from config.toml."),
+                    ("", profile_files::BASE_ONLY_NOTE),
                 ],
                 HelpFor::Profile => &[
                     ("j k", "move, g G first and last"),

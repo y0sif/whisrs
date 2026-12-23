@@ -15,7 +15,7 @@
    │   LLM command┃   key         D                                    ┃              │
    │   Recording  ┃   result      Super+Alt+D                          ┃              │
    │   Hooks      ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛              │
-   │                                                                                  │
+   │   Profile services                                                               │
    │                                                                                  │
    │                                                                                  │
    │                                                                                  │

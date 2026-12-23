@@ -442,31 +442,31 @@ one typed chunk at a time, so a pause inside a multi-word key can make it miss; 
 
 ## Profiles
 
-A profile is a partial `config.toml` holding only what differs from it, in
-`~/.config/whisrs/profiles/<name>.toml`. Say one setup dictates through Groq and another,
-for a train with no network, runs offline:
+A profile in `~/.config/whisrs/profiles/<name>.toml` holds only what differs from
+`config.toml`. For example, switch to a local model when offline.
 
 ```toml
 # ~/.config/whisrs/profiles/offline.toml
 [general]
-backend = "local-whisper"   # the model in [local-whisper] model_path, ggml-base.en.bin by default
-language = "en"
+backend = "local-whisper"
 ```
 
-A name is 1 to 32 of `a-z`, `0-9`, `-` and `_`; `base`, `list` and `next` are taken. Tables
-merge key by key, and any other value replaces the base one, so a profile's `vocabulary`
-replaces the list. Every `api_key`, `[hotkeys]`, `[[llm_commands]]`, `[[agents]]` and
-`[recording] dir` stay in `config.toml`: a profile that sets one has it ignored, with a
-warning.
+Names use 1 to 32 of `a-z`, `0-9`, `-` and `_`, excluding `base`, `list` and `next`. Tables merge
+by key and lists replace the whole list. Profiles ignore every `api_key`, `[hotkeys]`,
+`[[llm_commands]]`, `[[agents]]`, `[profile_services]` and `[recording] dir` with a warning.
 
-`whisrs profile` lists the profiles and `whisrs profile offline` switches to one: the daemon
-checks it, refuses while it is busy, and restarts on it. `base` goes back to `config.toml`
-alone; `next`, `[hotkeys] next_profile` and the tray's Profile menu step through them
-(`man whisrs`).
+`whisrs profile` lists profiles. `whisrs profile offline` checks the profile and restarts
+the daemon unless busy. Switch with `next`, `[hotkeys] next_profile` or the tray's Profile
+menu. `base` uses `config.toml` alone.
 
-The active name is one line in `$XDG_STATE_HOME/whisrs/active-profile`; none, or `base`, is
-`config.toml` alone. A profile that does not load never stops the daemon: it warns,
-notifies and runs on `config.toml`, and `whisrs status` on a terminal says why.
+The daemon loads the name in `$XDG_STATE_HOME/whisrs/active-profile`, falling back to
+`base` if missing or broken. Run `whisrs status` in a terminal to see why a profile failed.
+
+Assign a dedicated systemd user service to a profile or `base` in **Profile services**
+in `whisrs config`, or set `offline = "llama-server.service"` under `[profile_services]` in
+`config.toml`. On startup, whisrsd starts the loaded profile's service if needed and stops
+the other listed services. If the start fails, they stay running. To prevent a separate
+login start, run `systemctl --user disable llama-server.service`.
 
 ## Hooks
 
