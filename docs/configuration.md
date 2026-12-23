@@ -35,19 +35,17 @@ enabled = true            # read-aloud is off by default; groq is its default ba
 
 ## Batch and streaming backends
 
-A streaming backend types text while you talk: `deepgram-streaming`, `openai-realtime`,
-`openai-compatible-realtime`, and the [offline ones](#offline-models), phrase by phrase. A
-batch backend sends the audio when you stop and types the whole transcript at once: `groq`,
-`openai`, `deepgram`, `asr-sidecar`, and `local-whisper` with `segmentation = "none"`.
-They differ in:
+Streaming backends type as you talk by default. These include `deepgram-streaming`,
+`openai-realtime`, `openai-compatible-realtime` and the [offline models](#offline-models)
+that transcribe phrase by phrase. Batch backends (`groq`, `openai`, `deepgram`, `asr-sidecar`
+and `local-whisper` with `segmentation = "none"`) transcribe the whole recording after you stop.
 
 - **Auto-stop.** Streaming dictation stops after `[general] silence_timeout_ms` of silence
   once you spoke. Batch dictation stops on a second press. Command mode, `[[llm_commands]]`
   and agent turns auto-stop on every backend. A session in which you never speak records
   until the second press or `whisrs cancel`.
-- **Post-processing and paste.** Streaming dictation ignores `[general] llm_post_process`
-  and `[input] paste`: it never has a whole transcript to rewrite or paste, and `whisrsd`
-  warns at startup. An `[[llm_commands]]` hotkey rewrites on any backend.
+- **Post-processing.** Streaming dictation ignores `[general] llm_post_process` and
+  `whisrsd` warns at startup. An `[[llm_commands]]` hotkey rewrites on any backend.
 - **Held modifiers.** whisrs never types while Super, Alt, Ctrl or Shift is held, which it
   sees through `/dev/input` (the `input` group; without access it types at once). A batch
   dictation waits up to `[input] modifier_wait_ms`, then copies the rest to the clipboard; a
@@ -110,12 +108,13 @@ virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
   least 1 ms after every key event, so a long dictation takes seconds to type. With IBus
   1.5.29 (Ubuntu 24.04, Mint 22), XTEST puts spaces and punctuation late when a text mixes
   them with characters outside ASCII; 1.5.35 does not. A key delay is no fix: stop IBus,
-  set `GTK_IM_MODULE=gtk-im-context-simple`, or (batch only) `paste = true`.
+  set `GTK_IM_MODULE=gtk-im-context-simple`, or set `paste = true`.
 - `key_delay_ms` (default 2) is the pause between keys. Raise it to 4 to 10 when a terminal UI
   drops characters (some Ink-based ones, such as Claude Code, do); uinput treats 0 as 1.
-- `paste = true` pastes with Ctrl+V (Ctrl+Shift+V in a terminal) instead of typing, which
-  fixes garbled text on [non-US layouts](troubleshooting.md#garbled-output--wrong-characters-on-non-us-layouts).
-  It replaces the clipboard for a moment and restores it after.
+- `paste = true` pastes the full text once when you stop, even on streaming backends.
+  This avoids garbled text with input methods and [non-US layouts](troubleshooting.md#garbled-output--wrong-characters-on-non-us-layouts).
+  whisrs restores the clipboard after Ctrl+V (Ctrl+Shift+V in a recognized terminal).
+  If it cannot read the clipboard as text, it falls back to typing.
 - `clipboard_fallback = true` also leaves the text in the clipboard (only the untyped rest
   when a held modifier stopped the typing). `clipboard_only = true` copies and never types
   or pastes, whatever the two keys above say. `whisrs cancel` never copies anything.
@@ -301,16 +300,16 @@ api_key = "sk-or-..."   # tts-sidecar sends no other key
 
 `openai-compatible-realtime` streams to a server that speaks the OpenAI Realtime
 transcription events over a WebSocket. Its `profile` names the server's dialect: `lemonade`
-types completed phrases, and `llamacpp` types words as they arrive. A llama.cpp server
+sends completed phrases, and `llamacpp` sends words as they arrive. A llama.cpp server
 running Voxtral Realtime listens on `ws://localhost:<port>/v1/realtime`. On a server slower
 than real time, typing lags behind your speech and the last words arrive after you stop.
 
-Lemonade types each phrase at a pause with `turn_detection = "server-vad"`, while
+Lemonade finalizes each phrase at a pause with `turn_detection = "server-vad"`, while
 `"manual-commit"` waits until you stop or [auto-stop](#batch-and-streaming-backends) fires.
 `whisrs setup` fills in Lemonade's `url`, `ws://localhost:12345/realtime`; Lemonade must
 load the model (not only `pull` it), or it returns empty text. NVIDIA's Nemotron 3.5 ASR
 Streaming in [`nemo-speech`](../contrib/asr-sidecars/nemo-speech/) works with `lemonade`
-too, run with `--endpointing` to type each phrase at a pause. On GNOME, the separate
+too, run with `--endpointing` to finalize each phrase at a pause. On GNOME, the separate
 [whisrs-ibus](https://github.com/deebot/whisrs-ibus) shows Lemonade's drafts as you talk.
 
 ## Read aloud

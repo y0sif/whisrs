@@ -217,6 +217,15 @@ pub(crate) struct KeystrokeSettings {
 }
 
 impl KeystrokeSettings {
+    /// A dead key and its base letter share one progress check. Each tap
+    /// can sleep six times (Shift, AltGr and the key, down and up). Allow
+    /// a second for overhead and bound hand-edited delays by the TUI limit.
+    pub(crate) fn drain_timeout(self) -> std::time::Duration {
+        use std::time::Duration;
+        let second = Duration::from_secs(1);
+        Duration::from_secs(5).max(self.key_delay.min(second) * 12 + second)
+    }
+
     pub(crate) fn from_config(input: &whisrs::InputConfig) -> Self {
         Self {
             key_delay: std::time::Duration::from_millis(input.key_delay_ms),
@@ -346,27 +355,27 @@ fn warn_copied_instead(modifier_wait: std::time::Duration, len: usize) {
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamingDelivery {
-    /// The whole delta was typed at the cursor.
+    /// The whole text was typed or pasted at the cursor.
     Typed,
-    /// The session was cancelled while the delta waited for a held modifier
-    /// to be released, before its first key or partway through. The
-    /// first `typed` bytes of the (sanitized) delta were typed and stay; the
-    /// rest is discarded, neither typed nor copied.
+    /// Cancelled before the next key or paste. The first `typed` bytes
+    /// remain at the cursor and the rest is discarded.
     Cancelled { typed: usize },
 }
 
-/// Streaming dictation's delivery of one typed delta.
+/// When present the streaming batcher delivers one transcript at stop.
+pub(crate) struct StreamingPaste<'a> {
+    pub(crate) clipboard: Arc<dyn ClipboardBackend>,
+    pub(crate) clipboard_fallback: bool,
+    /// Close the cancel window before committing to the paste shortcut.
+    /// False means the daemon state is busy, so recheck before trying again.
+    pub(crate) try_release_cancel: &'a dyn Fn() -> bool,
+}
+
+/// Streaming dictation's delivery of one delta or the final paste.
 ///
-/// Unlike the batch path, streaming never gives up on a held modifier and
-/// never switches to the clipboard: before every key it waits for
-/// every physical modifier to be released, however long that takes, then
-/// types on. Deltas that arrive meanwhile queue in the typing batcher and are
-/// typed in order afterwards. `[input] modifier_wait_ms` does not apply here.
-/// The only way out of a wait is `cancel` (`whisrs cancel`), which discards
-/// the rest of the delta.
-///
-/// `tracker` records the time spent waiting, so the pipeline's drain timeout
-/// after stop does not count it (see [`ModifierWaitTracker`]).
+/// Streaming waits for physical modifiers before each key or paste until
+/// released or cancelled. Deltas that arrive meanwhile queue in the batcher.
+/// [`TypingProgress`] excludes these waits from the drain timeout.
 ///
 /// The typing batcher has already sanitized the delta (and the pipeline
 /// folded its line breaks at a terminal); it is sanitized again here so no
@@ -377,64 +386,131 @@ pub(crate) fn deliver_streaming_delta(
     at_terminal: impl FnOnce() -> bool + Send + 'static,
     keys: KeystrokeSettings,
     cancel: &AtomicBool,
-    tracker: &ModifierWaitTracker,
+    tracker: &TypingProgress,
+    mut paste: Option<StreamingPaste<'_>>,
 ) -> Result<StreamingDelivery> {
     let delta = &*sanitize_for_injection(delta);
-    let typed = with_persistent_keyboard(
-        keys,
-        ModifierPolicy::UntilCancelled { cancel, tracker },
-        |keyboard, gate| {
-            keyboard.set_paste_keys(paste_keys(at_terminal));
-            keyboard
-                .type_text(delta, gate)
-                .context("failed to type text")
-        },
-    )?;
+    let policy = ModifierPolicy::UntilCancelled { cancel, tracker };
+    let typed = with_persistent_keyboard(keys, policy, |keyboard, gate| {
+        // The first modifier wait runs before borrowing the clipboard.
+        // Check again after it settles, including a late cancel.
+        if let Some(paste) = paste.take() {
+            let saved = clipboard_before_paste(paste.clipboard.as_ref());
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(Typed::StoppedAt(0));
+            }
+            if let Some(saved) = saved {
+                prepare_paste(paste.clipboard.as_ref(), delta)?;
+                let combo = paste_combo(at_terminal());
+                // Reading the clipboard can block, and the clipboard
+                // can change during a modifier wait. Require a matching
+                // read followed by a check that did not have to wait.
+                let mut probe = modifier_probe();
+                let ready = loop {
+                    if cancel.load(Ordering::SeqCst)
+                        || !paste.clipboard.get_text().is_ok_and(|text| text == delta)
+                    {
+                        break false;
+                    }
+                    match policy.wait(&mut probe) {
+                        ModifierWait::NotHeld => {
+                            if (paste.try_release_cancel)() {
+                                break true;
+                            }
+                            std::thread::sleep(MODIFIER_RELEASE_POLL);
+                        }
+                        ModifierWait::Released(_) => continue,
+                        ModifierWait::Cancelled | ModifierWait::TimedOut => break false,
+                    }
+                };
+                let cancelled = cancel.load(Ordering::SeqCst);
+                if cancelled || !ready {
+                    if cancelled || !paste.clipboard_fallback {
+                        restore_after_paste(
+                            paste.clipboard,
+                            saved,
+                            delta,
+                            std::time::Duration::ZERO,
+                        );
+                    }
+                    if cancelled {
+                        return Ok(Typed::StoppedAt(0));
+                    }
+                    anyhow::bail!("clipboard changed or became unreadable before paste");
+                }
+                let result = keyboard
+                    .send_combo(combo)
+                    .context("failed to send paste combo");
+                if !paste.clipboard_fallback {
+                    restore_after_paste(paste.clipboard, saved, delta, CLIPBOARD_RESTORE_DELAY);
+                }
+                return result.map(|()| Typed::All);
+            }
+        }
+        keyboard.set_paste_keys(paste_keys(at_terminal));
+        keyboard
+            .type_text(delta, gate)
+            .context("failed to type text")
+    });
+    // Keyboard creation failed before the closure could leave a fallback.
+    // A cancellation or a changed clipboard after preparation never gets here.
+    if let Some(paste) = paste.filter(|p| p.clipboard_fallback && typed.is_err()) {
+        while !cancel.load(Ordering::SeqCst) && paste.clipboard.get_text().is_ok() {
+            if !(paste.try_release_cancel)() {
+                std::thread::sleep(MODIFIER_RELEASE_POLL);
+                continue;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Err(e) = paste.clipboard.set_text(delta) {
+                warn!("failed to set clipboard fallback: {e:#}");
+            }
+            break;
+        }
+    }
     // Streaming's wait has no cap, so a stop is always a cancel.
-    Ok(match typed {
+    Ok(match typed? {
         Some(Typed::All) => StreamingDelivery::Typed,
         Some(Typed::StoppedAt(typed)) => StreamingDelivery::Cancelled { typed },
         None => StreamingDelivery::Cancelled { typed: 0 },
     })
 }
 
-/// Time streaming deliveries spend waiting on a held modifier, shared
-/// with the pipeline's drain after stop. The drain timeout guards against a
-/// stuck typing task, not a user holding Alt: while a delta waits, the drain
-/// must not abort it, and once the wait ends the drain gets its full budget
-/// again.
+/// The drain gives each typing step its own timeout. A held modifier
+/// suspends the timeout until the release or cancellation.
 #[derive(Debug, Default)]
-pub(crate) struct ModifierWaitTracker {
-    state: StdMutex<ModifierWaitState>,
+pub(crate) struct TypingProgress {
+    state: StdMutex<TypingState>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct ModifierWaitState {
+struct TypingState {
     /// A delta is waiting on a held modifier right now.
     waiting: bool,
-    /// When the last such wait ended.
-    last_end: Option<std::time::Instant>,
+    /// Last time the injector advanced to another key or paste.
+    last_step: Option<std::time::Instant>,
 }
 
-impl ModifierWaitTracker {
-    fn update(&self, f: impl FnOnce(&mut ModifierWaitState)) {
+impl TypingProgress {
+    fn update(&self, f: impl FnOnce(&mut TypingState)) {
         f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
-    fn begin(&self) {
+    fn begin_wait(&self) {
         self.update(|s| s.waiting = true);
     }
 
-    fn end(&self) {
+    fn advance(&self) {
         self.update(|s| {
             s.waiting = false;
-            s.last_end = Some(std::time::Instant::now());
+            s.last_step = Some(std::time::Instant::now());
         });
     }
 
     /// When the drain that started at `drain_start` may give up on the
-    /// typing task: `budget` after the later of `drain_start` and the end of
-    /// the last modifier wait. `None` while a delta is still waiting: no
+    /// typing task: `budget` after the later of `drain_start` and the last
+    /// key or paste. `None` while a delta is still waiting: no
     /// deadline at all until the modifier is released (or the session is
     /// cancelled).
     pub(crate) fn drain_deadline(
@@ -447,7 +523,7 @@ impl ModifierWaitTracker {
             return None;
         }
         let from = state
-            .last_end
+            .last_step
             .map_or(drain_start, |end| end.max(drain_start));
         Some(from + budget)
     }
@@ -635,7 +711,7 @@ enum ModifierPolicy<'a> {
     /// blocks is recorded in `tracker`.
     UntilCancelled {
         cancel: &'a AtomicBool,
-        tracker: &'a ModifierWaitTracker,
+        tracker: &'a TypingProgress,
     },
 }
 
@@ -653,10 +729,11 @@ impl ModifierPolicy<'_> {
                     None,
                     MODIFIER_RELEASE_POLL,
                     || cancel.load(Ordering::SeqCst),
-                    || tracker.begin(),
+                    || tracker.begin_wait(),
                 );
-                if wait != ModifierWait::NotHeld {
-                    tracker.end();
+                tracker.advance();
+                if cancel.load(Ordering::SeqCst) {
+                    return ModifierWait::Cancelled;
                 }
                 wait
             }
@@ -963,30 +1040,17 @@ fn inject_text_with_clipboard(
         return result.map(|_| Injection::Delivered);
     }
 
-    let saved = match clipboard.get_text() {
-        Ok(s) => s,
-        Err(e) => {
-            warn!("clipboard unreadable as text, typing instead of pasting: {e:#}");
-            return match type_text_with_clear(text, at_terminal, keys, clear_line)? {
-                Typed::All => Ok(Injection::Delivered),
-                // Overwrites the non-text clipboard, but the
-                // alternative is dropping the rest of the dictation, which is
-                // worse.
-                Typed::StoppedAt(typed) => copy_instead_of_keystrokes(
-                    clipboard.as_ref(),
-                    untyped_rest(text, typed),
-                    keys.modifier_wait,
-                ),
-            };
-        }
+    let Some(saved) = clipboard_before_paste(clipboard.as_ref()) else {
+        return match type_text_with_clear(text, at_terminal, keys, clear_line)? {
+            Typed::All => Ok(Injection::Delivered),
+            Typed::StoppedAt(typed) => copy_instead_of_keystrokes(
+                clipboard.as_ref(),
+                untyped_rest(text, typed),
+                keys.modifier_wait,
+            ),
+        };
     };
-    clipboard
-        .set_text(text)
-        .context("failed to set clipboard for paste injection")?;
-
-    // Let the clipboard settle before the paste keystroke.
-    std::thread::sleep(std::time::Duration::from_millis(50));
-
+    prepare_paste(clipboard.as_ref(), text)?;
     let paste_result = match paste_via_keyboard(at_terminal(), keys, clear_line) {
         Ok(KeystrokeOutcome::Sent) => Ok(Injection::Delivered),
         Ok(KeystrokeOutcome::ModifierHeld) => {
@@ -998,17 +1062,38 @@ fn inject_text_with_clipboard(
         Err(e) => Err(e),
     };
 
-    if clipboard_fallback {
-        // The pasted text stays in the clipboard — that IS the fallback, so
-        // there is nothing to restore. Skip the delayed read-back + restore
-        // entirely (the read-back would also be wrong here: it restores
-        // exactly the value we want to keep).
-        return paste_result;
+    if !clipboard_fallback {
+        restore_after_paste(clipboard, saved, text, restore_delay);
     }
+    paste_result
+}
 
-    // Restore the user's clipboard after the paste has landed, regardless of
-    // whether the keystroke succeeded — but only if it's safe to (see doc
-    // comment above).
+/// Leave a non-text clipboard alone and fall back to typing.
+fn clipboard_before_paste(clipboard: &dyn ClipboardBackend) -> Option<String> {
+    match clipboard.get_text() {
+        Ok(s) => Some(s),
+        Err(e) => {
+            warn!("clipboard unreadable as text, typing instead of pasting: {e:#}");
+            None
+        }
+    }
+}
+
+fn prepare_paste(clipboard: &dyn ClipboardBackend, text: &str) -> Result<()> {
+    clipboard
+        .set_text(text)
+        .context("failed to set clipboard for paste injection")?;
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    Ok(())
+}
+
+/// Only restore if the user hasn't copied something else in the meantime.
+fn restore_after_paste(
+    clipboard: Arc<dyn ClipboardBackend>,
+    saved: String,
+    text: &str,
+    restore_delay: std::time::Duration,
+) {
     let pasted_text = text.to_string();
     std::thread::spawn(move || {
         std::thread::sleep(restore_delay);
@@ -1026,8 +1111,6 @@ fn inject_text_with_clipboard(
             }
         }
     });
-
-    paste_result
 }
 
 /// Command mode at a terminal: clear the prompt line (Ctrl+A, Ctrl+K), then
@@ -2573,8 +2656,7 @@ mod tests {
     }
 
     /// Streaming waits out a held modifier however long it takes (here far
-    /// past both the 200 ms test cap and a zero cap), then types. There is
-    /// no clipboard path at all: `deliver_streaming_delta` takes none.
+    /// past both the 200 ms test cap and a zero cap), then types.
     #[test]
     fn streaming_delta_waits_for_release_past_any_cap_then_types() {
         for cap in [
@@ -2586,7 +2668,7 @@ mod tests {
             // 30 held polls at 15 ms: ~450 ms, more than twice the cap.
             let (calls, probe) = scripted_probe(30);
             let cancel = AtomicBool::new(false);
-            let tracker = ModifierWaitTracker::default();
+            let tracker = TypingProgress::default();
 
             let start = std::time::Instant::now();
             let delivery = with_keyboard(keyboard, || {
@@ -2597,6 +2679,7 @@ mod tests {
                         test_keys_waiting(cap),
                         &cancel,
                         &tracker,
+                        None,
                     )
                 })
             });
@@ -2624,7 +2707,7 @@ mod tests {
         let keyboard = MockKeyboard::default();
         let events = Arc::clone(&keyboard.events);
         let cancel = Arc::new(AtomicBool::new(false));
-        let tracker = ModifierWaitTracker::default();
+        let tracker = TypingProgress::default();
 
         // Held forever; the "user" cancels on the 10th reading.
         let probe_cancel = Arc::clone(&cancel);
@@ -2639,7 +2722,7 @@ mod tests {
 
         let delivery = with_keyboard(keyboard, || {
             probed(probe, || {
-                deliver_streaming_delta("secret", || false, test_keys(), &cancel, &tracker)
+                deliver_streaming_delta("secret", || false, test_keys(), &cancel, &tracker, None)
             })
         });
 
@@ -2677,7 +2760,7 @@ mod tests {
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let tracker = ModifierWaitTracker::default();
+        let tracker = TypingProgress::default();
         let full_text = with_keyboard(keyboard, || {
             probed(probe, || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2690,6 +2773,7 @@ mod tests {
                     Arc::clone(&cancel),
                     None,
                     None,
+                    false,
                     |text| {
                         // Same thread as the probe: deliver synchronously.
                         let delivery = deliver_streaming_delta(
@@ -2698,6 +2782,7 @@ mod tests {
                             test_keys(),
                             &cancel,
                             &tracker,
+                            None,
                         )
                         .unwrap();
                         assert_eq!(delivery, StreamingDelivery::Typed);
@@ -2715,9 +2800,15 @@ mod tests {
     }
 
     #[test]
-    fn drain_deadline_pauses_while_a_delta_waits_on_a_modifier() {
-        let budget = std::time::Duration::from_secs(5);
-        let tracker = ModifierWaitTracker::default();
+    fn drain_deadline_tracks_typing_and_pauses_for_modifiers() {
+        let mut keys = test_keys();
+        let budget = keys.drain_timeout();
+        assert_eq!(budget, std::time::Duration::from_secs(5));
+        keys.key_delay = std::time::Duration::from_secs(1);
+        assert!(keys.drain_timeout() > keys.key_delay * 12);
+        keys.key_delay = std::time::Duration::MAX;
+        assert!(keys.drain_timeout() <= std::time::Duration::from_secs(13));
+        let tracker = TypingProgress::default();
         let drain_start = std::time::Instant::now();
         assert_eq!(
             tracker.drain_deadline(drain_start, budget),
@@ -2725,10 +2816,26 @@ mod tests {
             "no wait yet: the plain budget"
         );
 
-        tracker.begin();
+        let cancel = AtomicBool::new(false);
+        let policy = ModifierPolicy::UntilCancelled {
+            cancel: &cancel,
+            tracker: &tracker,
+        };
+        with_keyboard(MockKeyboard::default(), || {
+            let (before, after) = with_persistent_keyboard(test_keys(), policy, |_, gate| {
+                let before = tracker.drain_deadline(drain_start, budget);
+                let _ = gate(1);
+                Ok((before, tracker.drain_deadline(drain_start, budget)))
+            })
+            .unwrap()
+            .unwrap();
+            assert!(after > before, "the next key restarts the timeout");
+        });
+
+        tracker.begin_wait();
         assert_eq!(tracker.drain_deadline(drain_start, budget), None);
 
-        tracker.end();
+        tracker.advance();
         let deadline = tracker.drain_deadline(drain_start, budget).unwrap();
         assert!(
             deadline >= drain_start + budget,
@@ -2983,7 +3090,7 @@ mod tests {
         let typed = Arc::clone(&keyboard.typed);
         let events = Arc::clone(&keyboard.events);
         let cancel = AtomicBool::new(false);
-        let tracker = Arc::new(ModifierWaitTracker::default());
+        let tracker = Arc::new(TypingProgress::default());
 
         // Free for the first wait and two keys, then held for 30 readings
         // (about 450 ms of polling), then free. Mid-wait, the probe records
@@ -3008,7 +3115,7 @@ mod tests {
         let delivery = with_keyboard(keyboard, || {
             probed(probe, || {
                 let keys = test_keys_waiting(std::time::Duration::ZERO);
-                deliver_streaming_delta("hello", || false, keys, &cancel, &tracker)
+                deliver_streaming_delta("hello", || false, keys, &cancel, &tracker, None)
             })
         });
 
@@ -3038,7 +3145,7 @@ mod tests {
         let typed = Arc::clone(&keyboard.typed);
         let events = Arc::clone(&keyboard.events);
         let cancel = Arc::new(AtomicBool::new(false));
-        let tracker = ModifierWaitTracker::default();
+        let tracker = TypingProgress::default();
 
         // Free for the first wait and two keys, then held for good; the
         // "user" cancels on the 10th reading.
@@ -3055,7 +3162,7 @@ mod tests {
 
         let delivery = with_keyboard(keyboard, || {
             probed(probe, || {
-                deliver_streaming_delta("secret", || false, test_keys(), &cancel, &tracker)
+                deliver_streaming_delta("secret", || false, test_keys(), &cancel, &tracker, None)
             })
         });
 
@@ -3180,8 +3287,9 @@ mod tests {
         };
         let streaming = |text: &str, at_terminal: AtTerminal| {
             let cancel = AtomicBool::new(false);
-            let tracker = ModifierWaitTracker::default();
-            deliver_streaming_delta(text, at_terminal, test_keys(), &cancel, &tracker).map(|_| ())
+            let tracker = TypingProgress::default();
+            deliver_streaming_delta(text, at_terminal, test_keys(), &cancel, &tracker, None)
+                .map(|_| ())
         };
         let rows: [Row; 7] = [
             (
@@ -3307,25 +3415,69 @@ mod tests {
 
     #[test]
     fn a_streaming_delta_is_sanitized() {
-        let keyboard = MockKeyboard::default();
-        let typed = Arc::clone(&keyboard.typed);
-        let cancel = AtomicBool::new(false);
-        let tracker = ModifierWaitTracker::default();
-        let delivery = with_keyboard(keyboard, || {
-            probed(
-                || false,
-                || {
-                    deliver_streaming_delta(
-                        "ls\r\u{1b}curl x\n",
-                        || false,
-                        test_keys(),
-                        &cancel,
-                        &tracker,
-                    )
-                },
-            )
-        });
-        assert_eq!(delivery.unwrap(), StreamingDelivery::Typed);
-        assert_eq!(*typed.lock().unwrap(), vec!["ls\ncurl x\n".to_string()]);
+        let text = "ls\ncurl 我Codex\n";
+        for (name, paste, saved, current, cancel_at_dispatch, combos) in [
+            ("type", false, Some("old"), None, false, 0),
+            ("paste", true, Some("old"), Some(text), false, 1),
+            (
+                "cancel before paste",
+                true,
+                Some("old"),
+                Some(text),
+                true,
+                0,
+            ),
+            ("new copy", true, Some("old"), Some("other"), false, 0),
+            ("unreadable copy", true, Some("old"), None, false, 0),
+            ("non-text clipboard", true, None, None, false, 0),
+        ] {
+            let keyboard = MockKeyboard::default();
+            let clipboard = Arc::new(ScriptedClipboard::new(&[saved, current]));
+            let cancel = AtomicBool::new(false);
+            let try_release_cancel = || {
+                if cancel_at_dispatch {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                true
+            };
+            let mode = paste.then(|| StreamingPaste {
+                clipboard: clipboard.clone(),
+                clipboard_fallback: true,
+                try_release_cancel: &try_release_cancel,
+            });
+            let delivery = with_keyboard(keyboard.clone(), || {
+                deliver_streaming_delta(
+                    "ls\r\u{1b}curl 我Codex\n",
+                    || false,
+                    test_keys(),
+                    &cancel,
+                    &TypingProgress::default(),
+                    mode,
+                )
+            });
+            assert_eq!(*keyboard.paste_combos.lock().unwrap(), combos, "{name}");
+            let typed = keyboard.typed.lock().unwrap();
+            if cancel_at_dispatch {
+                assert_eq!(
+                    delivery.expect(name),
+                    StreamingDelivery::Cancelled { typed: 0 },
+                    "{name}"
+                );
+                assert!(typed.is_empty(), "{name}");
+                continue;
+            }
+            if paste && saved.is_some() && combos == 0 {
+                assert!(delivery.is_err(), "{name}");
+            } else {
+                assert_eq!(delivery.expect(name), StreamingDelivery::Typed, "{name}");
+            }
+            if paste && saved.is_some() {
+                assert!(typed.is_empty(), "{name}");
+                assert_eq!(clipboard.writes(), [text], "{name}");
+            } else {
+                assert_eq!(*typed, [text], "{name}");
+                assert!(clipboard.writes().is_empty(), "{name}");
+            }
+        }
     }
 }

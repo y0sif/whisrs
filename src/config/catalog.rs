@@ -192,7 +192,7 @@ pub const LIVE_ONLY_BACKENDS: &[Entry] = &[
 
 /// `[local-whisper] segmentation`.
 pub const SEGMENTATIONS: &[Entry] = &[
-    ("silence", "types each phrase after a pause"),
+    ("silence", "transcribes each phrase after a pause"),
     ("window", "the older sliding window"),
     ("none", "types everything when you stop"),
 ];
@@ -209,7 +209,7 @@ pub const REALTIME_PROFILES: &[Entry] = &[
     ("lemonade", "Lemonade: 16 kHz, interim text replaced"),
     (
         "llamacpp",
-        "llama.cpp realtime: 16 kHz, words typed as they arrive",
+        "llama.cpp realtime: 16 kHz, sends words as they arrive",
     ),
     ("openai", "OpenAI's wire: 24 kHz, text appended"),
 ];

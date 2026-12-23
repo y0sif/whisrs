@@ -862,8 +862,8 @@ const TYPING: &[Field] = &[
         "input.paste",
         "paste",
         Kind::Bool,
-        "Paste with Ctrl+V instead of typing (batch backends, command mode and LLM \
-         commands).",
+        "Paste dictation and command results with Ctrl+V. Streaming dictation pastes once \
+         when you stop.",
     ),
     field(
         "input.clipboard_fallback",
