@@ -1039,24 +1039,28 @@ async fn until_stopped<T>(
 /// env var, then its key in config.toml; none for a local server.
 fn tts_key(config: &Config, env: &Env) -> Option<String> {
     let tts = config.tts.as_ref();
+    let backend = tts.map_or("groq", |t| t.backend.as_str());
+    if backend == "openai" {
+        return None;
+    }
     if let Some(key) = tts
         .and_then(|t| t.api_key.as_deref())
         .filter(|k| !k.is_empty())
     {
         return Some(key.to_string());
     }
-    let provider = match tts.map_or("groq", |t| t.backend.as_str()) {
-        "tts-sidecar" | "openai-compat" => return None,
-        backend => Provider::of_backend(backend).unwrap_or(Provider::Groq),
+    let (provider, key) = match backend {
+        "groq" => (Provider::Groq, config.groq.as_ref().map(|g| &g.api_key)),
+        "deepgram" => (
+            Provider::Deepgram,
+            config.deepgram.as_ref().map(|d| &d.api_key),
+        ),
+        _ => return None,
     };
-    if let Some(key) = env.get(provider.env_var()).filter(|k| !k.is_empty()) {
-        return Some(key.to_string());
-    }
-    match provider {
-        Provider::Groq => config.groq.as_ref().map(|g| g.api_key.clone()),
-        Provider::OpenAi => config.openai.as_ref().map(|o| o.api_key.clone()),
-        Provider::Deepgram => config.deepgram.as_ref().map(|d| d.api_key.clone()),
-    }
+    env.get(provider.env_var())
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .or_else(|| key.cloned())
 }
 
 /// The sound server's inputs. ALSA and PulseAudio print to stderr while
@@ -1691,11 +1695,13 @@ mod list_tests {
             key(deepgram, &[("WHISRS_GROQ_API_KEY", "gsk_env")]).as_deref(),
             Some("dg_file")
         );
-        let own = "[tts]\nbackend = \"openai\"\napi_key = \"sk_tts\"\n";
+        let own = "[tts]\nbackend = \"groq\"\napi_key = \"gsk_tts\"\n";
         assert_eq!(
-            key(own, &[("WHISRS_OPENAI_API_KEY", "sk_env")]).as_deref(),
-            Some("sk_tts")
+            key(own, &[("WHISRS_GROQ_API_KEY", "gsk_env")]).as_deref(),
+            Some("gsk_tts")
         );
+        let legacy = "[tts]\nbackend = \"openai\"\napi_key = \"sk_tts\"\n";
+        assert_eq!(key(legacy, &[("WHISRS_OPENAI_API_KEY", "sk_env")]), None);
         let sidecar = "[tts]\nbackend = \"tts-sidecar\"\n[groq]\napi_key = \"gsk_file\"\n";
         assert_eq!(key(sidecar, &[]), None);
         assert_eq!(key("", &[]), None);

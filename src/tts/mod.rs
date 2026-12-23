@@ -3,17 +3,8 @@
 //! The synthesis stage of the "read selection aloud" feature lives behind a
 //! small [`TtsBackend`] trait (mirroring [`crate::transcription::TranscriptionBackend`]).
 //!
-//! Cloud and local-server backends are covered today:
-//! - `groq` / `openai` / `tts-sidecar` share the OpenAI `/v1/audio/speech`
-//!   request shape via [`openai_compat::OpenAiCompatTts`]. The `tts-sidecar`
-//!   backend points at any local OpenAI-compatible server (Kokoro, Supertonic,
-//!   etc.) and needs no API key. `openai` stops working on 2027-01-06, when
-//!   OpenAI shuts down its speech models.
-//! - `deepgram` uses Deepgram Aura-2 via [`deepgram_aura::DeepgramAuraTts`].
-//!
-//! Roadmap: native in-process local backends (Supertonic via ONNX/`ort`,
-//! Piper, Kokoro) are future work. Until then, those models are reachable
-//! today through a local server behind the `tts-sidecar` backend.
+//! `groq` and `tts-sidecar` use the OpenAI-compatible speech format through
+//! [`openai_compat::OpenAiCompatTts`]. `deepgram` uses [`deepgram_aura::DeepgramAuraTts`].
 
 pub mod deepgram_aura;
 pub mod groq;
@@ -28,17 +19,10 @@ use crate::{TtsConfig, WhisrsError};
 /// Default endpoint for a local OpenAI-compatible TTS sidecar (e.g. Kokoro-FastAPI).
 pub const DEFAULT_SIDECAR_URL: &str = "http://127.0.0.1:8880/v1/audio/speech";
 
-/// OpenAI's text-to-speech endpoint.
-const OPENAI_SPEECH_URL: &str = "https://api.openai.com/v1/audio/speech";
-
-// Per-backend default model/voice, applied when `[tts] model`/`voice` are unset
-// so a user can switch `backend` without also overriding the model. The Groq
-// default (orpheus) is meaningless to OpenAI/Deepgram, which is why the default
-// is resolved here per backend rather than baked into the config.
+// Apply the selected backend's defaults only when building it, so a
+// backend change can pick up its own model and voice.
 const GROQ_DEFAULT_MODEL: &str = "canopylabs/orpheus-v1-english";
 const GROQ_DEFAULT_VOICE: &str = "autumn";
-const OPENAI_DEFAULT_MODEL: &str = "gpt-4o-mini-tts";
-const OPENAI_DEFAULT_VOICE: &str = "alloy";
 const SIDECAR_DEFAULT_MODEL: &str = "kokoro";
 const SIDECAR_DEFAULT_VOICE: &str = "af_heart";
 /// Kokoro's id on OpenRouter, where `kokoro` names no model. Its voices are
@@ -51,7 +35,6 @@ const OPENROUTER_DEFAULT_MODEL: &str = "hexgrad/kokoro-82m";
 pub fn default_model(backend: &str, url: Option<&str>) -> Option<&'static str> {
     match backend {
         "groq" => Some(GROQ_DEFAULT_MODEL),
-        "openai" => Some(OPENAI_DEFAULT_MODEL),
         "tts-sidecar" | "openai-compat" => Some(sidecar_default_model(url)),
         "deepgram" => Some(deepgram_aura::DEFAULT_MODEL),
         _ => None,
@@ -78,7 +61,6 @@ pub fn default_voice(
 ) -> Option<&'static str> {
     match backend {
         "groq" => Some(GROQ_DEFAULT_VOICE),
-        "openai" => Some(OPENAI_DEFAULT_VOICE),
         "tts-sidecar" | "openai-compat" => Some(sidecar_default_voice(url, model)),
         _ => None,
     }
@@ -336,9 +318,8 @@ fn streaming_wav_header(rate: u32, channels: u16) -> Vec<u8> {
 
 /// Build the configured TTS backend.
 ///
-/// `api_key` should already be resolved for the configured backend (see the
-/// daemon's `resolve_tts_api_key`). Cloud backends (`groq`, `openai`,
-/// `deepgram`) require a key; the `tts-sidecar` backend treats it as optional.
+/// Pass the key from [`crate::transcription::factory::resolve_tts_api_key`].
+/// Groq and Deepgram require a key. A sidecar can run without one.
 pub fn create_backend(
     config: &TtsConfig,
     api_key: Option<String>,
@@ -370,13 +351,7 @@ pub fn create_backend(
             voice_or(GROQ_DEFAULT_VOICE),
             config.response_format.clone(),
         ))),
-        "openai" => Ok(Box::new(openai_compat::OpenAiCompatTts::new(
-            OPENAI_SPEECH_URL.to_string(),
-            Some(require_key(api_key)?),
-            model_or(OPENAI_DEFAULT_MODEL),
-            voice_or(OPENAI_DEFAULT_VOICE),
-            config.response_format.clone(),
-        ))),
+        "openai" => Err(WhisrsError::Config(config.openai_retirement_message())),
         "tts-sidecar" | "openai-compat" => Ok(Box::new(sidecar_backend(config, api_key))),
         // `[tts] voice` is intentionally not passed here: Aura encodes the
         // voice in the model id (e.g. `aura-2-thalia-en`), so the model alone
@@ -386,7 +361,7 @@ pub fn create_backend(
             model_or(deepgram_aura::DEFAULT_MODEL),
         ))),
         other => Err(WhisrsError::Config(format!(
-            "Unknown TTS backend '{other}'. Valid options: groq, openai, tts-sidecar, deepgram"
+            "Unknown TTS backend '{other}'. Valid options: groq, tts-sidecar, deepgram"
         ))),
     }
 }
@@ -523,7 +498,6 @@ mod tests {
     fn create_backend_needs_a_key_for_cloud_backends_only() {
         for (backend, needs_key) in [
             ("groq", true),
-            ("openai", true),
             ("deepgram", true),
             // A sidecar builds with no key, under either name.
             ("tts-sidecar", false),
@@ -542,11 +516,17 @@ mod tests {
     }
 
     #[test]
-    fn create_unknown_backend_errors() {
-        // `Box<dyn TtsBackend>` isn't Debug, so match instead of unwrap_err().
-        match create_backend(&cfg("bogus"), Some("k".to_string())) {
-            Err(e) => assert!(e.to_string().contains("Unknown TTS backend")),
-            Ok(_) => panic!("expected an error for an unknown backend"),
+    fn unavailable_backends_explain_what_to_change() {
+        for (backend, expected) in [
+            ("bogus", "Unknown TTS backend"),
+            ("openai", "Switch to groq, deepgram or tts-sidecar"),
+        ] {
+            for key in [None, Some("k".to_string())] {
+                assert!(
+                    matches!(create_backend(&cfg(backend), key), Err(WhisrsError::Config(message)) if message.contains(expected)),
+                    "{backend} should say {expected}"
+                );
+            }
         }
     }
 

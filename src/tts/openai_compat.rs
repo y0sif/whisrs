@@ -1,11 +1,9 @@
 //! OpenAI-compatible text-to-speech backend.
 //!
 //! Speaks the OpenAI `/v1/audio/speech` request shape (`{model, voice, input,
-//! response_format}`) and returns the WAV body as a chunk stream; a raw PCM
+//! response_format}`) and returns the WAV body as a chunk stream. A raw PCM
 //! body (`response_format = "pcm"`, as OpenRouter sends) gets a WAV header put
-//! in front of it. Groq, OpenAI, OpenRouter and local servers (Kokoro,
-//! Supertonic, etc.) all expose this interface, so a single backend covers
-//! them by varying the base URL and whether an API key is sent.
+//! in front of it. Groq, OpenRouter and local servers share this interface.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -18,16 +16,14 @@ use super::{HttpAudioStream, TtsAudioStream, TtsBackend};
 /// OpenAI-compatible text-to-speech backend.
 pub struct OpenAiCompatTts {
     client: reqwest::Client,
-    /// Full speech endpoint URL (e.g. `https://api.openai.com/v1/audio/speech`).
+    /// Full speech endpoint URL.
     base_url: String,
-    /// Optional API key. When `None`, no `Authorization` header is sent —
-    /// local sidecars usually need no auth.
+    /// When unset, send no `Authorization` header.
     api_key: Option<String>,
     model: String,
     voice: String,
     response_format: String,
-    /// Send `"stream": true` in the request body. Only local sidecars get it:
-    /// OpenAI and Groq define no such field.
+    /// Ask the sidecar for a streamed response. Groq takes no such field.
     stream: bool,
 }
 
@@ -53,7 +49,7 @@ impl OpenAiCompatTts {
 
     /// Ask the server for a streamed (chunked) body with `"stream": true`.
     ///
-    /// For local OpenAI-compatible sidecars only: some (Pocket TTS wrappers)
+    /// For sidecars only. Some (Pocket TTS wrappers)
     /// default to buffering the whole clip, which delays playback until the
     /// entire text is synthesized.
     pub fn with_stream_flag(mut self) -> Self {
@@ -96,12 +92,12 @@ struct SpeechRequest<'a> {
     voice: &'a str,
     input: &'a str,
     response_format: &'a str,
-    /// Omitted entirely when false, so OpenAI/Groq never see the field.
+    /// Omitted entirely when false, so Groq never sees the field.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stream: bool,
 }
 
-/// An OpenAI-shaped error body, as OpenAI and OpenRouter send it.
+/// An OpenAI-shaped error body, as OpenRouter sends it.
 #[derive(Debug, Deserialize)]
 struct ErrorResponse {
     error: ErrorDetail,
@@ -174,28 +170,26 @@ mod tests {
 
     #[test]
     fn request_body_serializes_expected_shape() {
-        let backend = OpenAiCompatTts::new(
-            "https://api.openai.com/v1/audio/speech".to_string(),
-            Some("test-key".to_string()),
-            "tts-1".to_string(),
-            "alloy".to_string(),
+        let backend = crate::tts::groq::groq_backend(
+            "test-key".to_string(),
+            "canopylabs/orpheus-v1-english".to_string(),
+            "autumn".to_string(),
             "wav".to_string(),
         );
         let json = serde_json::to_value(backend.request_body("hello world")).unwrap();
-        assert_eq!(json["model"], "tts-1");
-        assert_eq!(json["voice"], "alloy");
+        assert_eq!(json["model"], "canopylabs/orpheus-v1-english");
+        assert_eq!(json["voice"], "autumn");
         assert_eq!(json["input"], "hello world");
         assert_eq!(json["response_format"], "wav");
     }
 
     #[test]
     fn stream_flag_is_omitted_unless_requested() {
-        // OpenAI and Groq define no `stream` field: it must not be sent at all.
-        let plain = OpenAiCompatTts::new(
-            "https://api.openai.com/v1/audio/speech".to_string(),
-            Some("test-key".to_string()),
-            "tts-1".to_string(),
-            "alloy".to_string(),
+        // Groq takes no `stream` field.
+        let plain = crate::tts::groq::groq_backend(
+            "test-key".to_string(),
+            "canopylabs/orpheus-v1-english".to_string(),
+            "autumn".to_string(),
             "wav".to_string(),
         );
         let json = serde_json::to_value(plain.request_body("hi")).unwrap();

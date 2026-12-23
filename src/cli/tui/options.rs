@@ -351,6 +351,7 @@ pub fn unset_text(path: &str, unset: &str, config: &Config) -> String {
     let (tts_backend, tts_url, tts_model) = tts_of(config);
     let recording = config.recording.clone().unwrap_or_default();
     let value = match path {
+        "tts.model" | "tts.voice" if tts_backend == "openai" => return "backend retired".into(),
         "tts.model" => whisrs::tts::default_model(tts_backend, tts_url).map(str::to_string),
         "tts.voice" => match whisrs::tts::default_voice(tts_backend, tts_url, tts_model) {
             Some(voice) => Some(voice.to_string()),
@@ -671,10 +672,14 @@ mod tests {
             model.unset.as_deref(),
             Some("backend default (canopylabs/orpheus-v1-english)")
         );
-        let openai = form("[tts]\nbackend = \"openai\"\n");
-        let voice = options(field("tts.voice"), "tts.voice", &openai, &lists);
-        assert!(values(&voice).contains(&"marin"));
-        assert_eq!(voice.unset.as_deref(), Some("backend default (alloy)"));
+        let retired = form("[tts]\nbackend = \"openai\"\n");
+        let backends = options(field("tts.backend"), "tts.backend", &retired, &lists);
+        assert!(backends.find("openai").is_none());
+        for path in ["tts.model", "tts.voice"] {
+            let row = options(field(path), path, &retired, &lists);
+            assert!(row.picks.is_empty(), "{path}");
+            assert_eq!(row.unset.as_deref(), Some("backend retired"), "{path}");
+        }
         let deepgram = form("[tts]\nbackend = \"deepgram\"\n");
         let voice = options(field("tts.voice"), "tts.voice", &deepgram, &lists);
         assert!(voice.picks.is_empty());

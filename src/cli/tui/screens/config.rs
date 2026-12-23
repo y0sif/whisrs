@@ -1611,6 +1611,18 @@ impl ConfigScreen {
     }
 
     fn field_key(&mut self, field: &'static Field, path: &str, action: Action) -> Outcome {
+        // A dedicated key follows the backend, even when inherited by a profile.
+        if path == "tts.backend"
+            && changes(&field.kind, action)
+            && self.form.config().tts.as_ref().is_some_and(|tts| {
+                tts.backend == "openai" && tts.api_key.as_deref().is_some_and(|key| !key.is_empty())
+            })
+        {
+            return Outcome::say(
+                Tone::Warn,
+                "Clear [tts] api_key in config.toml before switching speech providers",
+            );
+        }
         if self.profile.is_some() && path != MANAGE_LLAMA_SERVER {
             if changes(&field.kind, action) {
                 if let Some(why) = self.refusal(path) {
@@ -2856,6 +2868,7 @@ fn noted(screen: &ConfigScreen, field: &Field, path: &str, value: &str) -> Shown
             pick.refused.as_ref().map(|(short, _)| short.clone())
         }
         // An alias, or a value no list has.
+        None if path == "tts.backend" && value == "openai" => Some("retired".to_string()),
         None if matches!(path, "general.backend" | "recording.backend") => {
             schema::backend_refusal(value).map(|(short, _)| short.to_string())
         }
@@ -2951,10 +2964,12 @@ fn key_from(screen: &ConfigScreen, path: &str, env: &Env) -> KeyFrom {
                     let tts = config.tts.as_ref().map_or("groq", |t| t.backend.as_str());
                     let url = config.tts.as_ref().and_then(|t| t.url.as_deref());
                     match tts {
-                        "groq" | "openai" | "deepgram" => KeyFrom::Uses(tts.to_string()),
+                        "groq" | "deepgram" => KeyFrom::Uses(tts.to_string()),
                         // tts-sidecar sends this key alone, and OpenRouter
                         // refuses a request without one.
-                        _ if url.is_some_and(whisrs::config::catalog::is_openrouter) => {
+                        "tts-sidecar" | "openai-compat"
+                            if url.is_some_and(whisrs::config::catalog::is_openrouter) =>
+                        {
                             KeyFrom::NotSet {
                                 warn: config.tts.as_ref().is_some_and(|t| t.enabled),
                             }
@@ -5068,17 +5083,35 @@ mod tests {
         chord(&mut fixture.app, KeyCode::Home, KeyModifiers::NONE);
         press(&mut fixture.app, "\n");
         assert!(config(&fixture).tts.is_none());
-        // The voices follow the backend.
+        // The retired choice stays visible. Its key must not follow a switch.
+        let mut fixture = app("[tts]\nbackend = \"openai\"\napi_key = \"old\"\n");
+        open(&mut fixture, "Read aloud (TTS)");
+        assert!(shown_text(&fixture, "tts.backend").contains("openai"));
         to_row(&mut fixture, "backend");
-        press(&mut fixture.app, "l");
-        assert_eq!(config(&fixture).tts.as_ref().unwrap().backend, "openai");
+        for key in ["l", "x", "\n"] {
+            press(&mut fixture.app, key);
+            assert!(status(&fixture).text.contains("[tts] api_key"), "{key:?}");
+            assert_eq!(mode(&fixture), Mode::Browse, "{key:?}");
+            assert!(!fixture.app.config.form.is_dirty(), "{key:?}");
+        }
+        to_row(&mut fixture, "api_key");
+        press(&mut fixture.app, "x");
+        assert_eq!(shown_text(&fixture, "tts.api_key"), "not needed");
+        to_row(&mut fixture, "backend");
+        press(&mut fixture.app, "\n");
+        chord(&mut fixture.app, KeyCode::End, KeyModifiers::NONE);
+        press(&mut fixture.app, "\n");
+        assert_eq!(
+            config(&fixture).tts.as_ref().unwrap().backend,
+            "tts-sidecar"
+        );
         to_row(&mut fixture, "voice");
         press(&mut fixture.app, "\n");
-        type_text(&mut fixture.app, "marin");
+        type_text(&mut fixture.app, "af_bella");
         press(&mut fixture.app, "\n");
         assert_eq!(
             config(&fixture).tts.as_ref().unwrap().voice.as_deref(),
-            Some("marin")
+            Some("af_bella")
         );
     }
 
@@ -6081,6 +6114,15 @@ mod profile_tests {
             tag_of(on(&fixture), "local-whisper.model_path"),
             Some(base())
         );
+
+        let base = mockup_with("[tts]\napi_key = \"inherited\"\n");
+        let profiles = &[("voice", "[tts]\nbackend = \"openai\"\n")];
+        let mut f = entered(with_profiles(base, profiles, None), "voice");
+        section(&mut f, "Read aloud (TTS)");
+        to(&mut f, "tts.backend");
+        press(&mut f.app, "x");
+        assert!(said(&f).text.contains("config.toml"));
+        assert!(!on(&f).is_dirty());
 
         for (model, local, openai) in [
             ("", "gpt-4o-mini", "gpt-6-luna"),

@@ -1497,28 +1497,9 @@ fn enter_waits_for_a_complete_mode() {
     );
     press(&mut fixture.app, "\n");
 
-    // Read aloud: groq's key is there from the key step; openai's is not.
+    // The next read aloud backend after Groq needs its own key.
     assert_eq!(setup(&fixture).step, Step::ReadAloud);
     press(&mut fixture.app, "\nl");
-    assert_eq!(
-        setup(&fixture)
-            .editor
-            .form
-            .config()
-            .tts
-            .as_ref()
-            .unwrap()
-            .backend,
-        "openai"
-    );
-    if !Gate::Recording.built() {
-        refused(
-            &mut fixture,
-            Step::ReadAloud,
-            "read aloud needs a key for openai",
-        );
-    }
-    press(&mut fixture.app, "l");
     refused(
         &mut fixture,
         Step::ReadAloud,
@@ -1714,7 +1695,7 @@ fn t_says_a_sample_and_any_key_stops_it() {
     press(&mut fixture.app, "l");
     assert_eq!(setup(&fixture).sample, None);
     assert!(press(&mut fixture.app, "t").is_empty());
-    assert!(status(&fixture).starts_with("read aloud needs a key for openai"));
+    assert!(status(&fixture).starts_with("read aloud needs a key for deepgram"));
 }
 
 /// Leaving setup while the sample plays stops it.
@@ -1873,6 +1854,20 @@ fn a_mode_writes_the_provider_key_it_counts_on() {
         .asked()
         .iter()
         .any(|k| k.ends_with(".api_key") && k != "tts.api_key" && k != "groq.api_key"));
+
+    // OpenAI dictation has no matching read aloud backend.
+    for backend in ["openai", "openai-realtime"] {
+        let mut fixture = setup_on(None, &[("WHISRS_OPENAI_API_KEY", "sk_dictation")]);
+        answer(&mut fixture, "general.backend", backend);
+        press(&mut fixture.app, "\n\n\n\n\n\n");
+        skip_to(&mut fixture, Step::ReadAloud);
+        press(&mut fixture.app, "\n");
+        assert!(press(&mut fixture.app, "t").is_empty());
+        assert!(
+            status(&fixture).starts_with("read aloud needs a key for groq"),
+            "{backend}"
+        );
+    }
 }
 
 /// Recording on another provider's backend has that provider's key asked,
@@ -1906,8 +1901,8 @@ api_key = "gsk_llm_1234"
 
 [tts]
 enabled = true
-backend = "openai"
-api_key = "sk_tts_5678"
+backend = "deepgram"
+api_key = "dg_tts_5678"
 "#;
 
 /// Start fresh keeps each key with what says where it goes: the LLM key
@@ -1944,15 +1939,8 @@ fn start_fresh_keeps_each_key_with_where_it_goes() {
     press(&mut fixture.app, " groq\n");
     press(&mut fixture.app, "\n\n");
     assert_eq!(
-        setup(&fixture)
-            .editor
-            .form
-            .config()
-            .tts
-            .as_ref()
-            .unwrap()
-            .backend,
-        "openai"
+        text_at(&fixture, "tts.backend").as_deref(),
+        Some("deepgram")
     );
     press(&mut fixture.app, "\n");
     assert_eq!(setup(&fixture).step, Step::Jarvis);
@@ -1961,6 +1949,38 @@ fn start_fresh_keeps_each_key_with_where_it_goes() {
     assert_eq!(write(&mut fixture), Some(Effect::Checks));
     let text = std::fs::read_to_string(paths(fixture.dir.path()).config).unwrap();
     assert_eq!(text, keyed);
+
+    // A retired key stays in the file on skip, but cannot go to a replacement.
+    let legacy = keyed.replace(
+        "backend = \"deepgram\"",
+        "backend = \"openai\"\nmodel = \"tts-1\"\nvoice = \"alloy\"",
+    );
+    for skip in [true, false] {
+        let mut fixture = setup_on(Some(&legacy), &[]);
+        press(&mut fixture.app, "\n\n\n\n\n\n\n");
+        skip_to(&mut fixture, Step::ReadAloud);
+        press(&mut fixture.app, "\n");
+        assert_eq!(text_at(&fixture, "tts.backend").as_deref(), Some("openai"));
+        assert!(press(&mut fixture.app, "t").is_empty());
+        assert!(status(&fixture).contains("Pick groq, deepgram or tts-sidecar"));
+        if !skip {
+            press(&mut fixture.app, " groq\n");
+            assert_eq!(text_at(&fixture, "tts.api_key"), None);
+            press(&mut fixture.app, "\n");
+            assert_eq!(setup(&fixture).step, Step::Jarvis);
+        }
+        skip_modes(&mut fixture);
+        assert_eq!(write(&mut fixture), Some(Effect::Checks));
+        let text = std::fs::read_to_string(paths(fixture.dir.path()).config).unwrap();
+        if skip {
+            assert_eq!(text, legacy);
+        } else {
+            let written: whisrs::Config = toml::from_str(&text).unwrap();
+            let tts = written.tts.unwrap();
+            assert_eq!(tts.backend, "groq");
+            assert!(tts.api_key.is_none() && tts.model.is_none() && tts.voice.is_none());
+        }
+    }
 }
 
 /// A relative dir is taken from this terminal's folder and written out
@@ -2377,10 +2397,13 @@ fn openrouter_key_never_overwrites_an_answer() {
 
     let mut fixture = on_openrouter_modes();
     skip_to(&mut fixture, Step::ReadAloud);
-    answer(&mut fixture, "tts.backend", "openai");
+    answer(&mut fixture, "tts.backend", "deepgram");
     answer(&mut fixture, "tts.api_key", "sk-tts-own-2222");
     press(&mut fixture.app, "\n");
-    assert_eq!(text_at(&fixture, "tts.backend").as_deref(), Some("openai"));
+    assert_eq!(
+        text_at(&fixture, "tts.backend").as_deref(),
+        Some("deepgram")
+    );
     assert_eq!(
         text_at(&fixture, "tts.api_key").as_deref(),
         Some("sk-tts-own-2222")

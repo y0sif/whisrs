@@ -45,7 +45,6 @@ fn resolve_groq_api_key(config: &Config) -> Option<String> {
 /// per the configured `[tts] backend`, falling back to that provider's
 /// transcription key (env var or `config.toml`):
 /// - `groq`                       → Groq key (`[groq]` / `WHISRS_GROQ_API_KEY`)
-/// - `openai`                     → OpenAI key (`[openai]` / `WHISRS_OPENAI_API_KEY`)
 /// - `deepgram`                   → Deepgram key (`[deepgram]` / `WHISRS_DEEPGRAM_API_KEY`)
 /// - `tts-sidecar` / `openai-compat` → no key (local servers usually need none)
 pub fn resolve_tts_api_key(config: &Config) -> Option<String> {
@@ -54,9 +53,8 @@ pub fn resolve_tts_api_key(config: &Config) -> Option<String> {
             return Some(key.clone());
         }
         match tts.backend.as_str() {
-            "openai" => return resolve_openai_api_key(config),
             "deepgram" => return resolve_deepgram_api_key(config),
-            "tts-sidecar" | "openai-compat" => return None,
+            "tts-sidecar" | "openai-compat" | "openai" => return None,
             _ => {}
         }
     }
