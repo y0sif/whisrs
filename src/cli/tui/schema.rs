@@ -1096,6 +1096,8 @@ const TTS: &[Field] = &[
     ),
 ];
 
+pub const MANAGE_LLAMA_SERVER: &str = "general.manage_llama_server";
+
 const LLM: &[Field] = &[
     field(
         "llm.api_key",
@@ -1125,6 +1127,13 @@ const LLM: &[Field] = &[
             from: Source::List(catalog::LLM_URLS),
         },
         "The chat completions endpoint.",
+    ),
+    field(
+        MANAGE_LLAMA_SERVER,
+        "Manage llama-server automatically",
+        Kind::Bool,
+        "Global for base and all profiles. Start the user service for the llama.cpp preset \
+         and stop it for other endpoints. The preset turns this on unless you switch it off.",
     ),
     field(
         "llm.reasoning_effort",
@@ -1614,6 +1623,7 @@ mod tests {
                 tray: true,
                 overlay: true,
                 llm_post_process: true,
+                manage_llama_server: Some(true),
                 llm_instruction: "i".into(),
             },
             audio: AudioConfig {

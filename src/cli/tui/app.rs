@@ -80,7 +80,9 @@ pub struct SetupLoad {
 /// Read what setup opens on: an unreadable config is refused.
 pub fn setup_load(paths: &Paths) -> Result<SetupLoad, String> {
     let (disk, found) = config::load_for_setup(paths)?;
-    let answers = config::loaded_from(paths, Setup::defaults())?;
+    let mut defaults = Setup::defaults();
+    defaults.general.manage_llama_server = disk.form.config().general.manage_llama_server;
+    let answers = config::loaded_from(paths, defaults)?;
     Ok(SetupLoad {
         found,
         disk,
@@ -311,7 +313,7 @@ pub enum HelpFor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
     Unsaved(After),
-    /// Unsaved edits to profile mode's profile, by name.
+    /// Unsaved edits in profile mode, with the files they will change.
     UnsavedProfile(After, String),
     Help(HelpFor),
     /// Delete entry `index` of the current section's list.
@@ -509,11 +511,8 @@ impl App {
         });
     }
 
-    /// Whether profile mode holds unsaved edits.
-    fn profile_dirty(&self) -> bool {
-        self.profile_config
-            .as_ref()
-            .is_some_and(ConfigScreen::is_dirty)
+    fn unsaved_profile_files(&self) -> Option<String> {
+        self.profile_config.as_ref()?.unsaved_profile_files()
     }
 
     /// Whether answering the dialog up with `letter` ends in `$EDITOR`: the
@@ -1065,8 +1064,8 @@ impl App {
 
     /// Leave profile mode, back to Profiles; unsaved edits are asked about.
     fn leave_profile(&mut self) -> Option<Effect> {
-        if let Some(name) = self.profile_name().filter(|_| self.profile_dirty()) {
-            self.dialog = Some(Dialog::UnsavedProfile(After::Leave, name));
+        if let Some(files) = self.unsaved_profile_files() {
+            self.dialog = Some(Dialog::UnsavedProfile(After::Leave, files));
             return None;
         }
         self.close_profile();
@@ -1086,7 +1085,7 @@ impl App {
 
     /// Profile mode's `w`.
     fn save_profile(&mut self) -> Option<Effect> {
-        if !self.profile_dirty() {
+        if self.unsaved_profile_files().is_none() {
             self.status = Some(Notice::new(Tone::Muted, "no changes to save"));
             return match self.pending.take() {
                 Some(After::Quit) => Some(Effect::Quit),
@@ -1105,8 +1104,8 @@ impl App {
     /// first.
     fn profile_editor(&mut self) -> Option<Effect> {
         let name = self.profile_name()?;
-        if self.profile_dirty() {
-            self.dialog = Some(Dialog::UnsavedProfile(After::Editor, name));
+        if let Some(files) = self.unsaved_profile_files() {
+            self.dialog = Some(Dialog::UnsavedProfile(After::Editor, files));
             return None;
         }
         Some(Effect::EditProfile(name))
@@ -1124,7 +1123,14 @@ impl App {
                 return None;
             }
         };
-        let label = profile_files::label(&saved.name);
+        let label = self
+            .unsaved_profile_files()
+            .unwrap_or_else(|| profile_files::label(&saved.name));
+        let restart = saved.active || saved.base.is_some();
+        if let Some(base) = saved.base {
+            self.notices = base.notices.clone();
+            self.config.saved(*base);
+        }
         self.profile_notices = saved.load.loaded.notices.clone();
         self.profile_notices.extend(
             saved
@@ -1135,16 +1141,17 @@ impl App {
         if let Some(screen) = &mut self.profile_config {
             screen.reload_profile(saved.load);
         }
-        let said = if saved.active {
+        let said = if restart {
             format!("saved {label}, restarting the daemon")
         } else {
             format!("saved {label} (not active)")
         };
-        let restart = saved.active.then_some(Effect::Restart);
+        let restart = restart.then_some(Effect::Restart);
         let mut effects = vec![Effect::ReadProfiles];
         match self.pending.take() {
             Some(After::Editor) => {
                 self.status = Some(Notice::new(Tone::Ok, format!("saved {label}")));
+                effects.extend(restart);
                 effects.push(Effect::EditProfile(saved.name));
             }
             Some(After::Quit) => {
@@ -1857,13 +1864,13 @@ impl App {
                 self.pending = Some(after.clone());
                 self.save_profile()
             }
-            (Dialog::UnsavedProfile(after, name), Action::Type('d')) => {
+            (Dialog::UnsavedProfile(after, _), Action::Type('d')) => {
                 if let Some(screen) = &mut self.profile_config {
                     screen.discard();
                 }
                 match after {
                     After::Quit => Some(Effect::Quit),
-                    After::Editor => Some(Effect::EditProfile(name.clone())),
+                    After::Editor => self.profile_name().map(Effect::EditProfile),
                     _ => {
                         self.close_profile();
                         None
@@ -1961,11 +1968,9 @@ impl App {
             self.dialog = Some(Dialog::Unwritten { quit: true });
             return None;
         }
-        // Profile mode opens over a saved config.toml, and Config is not
-        // reached from it: the profile is the only one with edits.
-        if let Some(name) = self.profile_name() {
-            if self.screen() == Screen::Profile && self.profile_dirty() && !self.quitting {
-                self.dialog = Some(Dialog::UnsavedProfile(After::Quit, name));
+        if self.screen() == Screen::Profile && !self.quitting {
+            if let Some(files) = self.unsaved_profile_files() {
+                self.dialog = Some(Dialog::UnsavedProfile(After::Quit, files));
                 return None;
             }
         }
@@ -2328,14 +2333,17 @@ pub fn dialog_lines(dialog: &Dialog, ui: &Ui, width: usize) -> Vec<Line<'static>
             Line::default(),
             keys(&[("w", "save"), ("d", "discard"), ("esc", "stay")]),
         ],
-        Dialog::UnsavedProfile(_, name) => vec![
-            Line::from(format!(
-                "Unsaved changes to {}.",
-                profile_files::label(name)
-            )),
-            Line::default(),
-            keys(&[("w", "save"), ("d", "discard"), ("esc", "stay")]),
-        ],
+        Dialog::UnsavedProfile(_, files) => {
+            let text = format!("Unsaved changes to {files}.");
+            crate::tui::widgets::wrap(&text, question_width)
+                .into_iter()
+                .map(Line::from)
+                .chain([
+                    Line::default(),
+                    keys(&[("w", "save"), ("d", "discard"), ("esc", "stay")]),
+                ])
+                .collect()
+        }
         Dialog::DeleteProfile { name } => {
             let question = format!(
                 "Delete profile {name}? {} goes for good.",
@@ -2537,18 +2545,15 @@ pub fn dialog_lines(dialog: &Dialog, ui: &Ui, width: usize) -> Vec<Line<'static>
                     ("x", "take it out of the profile: config.toml's value"),
                     ("/", "filter the rows; esc clears it"),
                     ("tab", "the other pane"),
-                    (
-                        "w",
-                        "save the profile; restart the daemon if it is the active one",
-                    ),
+                    ("w", "save and restart for active profile or global changes"),
                     ("e", "edit the profile's file in $EDITOR"),
                     ("t", "test a key row, on this profile's config"),
                     ("esc", "back to Profiles, asking first about unsaved edits"),
                     ("q", "quit, asking first about unsaved edits"),
                     (
                         "",
-                        "An edit goes into the profile, even at config.toml's value. A row \
-                         tagged base only stays in config.toml.",
+                        "Edits go into the profile. Global rows write to config.toml. \
+                         Base only rows are read-only here.",
                     ),
                 ],
                 HelpFor::History => &[

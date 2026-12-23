@@ -181,18 +181,18 @@ instruction = "Translate the following text into German. Return only the transla
 
 ### A local model
 
-To keep the text on your machine, run llama.cpp's `llama-server` (a distro package or a
-llama.cpp release) with a model that handles both cleanup and command mode, thinking off, or
-each reply takes tens of seconds and post-processing falls back to the raw transcript:
+Run llama.cpp's `llama-server` locally with thinking off to avoid post-processing timeouts.
 
 ```sh
 llama-server -hf nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB:Q4_K_M --reasoning off -c 16384 --port 8080
 ```
 
-On a Vulkan build, add `--backend-sampling`, or replies come several times slower on the
-GPU. With less memory, use `-hf unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M`, which never
-reasons. Then, in `whisrs config`, pick "llama.cpp server on this machine" for `[llm] api_url`
-and the model from the list the server reports.
+On Vulkan, add `--backend-sampling` for faster replies. For less memory, use
+`-hf unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M`. In `whisrs config`, pick "llama.cpp
+server on this machine" for `[llm] api_url`, then choose a model from the server's list.
+
+The preset enables **Manage llama-server automatically** across [profiles](#profiles)
+unless you opted out. Turn it off for shared or manually run servers. Upgrades leave it unset.
 
 ### Generate text with no selection
 
@@ -443,25 +443,25 @@ one typed chunk at a time, so a pause inside a multi-word key can make it miss; 
 ## Profiles
 
 A profile in `~/.config/whisrs/profiles/<name>.toml` holds only what differs from `config.toml`.
-
-```toml
-# ~/.config/whisrs/profiles/offline.toml
-[general]
-backend = "local-whisper"
-```
+For example, set `backend = "local-whisper"` under `[general]` in `profiles/offline.toml`.
 
 Names use 1 to 32 of `a-z`, `0-9`, `-` and `_`, excluding `base`, `list` and `next`. Tables merge
 by key and lists replace the whole list. Profiles ignore every `api_key`, `[hotkeys]`,
-`[[llm_commands]]`, `[[agents]]`, `[profile_services]` and `[recording] dir` with a warning.
+`[[llm_commands]]`, `[[agents]]`, `[profile_services]`, `[general] manage_llama_server` and
+`[recording] dir` with a warning.
 
-List profiles with `whisrs profile` or switch with `whisrs profile offline`, `next`,
+List profiles with `whisrs profile`. Switch with `whisrs profile offline`, `next`,
 `[hotkeys] next_profile` or the tray menu. The daemon checks the profile and restarts unless busy.
 If the profile in `$XDG_STATE_HOME/whisrs/active-profile` fails to load, whisrsd uses `base`
 (`config.toml` alone). Run `whisrs status` in a terminal to see why.
 
-In `whisrs config`, open **Profile services** to assign a dedicated user service to a profile
-or `base` by its exact name. On startup, whisrsd starts the loaded profile's service if needed
-and stops the other listed services. If the start fails, they stay running.
+With `[general] manage_llama_server = true` in `config.toml`, whisrsd starts the existing
+llama-server user service for the local llama.cpp endpoint on port 8080 and stops it
+for other endpoints. Profiles using the same service keep it running.
+
+Explicit assignments in **Profile services** take priority. Assign a dedicated user service
+to a profile or `base` by exact name. On startup, whisrsd starts the loaded profile's service
+if needed and stops the other listed services. If the start fails, they stay running.
 
 | Manager | `[profile_services]` in `config.toml` | Disable separate login start (optional) |
 |---|---|---|

@@ -1330,12 +1330,28 @@ fn a_skipped_question_writes_none_of_the_mode() {
 fn skip_midway_puts_the_answers_back() {
     let mut fixture = on_the_modes();
     skip_to(&mut fixture, Step::Command);
-    press(&mut fixture.app, "\nl");
+    press(&mut fixture.app, "\nh");
     assert!(setup(&fixture).editor.form.config().llm.is_some());
     assert!(setup(&fixture).asked().contains(&"llm.api_url".to_string()));
+    assert!(setup(&fixture)
+        .asked()
+        .iter()
+        .any(|k| k == MANAGE_LLAMA_SERVER));
+    press(&mut fixture.app, "j ");
+    assert_eq!(focused(&fixture).as_deref(), Some(MANAGE_LLAMA_SERVER));
+    assert_eq!(
+        setup(&fixture)
+            .editor
+            .form
+            .config()
+            .general
+            .manage_llama_server,
+        Some(false)
+    );
     press(&mut fixture.app, "s");
     assert_eq!(setup(&fixture).step, Step::ReadAloud);
     assert!(setup(&fixture).editor.form.config().llm.is_none());
+    assert!(!setup(&fixture).editor.form.is_dirty_at(MANAGE_LLAMA_SERVER));
 
     // Read aloud: Set it up turns it on, on the dictation provider.
     press(&mut fixture.app, "\n");
@@ -1900,7 +1916,8 @@ api_key = "sk_tts_5678"
 /// modes change nothing in the file.
 #[test]
 fn start_fresh_keeps_each_key_with_where_it_goes() {
-    let mut fixture = setup_on(Some(KEYED), &[]);
+    let keyed = KEYED.replace("[general]", "[general]\nmanage_llama_server = false");
+    let mut fixture = setup_on(Some(&keyed), &[]);
     press(&mut fixture.app, "\n\n\n\n\n\n\n");
     skip_to(&mut fixture, Step::Command);
     press(&mut fixture.app, "\n");
@@ -1913,6 +1930,18 @@ fn start_fresh_keeps_each_key_with_where_it_goes() {
         "https://api.groq.com/openai/v1/chat/completions"
     );
     assert_eq!(llm.model, "llama-3.3-70b-versatile");
+    press(&mut fixture.app, " llama.cpp\n");
+    let answers = setup(&fixture);
+    assert_eq!(
+        text_at(&fixture, "llm.api_url").as_deref(),
+        Some(catalog::LLAMA_CPP_URL)
+    );
+    assert_eq!(
+        answers.editor.form.config().general.manage_llama_server,
+        Some(false)
+    );
+    assert!(!answers.asked().iter().any(|k| k == MANAGE_LLAMA_SERVER));
+    press(&mut fixture.app, " groq\n");
     press(&mut fixture.app, "\n\n");
     assert_eq!(
         setup(&fixture)
@@ -1931,7 +1960,7 @@ fn start_fresh_keeps_each_key_with_where_it_goes() {
     assert_eq!(setup(&fixture).changes().unwrap(), []);
     assert_eq!(write(&mut fixture), Some(Effect::Checks));
     let text = std::fs::read_to_string(paths(fixture.dir.path()).config).unwrap();
-    assert_eq!(text, KEYED);
+    assert_eq!(text, keyed);
 }
 
 /// A relative dir is taken from this terminal's folder and written out

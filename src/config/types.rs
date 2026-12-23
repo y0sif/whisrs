@@ -671,6 +671,11 @@ pub struct GeneralConfig {
     /// sensible; blank means "post-process nothing" (and is warned about).
     #[serde(default = "default_llm_instruction")]
     pub llm_instruction: String,
+    /// Let whisrsd manage the user service for the llama.cpp preset.
+    /// An unset choice leaves the service alone. A saved false opts out
+    /// even when selecting the preset again.
+    #[serde(default)]
+    pub manage_llama_server: Option<bool>,
 }
 
 impl Default for GeneralConfig {
@@ -691,6 +696,7 @@ impl Default for GeneralConfig {
             overlay: false,
             llm_post_process: false,
             llm_instruction: default_llm_instruction(),
+            manage_llama_server: None,
         }
     }
 }

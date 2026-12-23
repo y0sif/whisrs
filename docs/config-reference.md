@@ -25,6 +25,7 @@ Guide: [Batch and streaming backends](configuration.md#batch-and-streaming-backe
 | `remove_filler_words` | bool | `false` | `true`, `false` | Strip filler words (um, uh) from each dictation. Built-in list: English and Russian. |
 | `filler_words` | list | built-in list | strings | Your own filler words; other languages and auto need them. Empty uses the built-in list. |
 | `overlay` | bool | `false` | `true`, `false` | Show a small pill on screen while you dictate or hear text read aloud. Recordings show none. Needs the `overlay` build feature. |
+| `manage_llama_server` | bool | unset | `true`, `false` | Global for base and all profiles. Start the user service for the llama.cpp preset and stop it for other endpoints. The preset turns this on unless you switch it off. |
 | `llm_post_process` | bool | `false` | `true`, `false` | Run every dictation through the LLM with llm_instruction before it is typed. Batch backends only. |
 | `llm_instruction` | string | `Fix punctuation, capitalization and obvious transcription errors in the following text. Keep the wording and the meaning unchanged. Return only the corrected text, with no explanations and no quotes.` | text | What the LLM does with each dictation when post-processing is on. |
 

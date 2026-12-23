@@ -946,6 +946,9 @@ pub const LLM_REASONING_EFFORTS: &[Entry] = &[
     ("high", "the most reasoning, slowest"),
 ];
 
+/// The llama.cpp preset for `[llm] api_url`.
+pub const LLAMA_CPP_URL: &str = "http://127.0.0.1:8080/v1/chat/completions";
+
 /// `[llm] api_url`: chat completions endpoints that work.
 ///
 /// Sources: https://developers.openai.com/api/reference/resources/chat,
@@ -970,10 +973,7 @@ pub const LLM_URLS: &[Entry] = &[
         "http://localhost:11434/v1/chat/completions",
         "Ollama on this machine",
     ),
-    (
-        "http://127.0.0.1:8080/v1/chat/completions",
-        "llama.cpp server on this machine",
-    ),
+    (LLAMA_CPP_URL, "llama.cpp server on this machine"),
 ];
 
 /// `[llm] model` on OpenAI.

@@ -45,18 +45,19 @@ pub const NAME_MAX: usize = 32;
 /// profile can never drop the key that switches out of it; `[recording] dir`
 /// stays so every reader of the recordings folder finds the same one.
 /// Only the base config can grant control of a user service.
-pub const BASE_ONLY: [&str; 6] = [
+pub const BASE_ONLY: [&str; 7] = [
     "hotkeys",
     "llm_commands",
     "agents",
     "profile_services",
+    "general.manage_llama_server",
     "*.api_key",
     "recording.dir",
 ];
 
 /// Why a key in [`BASE_ONLY`] is ignored in a profile.
 pub const BASE_ONLY_NOTE: &str = "api keys, hotkeys, [[llm_commands]], [[agents]], \
-    [profile_services] and [recording] dir stay in config.toml";
+    [profile_services], [general] manage_llama_server and [recording] dir stay in config.toml";
 
 /// What `next` answers with no profile to switch to.
 pub const NO_PROFILES: &str =
@@ -1103,6 +1104,7 @@ max_duration_minutes = 90
     fn base_only_keys_are_dropped_with_a_warning_each() {
         let eff = eff(Some(
             "[hotkeys]\ntoggle = \"Super+P\"\n\
+             [general]\nmanage_llama_server = true\n\
              [groq]\napi_key = \"gsk_profile\"\nmodel = \"whisper-large-v3\"\n\
              [profile_services]\noffline = \"model.service\"\n\
              [recording]\ndir = \"/profile/recordings\"\nmax_duration_minutes = 30\n\
@@ -1114,6 +1116,7 @@ max_duration_minutes = 90
             eff.dropped,
             [
                 "agents",
+                "general.manage_llama_server",
                 "groq.api_key",
                 "hotkeys",
                 "llm_commands",
@@ -1121,12 +1124,13 @@ max_duration_minutes = 90
                 "recording.dir"
             ]
         );
-        assert_eq!(eff.warnings.len(), 6, "{:?}", eff.warnings);
+        assert_eq!(eff.warnings.len(), 7, "{:?}", eff.warnings);
         assert_eq!(
-            eff.warnings[1],
+            eff.warnings[2],
             format!("profiles/offline.toml: groq.api_key is ignored ({BASE_ONLY_NOTE})")
         );
         let config = &eff.config;
+        assert_eq!(config.general.manage_llama_server, None);
         assert!(config.profile_services.is_empty());
         assert_eq!(
             config.hotkeys.as_ref().unwrap().toggle.as_deref(),

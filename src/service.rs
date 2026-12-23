@@ -10,14 +10,14 @@
 //! [`restart_self`]: its service manager when it runs under its service, else
 //! a re-exec of its own binary.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use futures_util::{stream, StreamExt};
 
-use crate::config::profile;
+use crate::config::{profile, Config};
 
 /// systemd unit name, as installed under `~/.config/systemd/user`.
 pub const SYSTEMD_UNIT: &str = "whisrs.service";
@@ -89,30 +89,43 @@ impl ServiceManager {
     /// A failed start leaves the previous profile's service running.
     pub async fn apply_profile_services(
         self,
-        services: &BTreeMap<String, String>,
+        config: &Config,
         active: Option<&str>,
     ) -> Result<(), String> {
-        self.apply_services_with(services, active, user_command)
-            .await
+        self.apply_services_with(config, active, user_command).await
     }
 
     async fn apply_services_with(
         self,
-        services: &BTreeMap<String, String>,
+        config: &Config,
         active: Option<&str>,
         run: impl AsyncFn(&str, &[&str]) -> Result<String, String>,
     ) -> Result<(), String> {
-        let program = match self {
-            Self::Systemd => "systemctl",
-            Self::OpenRc => "rc-service",
+        let (program, llama) = match self {
+            Self::Systemd => ("systemctl", "llama-server.service"),
+            Self::OpenRc => ("rc-service", "llama-server"),
             Self::None => return Ok(()),
         };
-        if services.is_empty() {
-            return Ok(());
-        }
+        let services = &config.profile_services;
         profile::validate_services(services, self)?;
         let mut unused: BTreeSet<_> = services.values().cloned().collect();
-        if let Some(unit) = services.get(active.unwrap_or(profile::BASE)) {
+        let mut needed = services
+            .get(active.unwrap_or(profile::BASE))
+            .map(String::as_str);
+        // An explicit assignment wins for its own profile. Other profiles
+        // can still share that unit through their effective llama.cpp URL.
+        if config.general.manage_llama_server == Some(true) {
+            unused.insert(llama.to_string());
+            if needed.is_none()
+                && config
+                    .llm
+                    .as_ref()
+                    .is_some_and(|llm| crate::llm::is_llama_cpp_url(&llm.api_url))
+            {
+                needed = Some(llama);
+            }
+        }
+        if let Some(unit) = needed {
             // start leaves a running unit alone. Wait for success before
             // stopping anything the previous profile might still need.
             let args = if self == Self::OpenRc {
@@ -123,7 +136,7 @@ impl ServiceManager {
             run(program, &args)
                 .await
                 .map_err(|why| format!("cannot start {unit}: {why}"))?;
-            unused.remove(unit.as_str());
+            unused.remove(unit);
         }
         // A missing unit can reject a whole batch. OpenRC waits for each stop,
         // so let other stops proceed while one service shuts down.
@@ -559,6 +572,7 @@ mod tests {
 
     #[tokio::test]
     async fn services_follow_the_loaded_profile() {
+        use crate::config::catalog::LLAMA_CPP_URL;
         use std::cell::RefCell;
         use ServiceManager::{OpenRc, Systemd};
 
@@ -568,6 +582,7 @@ mod tests {
         let start_b = "systemctl start -- b.service";
         let rc_start = "rc-service --ifnotstarted b start";
         let rc_stop = "rc-service --ifstarted a stop";
+        let empty: Config = toml::from_str("").unwrap();
         for (manager, active, base, fail, expected) in [
             (
                 Systemd,
@@ -593,14 +608,16 @@ mod tests {
             (ServiceManager::None, Some("local"), a, false, vec![]),
         ] {
             let b = if manager == OpenRc { "b" } else { "b.service" };
-            let services = BTreeMap::from([
+            let mut config = empty.clone();
+            config.profile_services = [
                 ("base".into(), base.into()),
                 ("local".into(), b.into()),
                 ("shared".into(), b.into()),
-            ]);
+            ]
+            .into();
             let calls = RefCell::new(Vec::new());
             let result = manager
-                .apply_services_with(&services, active, async |program: &str, args: &[&str]| {
+                .apply_services_with(&config, active, async |program: &str, args: &[&str]| {
                     calls
                         .borrow_mut()
                         .push(format!("{program} {}", args.join(" ")));
@@ -620,6 +637,56 @@ mod tests {
             let case = format!("{manager:?} {active:?} base={base} fail={fail}");
             assert_eq!(calls.into_inner(), expected, "{case}");
             assert_eq!(result.is_err(), fail || base == "*.service", "{case}");
+        }
+
+        let start = "systemctl start -- llama-server.service";
+        let stop = "systemctl stop --no-block -- llama-server.service";
+        let rc_start = "rc-service --ifnotstarted llama-server start";
+        let rc_stop = "rc-service --ifstarted llama-server stop";
+        let local = "http://localhost:8080/v1/chat/completions/";
+        let ipv6 = "http://[::1]:8080/v1/chat/completions";
+        let cloud = "https://api.openai.com/v1/chat/completions";
+        let other = "http://127.0.0.1:11434/v1/chat/completions";
+        let models = "http://localhost:8080/v1/models";
+        let explicit = "p = 'llama-server.service'";
+        let shared = "q = 'llama-server.service'";
+        let on = "manage_llama_server = true";
+        let off = "manage_llama_server = false";
+        for (manager, setting, url, assignment, expected) in [
+            (Systemd, "", LLAMA_CPP_URL, "", vec![]),
+            (Systemd, off, local, "", vec![]),
+            (Systemd, on, LLAMA_CPP_URL, "", vec![start]),
+            (Systemd, on, local, "", vec![start]),
+            (Systemd, on, cloud, "", vec![stop]),
+            (Systemd, on, other, "", vec![stop]),
+            (Systemd, on, models, "", vec![stop]),
+            (Systemd, on, "", "", vec![stop]),
+            (Systemd, on, local, "p = 'b.service'", vec![start_b, stop]),
+            (Systemd, on, local, shared, vec![start]),
+            (Systemd, on, cloud, explicit, vec![start]),
+            (OpenRc, on, ipv6, "", vec![rc_start]),
+            (OpenRc, on, cloud, "", vec![rc_stop]),
+            (ServiceManager::None, on, local, "", vec![]),
+        ] {
+            let case = format!("{manager:?} {setting} {url} {assignment}");
+            let base = format!("[general]\n{setting}\n[profile_services]\n{assignment}");
+            let over = format!("[llm]\napi_url = '{url}'");
+            // A missing profile falls back to the base with no [llm].
+            let eff = profile::effective(&base, "p", (!url.is_empty()).then_some(&over))
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(eff.applied(), !url.is_empty(), "{case}: {:?}", eff.error);
+            let active = eff.applied().then_some("p");
+            let calls = RefCell::new(Vec::new());
+            manager
+                .apply_services_with(&eff.config, active, async |program: &str, args: &[&str]| {
+                    calls
+                        .borrow_mut()
+                        .push(format!("{program} {}", args.join(" ")));
+                    Ok(String::new())
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(calls.into_inner(), expected, "{case}");
         }
     }
 

@@ -2176,7 +2176,7 @@ mod tests {
         vec![
             Dialog::Unsaved(After::Quit),
             Dialog::Unsaved(After::Editor),
-            Dialog::UnsavedProfile(After::Leave, "offline".into()),
+            Dialog::UnsavedProfile(After::Leave, "profiles/offline.toml".into()),
             Dialog::Help(HelpFor::Rows),
             Dialog::DeleteEntry {
                 index: 0,

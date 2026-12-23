@@ -376,12 +376,14 @@ async fn main() -> Result<()> {
 
     // Only the daemon that owns the socket may change profile services.
     // A slow start must not hold up dictation or IPC.
-    if !context.config.profile_services.is_empty() {
+    if !context.config.profile_services.is_empty()
+        || context.config.general.manage_llama_server == Some(true)
+    {
         let ctx = Arc::clone(&context);
         let mut services = context.profile.services.lock().await;
         *services = Some(tokio::spawn(async move {
             if let Err(why) = whisrs::service::ServiceManager::detect()
-                .apply_profile_services(&ctx.config.profile_services, ctx.profile.active.as_deref())
+                .apply_profile_services(&ctx.config, ctx.profile.active.as_deref())
                 .await
             {
                 tracing::warn!("profile services: {why}");

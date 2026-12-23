@@ -210,20 +210,20 @@ or the active one), and
 .B e
 opens its file in the editor.
 .B l
-opens it in Config in profile mode: each row shows the value the profile
-makes over
-.IR config.toml ,
-tagged
+opens the profile in Config. Each row shows its effective value, tagged
 .BR profile ,
-.B base
+.BR base ,
+.B global
 or
-.BR "base only" ;
-an edit goes into the profile,
+.BR "base only" .
+Edits go into the profile except for the global llama-server toggle,
+which writes to
+.IR config.toml .
 .B x
-takes a key out of it, and
+takes a key out of the profile.
 .B w
-checks the merged config and writes only the profile's file, restarting the
-daemon when it is the active one. Base\-only rows, the vocabulary list and
+checks and saves the edits. Changes to the active profile or global settings
+restart the daemon. Base\-only rows, the vocabulary list and
 the Replacements section refuse edits there. While a profile is active, plain
 Config's header says
 .B base
@@ -491,6 +491,7 @@ says to try again. API keys,
 .BR [hotkeys] ,
 .BR [[llm_commands]] ,
 .BR [profile_services] ,
+.BR "[general] manage_llama_server" ,
 .B [[agents]]
 and
 .B [recording] dir
