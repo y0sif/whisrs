@@ -12,7 +12,7 @@
    │   groq api_key      WHISRS_GROQ_API_KEY (this shell)                 base only  │
    │   groq model        whisper-large-v3-turbo                                base  │
    │   openai api_key    not set                                          base only  │
-   │   openai model      gpt-4o-mini-transcribe                                base  │
+   │   openai model      gpt-transcribe                                        base  │
    │   openai languages  none                                                  base  │
    │   whisper model     /m/ggml-base.bin                                   profile  │
    │   segmentation      silence                                               base  │

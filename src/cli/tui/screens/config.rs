@@ -397,6 +397,8 @@ pub struct ProfileEdit {
     /// config.toml as loaded: what a row the profile does not set shows,
     /// and what `x` puts back.
     base: Form,
+    /// The base form also shows implicit models, which follow the profile URL.
+    base_sets_model: bool,
     /// The dotted paths its file sets, as loaded.
     set: BTreeSet<String>,
     /// Edited since: each is written at `w`, even at config.toml's value.
@@ -471,6 +473,7 @@ pub fn load_profile(paths: &Paths, name: &str) -> Result<ProfileLoad, String> {
             name: name.to_string(),
             original: text,
             base: base.form,
+            base_sets_model: form::lookup(&under, "llm.model").is_some(),
             set: merged.set,
             added: BTreeSet::new(),
             removed: BTreeSet::new(),
@@ -2102,6 +2105,7 @@ impl ConfigScreen {
         }
         let result = self.form.set(path, value);
         if result.is_ok() && path == "llm.api_url" {
+            self.refresh_profile_model();
             if self.form.value(path).and_then(Value::as_str) != Some(LLAMA_CPP_URL) {
                 self.clear_suggestion();
             } else if self.form.value(MANAGE_LLAMA_SERVER).is_none() {
@@ -2115,6 +2119,18 @@ impl ConfigScreen {
             }
         }
         self.apply(path, field, result)
+    }
+
+    /// A profile saves only edited paths. Show the model the merged URL
+    /// will select on reload without adding a model override.
+    fn refresh_profile_model(&mut self) {
+        if self
+            .profile
+            .as_ref()
+            .is_some_and(|edit| !edit.base_sets_model && !edit.sets("llm.model"))
+        {
+            self.form.reset("llm.model").expect("optional model");
+        }
     }
 
     pub(super) fn clear_suggestion(&mut self) {
@@ -2186,7 +2202,11 @@ impl ConfigScreen {
         if !edit.sets(path) {
             return Outcome::say(Tone::Muted, format!("{} does not set this", edit.name));
         }
-        let base = edit.base.value(path).cloned();
+        let base = if path == "llm.model" && !edit.base_sets_model {
+            None
+        } else {
+            edit.base.value(path).cloned()
+        };
         let changed = match self.form.set(path, base) {
             Ok(changed) => changed,
             Err(why) => return Outcome::say(Tone::Error, format!("{}: {why}", field.label)),
@@ -2201,6 +2221,7 @@ impl ConfigScreen {
             self.tests.remove(path);
         }
         if path == "llm.api_url" {
+            self.refresh_profile_model();
             self.clear_suggestion();
         }
         Outcome {
@@ -6060,6 +6081,31 @@ mod profile_tests {
             tag_of(on(&fixture), "local-whisper.model_path"),
             Some(base())
         );
+
+        for (model, local, openai) in [
+            ("", "gpt-4o-mini", "gpt-6-luna"),
+            ("model = \"mine\"", "mine", "mine"),
+        ] {
+            let base = mockup_with(&format!("[llm]\n{model}\n"));
+            let profiles = &[("chat", "[llm]\nmodel = \"picked\"\n")];
+            let mut f = entered(with_profiles(base, profiles, None), "chat");
+            section(&mut f, "LLM");
+            to(&mut f, "llm.api_url");
+            press(&mut f.app, "\n");
+            type_text(&mut f.app, "Ollama");
+            press(&mut f.app, "\n");
+            let shown = |f: &Fixture| on(f).form.effective("llm.model").cloned();
+            assert_eq!(shown(&f), Some(Value::from("picked")), "{model}");
+            to(&mut f, "llm.model");
+            press(&mut f.app, "x");
+            assert_eq!(shown(&f), Some(Value::from(local)), "{model}");
+            save(&mut f);
+            assert!(!file(&f, "chat").contains("model"), "{model}");
+            assert_eq!(shown(&f), Some(Value::from(local)), "{model}");
+            to(&mut f, "llm.api_url");
+            press(&mut f.app, "x");
+            assert_eq!(shown(&f), Some(Value::from(openai)), "{model}");
+        }
     }
 
     /// A merged config that does not validate is refused: nothing is
@@ -6191,12 +6237,17 @@ mod profile_tests {
             "saved profiles/offline.toml, restarting the daemon"
         );
 
-        let mut fixture = profile_mode("offline", None);
+        let mut fixture = entered(
+            with_profiles(mockup_with("[llm]\n"), PROFILES, None),
+            "offline",
+        );
         section(&mut fixture, "LLM");
         to(&mut fixture, "llm.api_url");
         press(&mut fixture.app, "\n");
         type_text(&mut fixture.app, "llama.cpp");
         press(&mut fixture.app, "\n");
+        let before_save = on(&fixture).form.effective("llm.model").cloned();
+        assert_eq!(before_save, Some(Value::from("gpt-4o-mini")));
         let path = fixture.app.paths.config.clone();
         let base = std::fs::read_to_string(&path).unwrap();
         let before = file(&fixture, "offline");
@@ -6211,6 +6262,11 @@ mod profile_tests {
         );
         let text = file(&fixture, "offline");
         assert!(text.contains(LLAMA_CPP_URL) && !text.contains("manage_llama_server"));
+        assert_eq!(
+            on(&fixture).form.effective("llm.model"),
+            before_save.as_ref()
+        );
+        assert!(!text.contains("model ="));
         let saved = std::fs::read_to_string(&path).unwrap();
         assert_eq!(saved.replace("manage_llama_server = true\n", ""), base);
         assert_eq!(

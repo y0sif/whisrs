@@ -813,7 +813,7 @@ backend = "openai"
 
 [llm]
 api_key = "sk_llm_key_9999"
-model = "gpt-6-luna"
+model = "gpt-4o-mini"
 
 [hotkeys]
 toggle = "Alt+D"
@@ -945,7 +945,7 @@ fn start_fresh_writes_only_the_asked_keys() {
         .is_some_and(|t| t.enabled && t.backend == "openai"));
     let llm = written.llm.expect("[llm] stays: its step was skipped");
     assert!(llm.api_key == "sk_llm_key_9999", "the LLM key stays");
-    assert_eq!(llm.model, "gpt-6-luna");
+    assert_eq!(llm.model, "gpt-4o-mini");
     assert_eq!(
         written.hotkeys.and_then(|h| h.toggle).as_deref(),
         Some("Alt+D")

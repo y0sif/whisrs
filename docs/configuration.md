@@ -27,7 +27,7 @@ toggle = "Super+Shift+W"  # example: start and stop dictation
 cancel = "Super+Shift+D"  # example
 
 [llm]                     # command mode, [[llm_commands]], post-processing
-api_key = "sk-..."        # example; the model defaults to gpt-4o-mini
+api_key = "sk-..."        # OpenAI key for gpt-6-luna
 
 [tts]
 enabled = true            # read-aloud is off by default; groq is its default backend

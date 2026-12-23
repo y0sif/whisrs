@@ -1,6 +1,5 @@
 
 
-
    ╭──────────────────────────────────────────────────────────────────────────────────╮
    │ whisrs ▁▃▅▃▁                                                    setup 11/12 · ○  │
    │                                                                                  │
@@ -28,6 +27,8 @@
    │   [overlay] theme                ember → carbon                                  │
    │   [input] backend                uinput → auto                                   │
    │                                                                                  │
+   │   ! [llm] model = "gpt-4o-mini" stops working on 2027-01-14. Switch to model     │
+   │     = "gpt-6-luna".                                                              │
    │   the file is kept as ~/config.toml.bak first; only the keys above change,       │
    │   and the rest of it, comments too, stays as it is                               │
    │                                                                                  │
@@ -35,6 +36,5 @@
    │   later                                                                          │
    ╰──────────────────────────────────────────────────────────────────────────────────╯
      enter write · backspace back · esc leave
-
 
 

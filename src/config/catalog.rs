@@ -370,11 +370,8 @@ pub const GROQ_MODELS: &[Entry] = &[
 /// realtime-only model is refused by the file endpoint, and recordings on
 /// `openai` send gpt-transcribe in its place.
 ///
-/// Source: https://developers.openai.com/api/docs/guides/speech-to-text,
-/// https://developers.openai.com/api/docs/guides/realtime-transcription and
-/// https://developers.openai.com/api/docs/deprecations (four models removed
-/// 2027-02-26, replaced by gpt-live-transcribe or gpt-transcribe), checked
-/// 2026-10-29.
+/// Source: https://developers.openai.com/api/docs/guides/transcription and
+/// https://developers.openai.com/api/docs/deprecations, checked 2026-12-23.
 pub const OPENAI_MODELS: &[Entry] = &[
     ("gpt-transcribe", "both backends, recommended for files"),
     ("gpt-live-transcribe", "openai-realtime only, low latency"),
@@ -382,9 +379,6 @@ pub const OPENAI_MODELS: &[Entry] = &[
         "gpt-realtime-whisper",
         "openai-realtime only, takes no prompt",
     ),
-    ("gpt-4o-transcribe", "both backends, removed 2027-02-26"),
-    ("gpt-4o-mini-transcribe", "openai, removed 2027-02-26"),
-    ("whisper-1", "openai, timestamps, removed 2027-02-26"),
 ];
 
 /// `[asr-sidecar] url`: a server of your own where it listens by default,
@@ -979,13 +973,12 @@ pub const LLM_URLS: &[Entry] = &[
 /// `[llm] model` on OpenAI.
 ///
 /// Source: https://developers.openai.com/api/docs/models and
-/// https://developers.openai.com/api/docs/deprecations, checked 2026-10-29.
+/// https://developers.openai.com/api/docs/deprecations, checked 2026-12-23.
 pub const OPENAI_CHAT_MODELS: &[Entry] = &[
-    ("gpt-6-luna", "most efficient, for high-volume tasks"),
+    ("gpt-6-luna", "for high-volume tasks"),
     ("gpt-6.1-terra", "fast, efficient, clear natural writing"),
     ("gpt-6.1-sol", "near-Astra performance at a lower cost"),
     ("gpt-5.4-mini", "GPT-5.4, faster, for high-volume work"),
-    ("gpt-4o-mini", "fast, affordable, removed 2027-01-14"),
 ];
 
 /// `[llm] model` on Groq.

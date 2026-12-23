@@ -10,7 +10,7 @@
    │   Hotkeys                 groq api_key      WHISRS_GROQ_API_KEY (this shell)     │
    │   Overlay                 groq model        whisper-large-v3-turbo               │
    │   Read aloud (TTS)        openai api_key    not set                              │
-   │   Agents                  openai model      gpt-4o-mini-transcribe               │
+   │   Agents                  openai model      gpt-transcribe                       │
    │   LLM                     openai languages  none                                 │
    │   LLM commands            whisper model     ~/.local/share/whisrs/models/ggml-…  │
    │   Recording               segmentation      silence                              │

@@ -12,7 +12,7 @@
    │   groq api_key      WHISRS_GROQ_API_KEY (this shell)                            │
    │   groq model        whisper-large-v3-turbo                                      │
    │   openai api_key    not set                                                     │
-   │   openai model      gpt-4o-mini-transcribe                                      │
+   │   openai model      gpt-transcribe                                              │
    │   openai languages  none                                                        │
    │   whisper model     ~/.local/share/whisrs/models/ggml-base.en.bin               │
    │   segmentation      silence                                                     │
