@@ -314,20 +314,20 @@ too, run with `--endpointing` to finalize each phrase at a pause. On GNOME, the 
 
 ## Read aloud
 
-`[tts] enabled = true` turns on `whisrs speak` (alias `read`), which reads the selected text
-aloud; press it again to stop. `whisrs speak --text "..."` reads the given text
-(`--text -` reads stdin), and agent replies are spoken the same way.
+`[tts] enabled = true` enables spoken agent replies and `whisrs speak` (alias `read`).
+Press once to read the selection and again to stop. `whisrs speak --text "..."` reads the
+given text, and `--text -` reads stdin.
 
 | `backend` | Default model and voice | Key |
 |---|---|---|
 | `groq` (default) | `canopylabs/orpheus-v1-english`, `autumn` | `[groq]` |
 | `deepgram` | `aura-2-thalia-en` (the voice is in the model) | `[deepgram]` |
 | `tts-sidecar` | `kokoro`, `af_heart` (a local server); on [OpenRouter](#openrouter), `hexgrad/kokoro-82m` | `[tts] api_key` only |
-| `openai` | `gpt-4o-mini-tts`, `alloy`; stops working on 2027-01-06 | `[openai]` |
 
-`[tts] api_key` wins over the backend's transcription key. `tts-sidecar` talks to any
-OpenAI-compatible `/v1/audio/speech` server, by default `http://127.0.0.1:8880/v1/audio/speech`
-(Kokoro-FastAPI). Audio cues and read-aloud play on the default output device.
+Before switching from `openai`, clear `model`, `voice` and `api_key` in `[tts]`.
+`[tts] api_key` overrides the backend's transcription key. `tts-sidecar` uses an OpenAI-compatible
+server, by default `http://127.0.0.1:8880/v1/audio/speech` (Kokoro-FastAPI).
+Audio cues and read-aloud play on the default output device.
 
 ### Read-aloud in Arabic
 

@@ -1074,7 +1074,7 @@ const TTS: &[Field] = &[
         "tts.api_key",
         "api_key",
         Kind::Secret,
-        "Unset, the backend's own key is used ([groq], [openai] or [deepgram]). tts-sidecar \
+        "Unset, the backend's own key is used ([groq] or [deepgram]). tts-sidecar \
          sends only this one, which OpenRouter needs.",
     ),
     field(

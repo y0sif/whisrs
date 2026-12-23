@@ -584,6 +584,7 @@ impl Setup {
                 rows.extend([f("llm.model"), f("llm.api_key"), hotkey("hotkeys.command")]);
                 rows
             }
+            Step::ReadAloud if self.tts_backend() == "openai" => vec![f("tts.backend")],
             Step::ReadAloud => {
                 let mut rows = vec![f("tts.backend"), f("tts.model"), f("tts.voice")];
                 if matches!(self.tts_backend().as_str(), "tts-sidecar" | "openai-compat") {
@@ -645,11 +646,11 @@ impl Setup {
         if self.tts_own_key() {
             return None;
         }
-        Some(match Provider::of_backend(&self.tts_backend())? {
-            Provider::Groq => "groq.api_key",
-            Provider::OpenAi => "openai.api_key",
-            Provider::Deepgram => "deepgram.api_key",
-        })
+        match self.tts_backend().as_str() {
+            "groq" => Some("groq.api_key"),
+            "deepgram" => Some("deepgram.api_key"),
+            _ => None,
+        }
     }
 
     fn tts_backend(&self) -> String {
@@ -1371,6 +1372,21 @@ impl Setup {
             .editor
             .form
             .set("tts.enabled", Some(Value::Boolean(true)));
+        // The old backend needs an explicit replacement. Its key and voice
+        // must not follow that choice. Skipping restores the whole section.
+        if self
+            .existing
+            .as_ref()
+            .and_then(|e| e.config.tts.as_ref())
+            .is_some_and(|t| t.backend == "openai")
+        {
+            let form = &mut self.editor.form;
+            let _ = form.set("tts.backend", Some(Value::from("openai")));
+            for path in ["tts.api_key", "tts.model", "tts.voice", "tts.url"] {
+                let _ = form.set(path, None);
+            }
+            return;
+        }
         if self.tts_own_key() {
             return;
         }
@@ -1397,7 +1413,6 @@ impl Setup {
         }
         let provider = match self.backend().as_str() {
             "groq" => Some("groq"),
-            "openai" | "openai-realtime" => Some("openai"),
             "deepgram" | "deepgram-streaming" => Some("deepgram"),
             _ => None,
         };
@@ -1596,6 +1611,11 @@ impl Setup {
             }),
             Step::ReadAloud => {
                 let backend = self.tts_backend();
+                if backend == "openai" {
+                    return Some(
+                        "OpenAI speech is unavailable. Pick groq, deepgram or tts-sidecar, or press s to skip".into(),
+                    );
+                }
                 let sidecar = matches!(backend.as_str(), "tts-sidecar" | "openai-compat");
                 (!sidecar && !self.tts_own_key() && !self.key_resolves(&backend)).then(|| {
                     format!(

@@ -278,7 +278,6 @@ pub const AGENT_CORNERS: &[Entry] = &[
 /// `[tts] backend`.
 pub const TTS_BACKENDS: &[Entry] = &[
     ("groq", "Orpheus on Groq"),
-    ("openai", "OpenAI speech, shuts down 2027-01-06"),
     ("deepgram", "Deepgram Aura-2"),
     (
         "tts-sidecar",
@@ -645,38 +644,11 @@ pub const GROQ_TTS_VOICES: &[Entry] = &[
     ("aisha", "Saudi Arabic, female"),
 ];
 
-/// `[tts] model` with `backend = "openai"`. All three go on 2027-01-06;
-/// OpenAI's replacement only speaks through the Realtime API, which whisrs
-/// does not use for speech.
-///
-/// Source: https://developers.openai.com/api/docs/guides/text-to-speech and
-/// https://developers.openai.com/api/docs/deprecations, checked 2026-10-29.
-pub const OPENAI_TTS_MODELS: &[Entry] = &[
-    ("gpt-4o-mini-tts", "every voice, removed 2027-01-06"),
-    ("tts-1", "low latency, removed 2027-01-06"),
-    ("tts-1-hd", "higher quality, removed 2027-01-06"),
-];
+#[deprecated(note = "OpenAI speech is retired. Use tts_models for the selected backend.")]
+pub const OPENAI_TTS_MODELS: &[Entry] = &[];
 
-/// `[tts] voice` with `backend = "openai"`.
-///
-/// Source: https://developers.openai.com/api/docs/guides/text-to-speech,
-/// checked 2026-10-29 (tts-1 and tts-1-hd lack ballad, verse, marin and
-/// cedar).
-pub const OPENAI_TTS_VOICES: &[Entry] = &[
-    ("alloy", "every model"),
-    ("ash", "every model"),
-    ("coral", "every model"),
-    ("echo", "every model"),
-    ("fable", "every model"),
-    ("nova", "every model"),
-    ("onyx", "every model"),
-    ("sage", "every model"),
-    ("shimmer", "every model"),
-    ("ballad", "gpt-4o-mini-tts only"),
-    ("verse", "gpt-4o-mini-tts only"),
-    ("marin", "gpt-4o-mini-tts only, best quality"),
-    ("cedar", "gpt-4o-mini-tts only, best quality"),
-];
+#[deprecated(note = "OpenAI speech is retired. Use tts_voices for the selected backend.")]
+pub const OPENAI_TTS_VOICES: &[Entry] = &[];
 
 /// `[tts] model` with `backend = "deepgram"`: Aura-2, the voice in the
 /// model id, so `[tts] voice` is not used.
@@ -898,7 +870,6 @@ pub const TTS_URLS: &[Entry] = &[
 pub fn tts_models(backend: &str, url: Option<&str>) -> &'static [Entry] {
     match backend {
         "groq" => GROQ_TTS_MODELS,
-        "openai" => OPENAI_TTS_MODELS,
         "deepgram" => DEEPGRAM_TTS_MODELS,
         "tts-sidecar" | "openai-compat" if url.is_some_and(is_openrouter) => OPENROUTER_TTS_MODELS,
         "tts-sidecar" | "openai-compat" => SIDECAR_TTS_MODELS,
@@ -912,7 +883,6 @@ pub fn tts_models(backend: &str, url: Option<&str>) -> &'static [Entry] {
 pub fn tts_voices(backend: &str, url: Option<&str>, model: Option<&str>) -> &'static [Entry] {
     match backend {
         "groq" => GROQ_TTS_VOICES,
-        "openai" => OPENAI_TTS_VOICES,
         "tts-sidecar" | "openai-compat" if url.is_some_and(is_openrouter) => {
             let model = model
                 .map(str::trim)
@@ -1565,8 +1535,6 @@ mod tests {
             OPENAI_MODELS,
             GROQ_TTS_MODELS,
             GROQ_TTS_VOICES,
-            OPENAI_TTS_MODELS,
-            OPENAI_TTS_VOICES,
             DEEPGRAM_TTS_MODELS,
             SIDECAR_TTS_MODELS,
             KOKORO_VOICES,

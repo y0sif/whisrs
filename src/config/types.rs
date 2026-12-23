@@ -1070,19 +1070,14 @@ pub struct OpenAiConfig {
     pub languages: Vec<String>,
 }
 
-/// Text-to-speech configuration for the read-selection-aloud feature.
-///
-/// Opt-in (`enabled` defaults to `false`). v1 uses the Groq TTS endpoint;
-/// when `api_key` is absent the daemon falls back to the `[groq]` api_key /
-/// `WHISRS_GROQ_API_KEY` env var (TTS runs on the same Groq account).
+/// Optional speech for read-aloud and agent replies.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TtsConfig {
     /// Whether read-selection-aloud is enabled.
     #[serde(default)]
     pub enabled: bool,
-    /// TTS backend: `"groq"` (default), `"openai"` (stops working on
-    /// 2027-01-06), `"tts-sidecar"` (alias `"openai-compat"`, for local
-    /// Kokoro/Supertonic servers), or `"deepgram"` (Aura-2).
+    /// Speech provider, `groq` (default), `deepgram` or `tts-sidecar`
+    /// (alias `openai-compat`).
     #[serde(default = "default_tts_backend")]
     pub backend: String,
     /// TTS model identifier (backend-specific). When omitted, each backend
@@ -1107,6 +1102,34 @@ pub struct TtsConfig {
     /// `/v1/audio/speech`). Ignored by other backends.
     #[serde(default)]
     pub url: Option<String>,
+}
+
+impl TtsConfig {
+    /// Warn when loading a legacy profile, and refuse only the speech request.
+    /// Name the settings the next provider would otherwise inherit.
+    pub(crate) fn openai_retirement_message(&self) -> String {
+        let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let keys: Vec<&str> = [
+            ("model", set(&self.model)),
+            ("voice", set(&self.voice)),
+            (
+                "api_key",
+                self.api_key.as_deref().is_some_and(|k| !k.is_empty()),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect();
+        let unset = match keys.as_slice() {
+            [] => String::new(),
+            [key] => format!(", unset [tts] {key}"),
+            [rest @ .., last] => format!(", unset [tts] {} and {last}", rest.join(", ")),
+        };
+        format!(
+            "[tts] backend = \"openai\" is no longer available. \
+             Switch to groq, deepgram or tts-sidecar{unset}."
+        )
+    }
 }
 
 impl Default for TtsConfig {
@@ -2854,7 +2877,15 @@ impl Config {
                 });
             }
         }
-        warnings.extend(self.openai_tts_shutdown_warnings());
+        if let Some(tts) = self
+            .tts
+            .as_ref()
+            .filter(|t| t.enabled && t.backend == "openai")
+        {
+            warnings.push(ConfigWarning {
+                message: tts.openai_retirement_message(),
+            });
+        }
 
         // Duplicate-binding detection across [hotkeys], llm_commands and
         // agents. The
@@ -3703,51 +3734,6 @@ impl Config {
                 "{ignored} ignored on OpenRouter ([asr-sidecar] url): none of its \
                  speech-to-text models takes a prompt or vocabulary. [replacements] still \
                  fixes words after transcription."
-            ),
-        }]
-    }
-
-    /// Load-time warning that `[tts] backend = "openai"` stops working on
-    /// 2027-01-06, when OpenAI shuts down its speech models. The backend
-    /// itself goes in a later release.
-    ///
-    /// Gated on `enabled`: with TTS off no backend is built (`tts_backend` in
-    /// `daemon/speak.rs` refuses, and agent replies go through it too), and
-    /// setup leaves stale sections behind, so warning a disabled one is noise.
-    /// A `model`, `voice` or `api_key` set for OpenAI would go to the new
-    /// backend as is (`tts::create_backend`, `resolve_tts_api_key`), so the
-    /// advice names the ones to unset, read as those two read them. Short
-    /// enough that the editor's three-line notice keeps all of it at 80
-    /// columns.
-    fn openai_tts_shutdown_warnings(&self) -> Vec<ConfigWarning> {
-        let Some(tts) = self
-            .tts
-            .as_ref()
-            .filter(|t| t.enabled && t.backend == "openai")
-        else {
-            return Vec::new();
-        };
-        let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
-        let keys: Vec<&str> = [
-            ("model", set(&tts.model)),
-            ("voice", set(&tts.voice)),
-            (
-                "api_key",
-                tts.api_key.as_deref().is_some_and(|k| !k.is_empty()),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(key, set)| set.then_some(key))
-        .collect();
-        let unset = match keys.as_slice() {
-            [] => String::new(),
-            [key] => format!(", unset [tts] {key}"),
-            [rest @ .., last] => format!(", unset [tts] {} and {last}", rest.join(", ")),
-        };
-        vec![ConfigWarning {
-            message: format!(
-                "[tts] backend = \"openai\" stops working on 2027-01-06, when OpenAI shuts down \
-                 its speech models. Switch to groq, deepgram or tts-sidecar{unset}."
             ),
         }]
     }
@@ -5662,11 +5648,11 @@ mod tests {
 
     /// The `[tts] backend = "openai"` shutdown warnings out of `validate()`
     /// or `validate_to_write()`.
-    fn openai_tts_shutdown_warnings_of(warnings: Vec<ConfigWarning>) -> Vec<String> {
+    fn openai_tts_retirement_warnings_of(warnings: Vec<ConfigWarning>) -> Vec<String> {
         warnings
             .into_iter()
             .map(|w| w.message)
-            .filter(|m| m.contains("stops working on 2027-01-06"))
+            .filter(|m| m.contains("[tts] backend = \"openai\" is no longer available"))
             .collect()
     }
 
@@ -5674,7 +5660,7 @@ mod tests {
     fn config_validate_warns_once_for_enabled_openai_tts() {
         let mut config = validatable_config("groq");
         config.tts = Some(toml::from_str("enabled = true\nbackend = \"openai\"").unwrap());
-        let warnings = openai_tts_shutdown_warnings_of(config.validate().unwrap());
+        let warnings = openai_tts_retirement_warnings_of(config.validate().unwrap());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].ends_with("Switch to groq, deepgram or tts-sidecar."),
@@ -5682,7 +5668,7 @@ mod tests {
         );
 
         // The editor's save path warns too: it does not depend on MissingKey.
-        let warnings = openai_tts_shutdown_warnings_of(config.validate_to_write().unwrap());
+        let warnings = openai_tts_retirement_warnings_of(config.validate_to_write().unwrap());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
@@ -5690,7 +5676,7 @@ mod tests {
     /// backend, so the advice names the ones set; a blank model or voice is
     /// unset, as `create_backend` reads it.
     #[test]
-    fn openai_tts_shutdown_warning_names_keys_to_unset() {
+    fn openai_tts_retirement_warning_names_keys_to_unset() {
         let mut config = validatable_config("groq");
         for (case, extra, tail) in [
             (
@@ -5712,7 +5698,7 @@ mod tests {
             config.tts = Some(
                 toml::from_str(&format!("enabled = true\nbackend = \"openai\"\n{extra}")).unwrap(),
             );
-            let warnings = openai_tts_shutdown_warnings_of(config.validate().unwrap());
+            let warnings = openai_tts_retirement_warnings_of(config.validate().unwrap());
             assert_eq!(warnings.len(), 1, "{case}: {warnings:?}");
             assert!(warnings[0].ends_with(tail), "{case}: {warnings:?}");
         }
@@ -5723,18 +5709,18 @@ mod tests {
         // With TTS off no backend is built, so a stale section stays quiet.
         let mut config = validatable_config("groq");
         config.tts = Some(toml::from_str("enabled = false\nbackend = \"openai\"").unwrap());
-        let warnings = openai_tts_shutdown_warnings_of(config.validate().unwrap());
+        let warnings = openai_tts_retirement_warnings_of(config.validate().unwrap());
         assert!(warnings.is_empty(), "{warnings:?}");
 
-        for backend in ["groq", "deepgram", "tts-sidecar"] {
+        for backend in ["groq", "deepgram", "tts-sidecar", "openai-compat"] {
             config.tts =
                 Some(toml::from_str(&format!("enabled = true\nbackend = \"{backend}\"")).unwrap());
-            let warnings = openai_tts_shutdown_warnings_of(config.validate().unwrap());
+            let warnings = openai_tts_retirement_warnings_of(config.validate().unwrap());
             assert!(warnings.is_empty(), "{backend}: {warnings:?}");
         }
 
         config.tts = None;
-        let warnings = openai_tts_shutdown_warnings_of(config.validate().unwrap());
+        let warnings = openai_tts_retirement_warnings_of(config.validate().unwrap());
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 

@@ -41,7 +41,7 @@ pub enum Provider {
 }
 
 impl Provider {
-    /// The provider a transcription or TTS backend name uses.
+    /// The provider a transcription backend name uses.
     pub fn of_backend(backend: &str) -> Option<Provider> {
         match backend {
             "groq" => Some(Provider::Groq),
@@ -273,8 +273,13 @@ pub fn check(
                     source: key.map_or(Source::None, |_| Source::Config),
                 };
             }
-            let Some(provider) = Provider::of_backend(backend) else {
-                return untested("a local TTS server needs no key");
+            let provider = match backend {
+                "groq" => Provider::Groq,
+                "deepgram" => Provider::Deepgram,
+                "tts-sidecar" | "openai-compat" => {
+                    return untested("a local TTS server needs no key")
+                }
+                _ => return untested("choose groq, deepgram or tts-sidecar for read aloud"),
             };
             match config
                 .tts
@@ -856,16 +861,20 @@ mod tests {
     #[test]
     fn tts_and_llm_keys() {
         let (base, asked) = serve(Meet::Status(200));
-        let c = config("[tts]\nbackend = \"openai\"\n[openai]\napi_key = \"sk_tts\"\n");
+        let c = config("[tts]\nbackend = \"deepgram\"\n[deepgram]\napi_key = \"dg_tts\"\n");
         let tested = check(&c, &Target::Tts, no_env, &endpoints(&base));
         assert!(tested.outcome.passed());
-        assert!(asked.recv().unwrap().line.starts_with("GET /v1/models "));
+        assert!(asked.recv().unwrap().line.starts_with("GET /v1/projects "));
 
-        let sidecar = config("[tts]\nbackend = \"tts-sidecar\"\n");
-        assert!(matches!(
-            check(&sidecar, &Target::Tts, no_env, &endpoints(&base)).outcome,
-            Outcome::NotTestable(_)
-        ));
+        for backend in ["tts-sidecar", "openai-compat", "openai"] {
+            let c = config(&format!(
+                "[tts]\nbackend = \"{backend}\"\napi_key = \"sk_tts\"\n"
+            ));
+            assert!(matches!(
+                check(&c, &Target::Tts, no_env, &endpoints(&base)).outcome,
+                Outcome::NotTestable(_)
+            ));
+        }
 
         let (base, asked) = serve(Meet::Status(401));
         let groq = config(
