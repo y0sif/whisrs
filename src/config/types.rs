@@ -87,7 +87,7 @@ pub struct Config {
     /// [`crate::replacements`]. Empty by default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub replacements: BTreeMap<String, String>,
-    /// Dedicated systemd user service for each named profile or `base`.
+    /// Exact systemd unit or OpenRC user service name for each profile or `base`.
     /// Only assignments in config.toml count, even on a profile switch.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profile_services: BTreeMap<String, String>,

@@ -1273,9 +1273,9 @@ const PROFILE_SERVICES: MapField = MapField {
     path: "profile_services",
     key_label: "profile",
     value_label: "service",
-    help: "Assign a dedicated systemd user service (e.g. llama-server.service) to a profile \
-           or base. On startup whisrsd starts the loaded profile's service and stops the \
-           others listed here.",
+    help: "Assign a dedicated user service to a profile or base. Use its exact name, \
+           e.g. llama-server.service on systemd or llama-server on OpenRC. On startup \
+           whisrsd starts the loaded profile's service and stops the others listed here.",
 };
 
 const RECORDING: &[Field] = &[

@@ -269,7 +269,7 @@ Guide: [Profiles](configuration.md#profiles).
 
 | Key | Type | Default | Values | Description |
 |---|---|---|---|---|
-| `"profile"` | string | none | service | Assign a dedicated systemd user service (e.g. llama-server.service) to a profile or base. On startup whisrsd starts the loaded profile's service and stops the others listed here. |
+| `"profile"` | string | none | service | Assign a dedicated user service to a profile or base. Use its exact name, e.g. llama-server.service on systemd or llama-server on OpenRC. On startup whisrsd starts the loaded profile's service and stops the others listed here. |
 
 ## [local-vosk]
 

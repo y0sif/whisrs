@@ -442,8 +442,7 @@ one typed chunk at a time, so a pause inside a multi-word key can make it miss; 
 
 ## Profiles
 
-A profile in `~/.config/whisrs/profiles/<name>.toml` holds only what differs from
-`config.toml`. For example, switch to a local model when offline.
+A profile in `~/.config/whisrs/profiles/<name>.toml` holds only what differs from `config.toml`.
 
 ```toml
 # ~/.config/whisrs/profiles/offline.toml
@@ -455,18 +454,19 @@ Names use 1 to 32 of `a-z`, `0-9`, `-` and `_`, excluding `base`, `list` and `ne
 by key and lists replace the whole list. Profiles ignore every `api_key`, `[hotkeys]`,
 `[[llm_commands]]`, `[[agents]]`, `[profile_services]` and `[recording] dir` with a warning.
 
-`whisrs profile` lists profiles. `whisrs profile offline` checks the profile and restarts
-the daemon unless busy. Switch with `next`, `[hotkeys] next_profile` or the tray's Profile
-menu. `base` uses `config.toml` alone.
+List profiles with `whisrs profile` or switch with `whisrs profile offline`, `next`,
+`[hotkeys] next_profile` or the tray menu. The daemon checks the profile and restarts unless busy.
+If the profile in `$XDG_STATE_HOME/whisrs/active-profile` fails to load, whisrsd uses `base`
+(`config.toml` alone). Run `whisrs status` in a terminal to see why.
 
-The daemon loads the name in `$XDG_STATE_HOME/whisrs/active-profile`, falling back to
-`base` if missing or broken. Run `whisrs status` in a terminal to see why a profile failed.
+In `whisrs config`, open **Profile services** to assign a dedicated user service to a profile
+or `base` by its exact name. On startup, whisrsd starts the loaded profile's service if needed
+and stops the other listed services. If the start fails, they stay running.
 
-Assign a dedicated systemd user service to a profile or `base` in **Profile services**
-in `whisrs config`, or set `offline = "llama-server.service"` under `[profile_services]` in
-`config.toml`. On startup, whisrsd starts the loaded profile's service if needed and stops
-the other listed services. If the start fails, they stay running. To prevent a separate
-login start, run `systemctl --user disable llama-server.service`.
+| Manager | `[profile_services]` in `config.toml` | Disable separate login start (optional) |
+|---|---|---|
+| systemd | `offline = "llama-server.service"` | `systemctl --user disable llama-server.service` |
+| OpenRC | `offline = "llama-server"` | `rc-update --user del llama-server default` |
 
 ## Hooks
 

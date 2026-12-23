@@ -35,6 +35,7 @@ use whisrs::config::vocabulary::{self, VocabularyBaseline};
 use whisrs::config::write::{self, ExistingConfig};
 
 use whisrs::overlay::palette::Palette;
+use whisrs::service::ServiceManager;
 
 use crate::tui::app::{App, Dialog};
 use crate::tui::complete;
@@ -280,7 +281,8 @@ pub fn save(screen: &ConfigScreen, paths: &Paths, overwrite: bool) -> Result<Sav
     }
     let config = screen.form.config();
     if screen.form.is_dirty_at("profile_services") {
-        profile::validate_services(&config.profile_services).map_err(SaveError::Failed)?;
+        profile::validate_services(&config.profile_services, ServiceManager::detect())
+            .map_err(SaveError::Failed)?;
     }
     write_out(config, &screen.vocabulary, paths, None)
 }

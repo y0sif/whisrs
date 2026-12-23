@@ -28,6 +28,7 @@ use super::types::{
     config_path, unknown_config_keys, unknown_config_keys_with_paths, unknown_keys_warning,
     with_position, Config,
 };
+use crate::service::{ServiceManager, OPENRC_SERVICE, SYSTEMD_UNIT};
 
 /// The base config's name: `config.toml` alone.
 pub const BASE: &str = "base";
@@ -96,18 +97,26 @@ pub fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Check the whole assignment table before starting or stopping any unit.
+/// Check the whole assignment table before starting or stopping any service.
 /// A bad entry could otherwise make a needed service look unused.
-pub fn validate_services(services: &BTreeMap<String, String>) -> Result<(), String> {
+pub fn validate_services(
+    services: &BTreeMap<String, String>,
+    manager: ServiceManager,
+) -> Result<(), String> {
     for (name, unit) in services {
         if name != BASE {
             check_name(name).map_err(|why| format!("[profile_services] {why}"))?;
         }
-        if unit == crate::service::SYSTEMD_UNIT {
+        if matches!(unit.as_str(), SYSTEMD_UNIT | OPENRC_SERVICE) {
             return Err(format!("[profile_services] {name} cannot manage {unit}"));
         }
-        let literal = unit.strip_suffix(".service").is_some_and(|stem| {
-            !stem.starts_with('-')
+        let (stem, example) = match manager {
+            ServiceManager::Systemd => (unit.strip_suffix(".service"), "llama-server.service"),
+            // OpenRC uses the init script name verbatim, including any dots.
+            ServiceManager::OpenRc | ServiceManager::None => (Some(unit.as_str()), "llama-server"),
+        };
+        let valid = stem.is_some_and(|stem| {
+            !matches!(unit.as_str(), "." | "..")
                 && stem.splitn(2, '@').all(|part| {
                     !part.is_empty()
                         && part.bytes().all(|b| {
@@ -115,9 +124,9 @@ pub fn validate_services(services: &BTreeMap<String, String>) -> Result<(), Stri
                         })
                 })
         });
-        if !literal || unit.len() > 255 {
+        if !valid || unit.starts_with('-') || unit.len() > 255 {
             return Err(format!(
-                "[profile_services] {name} needs a plain service name such as llama-server.service"
+                "[profile_services] {name} needs a plain service name such as {example}"
             ));
         }
     }
@@ -908,25 +917,44 @@ max_duration_minutes = 90
 
     #[test]
     fn service_assignments_require_a_profile_and_a_literal_user_service() {
-        for (name, unit, valid) in [
-            ("base", "local_llm-v2.1.service", true),
-            ("offline", "llama-server.service", true),
-            ("offline", "llama-server@small.service", true),
-            ("next", "llama-server.service", false),
-            ("bad name", "llama-server.service", false),
-            ("offline", "whisrs.service", false),
-            ("offline", ".service", false),
-            ("offline", "model.socket", false),
-            ("offline", "model@.service", false),
-            ("offline", "@small.service", false),
-            ("offline", "model@one@two.service", false),
-            ("offline", "-a.service", false),
-            ("offline", "*.service", false),
-            ("offline", "dir/model.service", false),
-            ("offline", &format!("{}.service", "x".repeat(248)), false),
+        use ServiceManager::{OpenRc, Systemd};
+
+        let too_long = format!("{}.service", "x".repeat(248));
+        for (manager, name, unit, valid) in [
+            (Systemd, "base", "local_llm-v2.1.service", true),
+            (Systemd, "offline", "llama-server.service", true),
+            (Systemd, "offline", "llama-server@small.service", true),
+            (Systemd, "next", "llama-server.service", false),
+            (Systemd, "bad name", "llama-server.service", false),
+            (Systemd, "offline", "whisrs.service", false),
+            (Systemd, "offline", ".service", false),
+            (Systemd, "offline", "model.socket", false),
+            (Systemd, "offline", "model@.service", false),
+            (Systemd, "offline", "@small.service", false),
+            (Systemd, "offline", "model@one@two.service", false),
+            (Systemd, "offline", "-a.service", false),
+            (Systemd, "offline", "*.service", false),
+            (Systemd, "offline", "dir/model.service", false),
+            (Systemd, "offline", &too_long, false),
+            (Systemd, "offline", "llama-server", false),
+            (OpenRc, "offline", "llama-server", true),
+            (OpenRc, "base", "llama-server.small", true),
+            (OpenRc, "offline", "llama-server.service", true),
+            (ServiceManager::None, "offline", "name@small.service", true),
+            (OpenRc, "offline", "whisrs", false),
+            (OpenRc, "offline", "whisrs.service", false),
+            (OpenRc, "offline", "-a", false),
+            (OpenRc, "offline", "dir/model", false),
+            (OpenRc, "offline", "*", false),
+            (OpenRc, "offline", ".", false),
+            (OpenRc, "offline", "..", false),
         ] {
             let map = BTreeMap::from([(name.to_string(), unit.to_string())]);
-            assert_eq!(validate_services(&map).is_ok(), valid, "{name}: {unit}");
+            assert_eq!(
+                validate_services(&map, manager).is_ok(),
+                valid,
+                "{manager:?} {name}: {unit}"
+            );
         }
     }
 
