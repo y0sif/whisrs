@@ -169,7 +169,6 @@ async fn toggle(
             };
 
             // For streaming backends: start the streaming pipeline immediately.
-            // Audio flows in real-time from microphone → API → text at cursor.
             if context.transcription_backend.supports_streaming() {
                 let audio_rx = match capture.take_receiver() {
                     Some(rx) => rx,
@@ -193,7 +192,7 @@ async fn toggle(
                 // Spawn a task to:
                 // 1. Run auto-stop detection + forward audio to transcription
                 // 2. Run transcription backend
-                // 3. Type text as it arrives
+                // 3. Deliver text live or once at stop
                 let params = StreamingPipelineParams {
                     audio_rx,
                     backend: Arc::clone(&context.transcription_backend),
@@ -217,6 +216,7 @@ async fn toggle(
                     audio_feedback_volume: context.config.general.audio_feedback_volume,
                     backend_name: context.config.general.backend.clone(),
                     keys: KeystrokeSettings::from_config(&context.config.input),
+                    paste: context.config.input.paste,
                     clipboard_fallback: context.config.input.clipboard_fallback,
                     clipboard_only: context.config.input.clipboard_only,
                     terminal_classes: context.config.input.terminal_classes.clone(),
@@ -342,11 +342,7 @@ async fn toggle(
                             tokio::task::spawn_blocking(move || drop(cap));
                         }
                         match task.await {
-                            // Never post-processed: the streaming pipeline
-                            // types partials as they arrive, so there is no
-                            // whole transcript to hand the LLM.
-                            // `Config::validate` warns when `llm_post_process`
-                            // is paired with a streaming backend.
+                            // Streaming skips the LLM rewrite, even in paste mode.
                             Ok(Ok(text)) => Ok(DictationOutcome::raw(text)),
                             Ok(Err(e)) => Err(e),
                             Err(e) => Err(anyhow::anyhow!("streaming task panicked: {e}")),

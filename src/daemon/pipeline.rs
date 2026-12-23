@@ -1,5 +1,5 @@
-//! The two transcription paths. [`run_streaming_pipeline`] types text while
-//! the user talks (a backend that `supports_streaming`); [`transcribe_batch_audio`]
+//! [`run_streaming_pipeline`] transcribes while the user talks, typing live
+//! or pasting at stop. [`transcribe_batch_audio`]
 //! sends one recorded buffer: batch dictation, command mode, `[[llm_commands]]`,
 //! agent voice turns and recovery retries, told apart by [`BatchOrigin`] and
 //! [`BatchOptions`]. A dictation feature belongs on both paths.
@@ -57,11 +57,9 @@ use crate::factory::get_model_for_backend;
 use crate::injection::{
     deliver_streaming_delta, fold_line_breaks_at_terminal, inject_text, is_terminal_window,
     notify_copied_for_held_modifier, sanitize_for_injection, Injection, KeystrokeSettings,
-    ModifierWaitTracker, StreamingDelivery,
+    StreamingDelivery, StreamingPaste, TypingProgress,
 };
 use crate::notify::{send_notification, truncate_preview};
-
-const TYPING_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Minimum recording duration accepted by the gate. Anything shorter is almost
 /// certainly an accidental hotkey tap.
@@ -103,6 +101,8 @@ pub(crate) struct StreamingPipelineParams {
     pub(crate) backend_name: String,
     /// `[input]` key delay, backend and modifier wait.
     pub(crate) keys: KeystrokeSettings,
+    /// `[input] paste`: deliver one transcript at stop.
+    pub(crate) paste: bool,
     /// `[input] clipboard_fallback`: leave the final transcript in the
     /// clipboard as a manual-fix fallback for silent injection failures.
     pub(crate) clipboard_fallback: bool,
@@ -138,8 +138,7 @@ async fn next_dictation_chunk(
     rx.recv().await
 }
 
-/// The streaming pipeline: reads audio in real-time, sends to API, types text.
-/// Also monitors for silence auto-stop.
+/// Stream audio, monitor for auto-stop and deliver the transcript.
 pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> Result<String> {
     let StreamingPipelineParams {
         mut audio_rx,
@@ -161,6 +160,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         audio_feedback_volume,
         backend_name,
         keys,
+        paste,
         clipboard_fallback,
         clipboard_only,
         terminal_classes,
@@ -190,6 +190,11 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     // it sends by this.
     let stream_text = backend.stream_text();
 
+    // A backend can close its sender before capture stops. In paste mode
+    // the last sender closing triggers delivery, so keep one until stop.
+    let paste = paste && !clipboard_only;
+    let until_stop = paste.then(|| text_tx.clone());
+
     // Spawn the transcription backend.
     let config_clone = config.clone();
     let backend_task = tokio::spawn(async move {
@@ -198,9 +203,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
             .await
     });
 
-    // Spawn a task that batches and types text as it arrives.
-    // We collect deltas for a short window to avoid creating a new virtual
-    // keyboard for every single word delta from the streaming API.
+    // Collect short batches for live typing or a single paste at stop.
     let wid = window_id.clone();
     let typing_cancel = Arc::clone(&cancel_flag);
     // Second handle on the same flag: `typing_cancel` is moved into the
@@ -210,10 +213,12 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     // Third handle: a delta waiting on a held modifier polls it, so
     // `whisrs cancel` ends that wait and discards the delta.
     let sink_cancel = Arc::clone(&cancel_flag);
-    // Time deltas spend waiting on a held modifier, kept out of the drain
-    // timeout below.
-    let modifier_waits = Arc::new(ModifierWaitTracker::default());
-    let sink_modifier_waits = Arc::clone(&modifier_waits);
+    let paste_state = paste.then(|| Arc::clone(&daemon_state));
+    // The drain timeout measures inactivity, excluding modifier waits.
+    let progress = Arc::new(TypingProgress::default());
+    let sink_progress = Arc::clone(&progress);
+    let paste_failed = Arc::new(AtomicBool::new(false));
+    let sink_failed = Arc::clone(&paste_failed);
     let typing_task = tokio::spawn(async move {
         // Focus the original window before the first batch (only once).
         // Sequenced by the batcher awaiting each sink call, so a plain
@@ -229,6 +234,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
             typing_cancel,
             filler_filter,
             replacer,
+            paste,
             move |text_to_type| {
                 let wid = wid.clone();
                 let tracker = Arc::clone(&window_tracker);
@@ -236,7 +242,9 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                 let at_terminal = Arc::clone(&at_terminal);
                 let terminal_classes = Arc::clone(&terminal_classes);
                 let cancel = Arc::clone(&sink_cancel);
-                let modifier_waits = Arc::clone(&sink_modifier_waits);
+                let paste_state = paste_state.clone();
+                let progress = Arc::clone(&sink_progress);
+                let failed = Arc::clone(&sink_failed);
                 async move {
                     // Under `clipboard_only` nothing is typed, so nothing is
                     // folded, as on the batch path.
@@ -275,19 +283,31 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                             text_to_type = folded;
                         }
 
-                        // Streaming deliberately bypasses `inject_text` / `[input]
-                        // paste`: partial deltas are typed as they arrive, and a
-                        // paste per delta would thrash the clipboard. A held
-                        // modifier pauses the delta before its next key, uncapped,
-                        // until it is released or the session is cancelled.
                         let delta = text_to_type.clone();
                         match tokio::task::spawn_blocking(move || {
+                            // Never block on daemon state while holding the keyboard.
+                            // Once the combo starts, a cancel cannot retract it.
+                            let try_release_cancel = || {
+                                let Some(state) = &paste_state else {
+                                    return false;
+                                };
+                                let Ok(mut ds) = state.try_lock() else {
+                                    return false;
+                                };
+                                ds.release_streaming_cancel(&cancel);
+                                true
+                            };
                             deliver_streaming_delta(
                                 &delta,
                                 move || at_terminal.for_paste(read_class),
                                 keys,
                                 &cancel,
-                                &modifier_waits,
+                                &progress,
+                                paste.then(|| StreamingPaste {
+                                    clipboard: Arc::from(xkb_type::default_clipboard()),
+                                    clipboard_fallback,
+                                    try_release_cancel: &try_release_cancel,
+                                }),
                             )
                             .map(|delivery| (delivery, delta))
                         })
@@ -297,12 +317,14 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                                 debug!("typed: {text:?}");
                             }
                             Ok(Ok((StreamingDelivery::Cancelled { typed }, _))) => {
-                                info!(
-                                    "cancelled while a modifier key was held; typed {typed} \
-                                     bytes of the delta, discarded the rest"
-                                );
+                                info!("cancelled delivery after {typed} bytes, discarded the rest");
                             }
-                            Ok(Err(e)) => warn!("failed to type text: {e:#}"),
+                            Ok(Err(e)) => {
+                                if paste {
+                                    failed.store(true, Ordering::SeqCst);
+                                }
+                                warn!("failed to deliver text: {e:#}");
+                            }
                             Err(e) => warn!("failed to join typing task: {e}"),
                         }
                     }
@@ -312,9 +334,10 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         )
         .await;
 
+        // Paste already handled fallback and the non-text clipboard guard.
         write_streaming_clipboard(
             &full_text,
-            clipboard_fallback,
+            clipboard_fallback && !paste,
             clipboard_only,
             clipboard_cancel.load(Ordering::SeqCst),
             Arc::from(xkb_type::default_clipboard()),
@@ -369,8 +392,9 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
             break;
         }
 
-        // Forward to backend.
-        if audio_tx.send(chunk).await.is_err() {
+        // If a backend exits early, a pending paste still needs the
+        // user's stop or auto-stop before it can reach the cursor.
+        if audio_tx.send(chunk).await.is_err() && !paste {
             break;
         }
     }
@@ -411,21 +435,21 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         }
     }
 
+    drop(until_stop);
+
     // Wait for the typing side to observe the closed text channel and drain
-    // any final batch. If that somehow gets stuck, abort it so the daemon can
-    // return to Idle instead of staying in Transcribing forever. A delta
-    // waiting on a held modifier is not stuck: that time does not
-    // count, and the budget restarts once the modifier is released. Only
-    // `whisrs cancel` ends such a wait early.
+    // any final batch. Each step renews the timeout, and a held modifier
+    // suspends it until release or `whisrs cancel`.
     debug!("waiting for typing task to finish");
     let mut typing_task = typing_task;
     let drain_start = std::time::Instant::now();
+    let timeout = keys.drain_timeout();
     let full_text = loop {
         // While a delta waits on a modifier there is no deadline yet: look
         // again one budget later.
-        let wake = modifier_waits
-            .drain_deadline(drain_start, TYPING_DRAIN_TIMEOUT)
-            .unwrap_or_else(|| std::time::Instant::now() + TYPING_DRAIN_TIMEOUT);
+        let wake = progress
+            .drain_deadline(drain_start, timeout)
+            .unwrap_or_else(|| std::time::Instant::now() + timeout);
         tokio::select! {
             result = &mut typing_task => {
                 break match result {
@@ -437,17 +461,20 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                 };
             }
             _ = tokio::time::sleep_until(wake.into()) => {
-                let expired = modifier_waits
-                    .drain_deadline(drain_start, TYPING_DRAIN_TIMEOUT)
+                let expired = progress
+                    .drain_deadline(drain_start, timeout)
                     .is_some_and(|deadline| deadline <= std::time::Instant::now());
                 if !expired {
-                    debug!("typing task is waiting for a held modifier key; still draining");
+                    debug!("typing advanced or is waiting on a modifier; still draining");
                     continue;
                 }
                 warn!(
-                    "typing task did not finish within {TYPING_DRAIN_TIMEOUT:?}; aborting to \
+                    "typing task made no progress for {timeout:?}; aborting to \
                      unblock daemon state"
                 );
+                // Aborting the async task cannot stop a blocking injection.
+                // Its next key check must also see the cancellation.
+                cancel_flag.store(true, Ordering::SeqCst);
                 typing_task.abort();
                 break match typing_task.await {
                     Ok(text) => text,
@@ -462,13 +489,8 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     };
 
     // `whisrs cancel` after stop: the session is discarded, like a
-    // cancel during recording. No history entry, no done cue. Every writer of
-    // the flag holds the daemon-state lock and first finds it in
-    // `streaming_cancel`, so reading it and clearing that slot under one
-    // lock decides the outcome for good: a cancel that lands later finds no
-    // flag and gets the plain "nothing to cancel" error instead of a
-    // "Dictation cancelled" toast followed by this session's history entry
-    // and done cue.
+    // cancel during recording. End any remaining cancel window here.
+    // Paste already ended it before the first key of the shortcut.
     let cancelled = {
         daemon_state
             .lock()
@@ -538,10 +560,13 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         // session language so it can't leak into the next recording.
         ds.session_language = None;
         state_tx.publish(&ds);
-        if audio_feedback && !cancelled {
+        let failed = paste_failed.load(Ordering::SeqCst);
+        if audio_feedback && !cancelled && !failed {
             feedback::play_done(audio_feedback_volume);
         }
-        if notify_state && !cancelled {
+        if failed && notify_error && !cancelled {
+            send_notification("whisrs", "Could not paste dictation");
+        } else if notify_state && !cancelled {
             let preview = truncate_preview(&full_text, 77);
             if !preview.is_empty() {
                 send_notification("whisrs", &format!("Done: {preview}"));
@@ -554,7 +579,8 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
 
 /// Batches streaming text deltas and hands them to `sink` (the key injector
 /// in production). This is the single choke point through which all streamed
-/// text reaches the cursor.
+/// text reaches the cursor. In paste mode only the final transcript goes
+/// to the sink, once the sender closes, unless the session was cancelled.
 ///
 /// Deltas arriving within 150ms of each other are coalesced into one batch so
 /// we don't create a new virtual keyboard per word delta. `stream_text` says
@@ -565,12 +591,9 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
 /// had whitespace at that boundary, so a word split across two batches stays
 /// whole.
 ///
-/// Each batch is sanitized ([`sanitize_for_injection`]) before it reaches the
-/// sink. The sink returns the text it handed on, which can differ from what
-/// it was given (line breaks folded at a terminal), and the batcher returns
-/// all of it accumulated: the transcript the clipboard copy and history get,
-/// so they hold exactly what was typed. Exits when the text channel closes or
-/// `cancel` is set.
+/// [`sanitize_for_injection`] cleans every batch. The sink returns the text
+/// it delivered, with line breaks folded at a terminal, so that clipboard
+/// copies and history hold exactly what was typed or pasted.
 ///
 /// The cancel flag is checked when a delta arrives and again right before a
 /// batch reaches the sink, so a cancelled recording never types the text the
@@ -583,7 +606,6 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
 /// deltas (`Fragments`, with a space the engine puts where one utterance
 /// follows another). `openai-compatible-realtime` follows its profile's
 /// `stream_text()`: `lemonade` forwards only completed utterances (`Phrases`),
-/// so this loop types phrase-sized chunks without any replacement semantics,
 /// and `llamacpp` forwards append deltas (`Fragments`).
 pub(crate) async fn run_typing_batcher<F, Fut>(
     mut text_rx: tokio::sync::mpsc::Receiver<String>,
@@ -591,6 +613,7 @@ pub(crate) async fn run_typing_batcher<F, Fut>(
     cancel: Arc<AtomicBool>,
     filler_filter: Option<FillerFilter>,
     replacer: Option<Replacer>,
+    paste: bool,
     mut sink: F,
 ) -> String
 where
@@ -673,10 +696,19 @@ where
             break;
         }
 
-        let handed_on = sink(text_to_type).await;
-        full_text.push_str(&handed_on);
+        if paste {
+            full_text.push_str(&text_to_type);
+        } else {
+            full_text.push_str(&sink(text_to_type).await);
+        }
     }
 
+    if paste && !full_text.is_empty() {
+        if cancel.load(Ordering::SeqCst) {
+            return String::new();
+        }
+        return sink(full_text).await;
+    }
     full_text
 }
 
@@ -1260,9 +1292,7 @@ pub(crate) struct DictationOutcome {
 }
 
 impl DictationOutcome {
-    /// Text that reached the cursor untouched by the LLM. Also what the
-    /// streaming path always produces: it types partials as they arrive and
-    /// never holds a whole transcript to post-process.
+    /// Text untouched by the LLM, including all streaming dictation.
     pub(crate) fn raw(text: String) -> Self {
         Self {
             text,
@@ -1426,10 +1456,8 @@ pub(crate) async fn process_recording_batch(
 
     // `[general] llm_post_process`: rewrite the finished transcript through
     // the shared `[llm]` backend before it reaches the cursor.
-    // Batch-only by design — the streaming pipeline types partials as they
-    // arrive and never holds a whole transcript, so this must NOT be wired
-    // into `run_streaming_pipeline`; the usual "wire it into both paths" rule
-    // is inverted here and `Config::validate` warns instead. The rewritten
+    // Batch only, even when streaming defers delivery until stop.
+    // `Config::validate` warns for streaming backends. The rewritten
     // text is what this function returns, so history records what was actually
     // typed, tagged by `history_backend_tag` with whether the LLM produced it.
     let outcome = apply_llm_post_process(text, context).await;
@@ -1882,7 +1910,7 @@ pub(crate) mod tests {
 
     /// Spawn `run_typing_batcher` for a phrase backend with a recording sink.
     fn spawn_test_batcher() -> TestBatcher {
-        spawn_test_batcher_with(StreamText::Phrases, str::to_string)
+        spawn_test_batcher_with(StreamText::Phrases, false, str::to_string)
     }
 
     /// [`spawn_test_batcher`] for a `stream_text` backend, with a sink that
@@ -1890,6 +1918,7 @@ pub(crate) mod tests {
     /// sink folds line breaks.
     fn spawn_test_batcher_with(
         stream_text: StreamText,
+        paste: bool,
         deliver: fn(&str) -> String,
     ) -> TestBatcher {
         let (text_tx, text_rx) = tokio::sync::mpsc::channel::<String>(64);
@@ -1903,6 +1932,7 @@ pub(crate) mod tests {
             Arc::clone(&cancel),
             None,
             None,
+            paste,
             move |text| {
                 let sink_log = Arc::clone(&sink_log);
                 async move {
@@ -1921,20 +1951,35 @@ pub(crate) mod tests {
     /// the sink changed (line breaks folded at a terminal) kept.
     #[tokio::test(start_paused = true)]
     async fn typing_batcher_returns_the_sanitized_text_the_sink_handed_on() {
-        let (text_tx, _cancel, typed, batcher) =
-            spawn_test_batcher_with(StreamText::Phrases, |text| {
-                crate::injection::fold_line_breaks_at_terminal(text, || true).into_owned()
-            });
-
-        text_tx.send("ls\u{1b}\r\nrm x".to_string()).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        // A batch of nothing but control characters never reaches the sink.
-        text_tx.send("\u{1b}\u{8}".to_string()).await.unwrap();
-        drop(text_tx);
-
-        let full_text = batcher.await.unwrap();
-        assert_eq!(*typed.lock().unwrap(), vec!["ls\nrm x".to_string()]);
-        assert_eq!(full_text, "ls rm x");
+        for (paste, cancel, want) in [
+            (false, false, &["ls\nrm x", " 我Codex"][..]),
+            (true, false, &["ls\nrm x 我Codex"][..]),
+            (true, true, &[][..]),
+        ] {
+            let case = format!("paste={paste}, cancel={cancel}");
+            let (tx, flag, typed, batcher) =
+                spawn_test_batcher_with(StreamText::Phrases, paste, |text| {
+                    fold_line_breaks_at_terminal(text, || true).into_owned()
+                });
+            for batch in ["ls\u{1b}\r\nrm x", "\u{1b}\u{8}", "我Codex"] {
+                tx.send(batch.into()).await.expect(&case);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert_eq!(
+                typed.lock().unwrap().is_empty(),
+                paste,
+                "{case}: before stop"
+            );
+            flag.store(cancel, Ordering::SeqCst);
+            drop(tx);
+            let full_text = batcher.await.expect(&case);
+            assert_eq!(*typed.lock().unwrap(), want, "{case}");
+            assert_eq!(
+                full_text,
+                if cancel { "" } else { "ls rm x 我Codex" },
+                "{case}"
+            );
+        }
     }
 
     /// Issue: `whisrs cancel` during a streaming recording still typed the
@@ -1997,6 +2042,7 @@ pub(crate) mod tests {
             Arc::new(AtomicBool::new(false)),
             None,
             replacer,
+            false,
             |text| async move { text },
         ));
         text_tx
@@ -2016,7 +2062,7 @@ pub(crate) mod tests {
         deltas: &[&str],
     ) -> (Vec<String>, String) {
         let (text_tx, _cancel, typed, batcher) =
-            spawn_test_batcher_with(stream_text, str::to_string);
+            spawn_test_batcher_with(stream_text, false, str::to_string);
         for delta in deltas {
             text_tx
                 .send(delta.to_string())
@@ -2085,6 +2131,7 @@ pub(crate) mod tests {
             Arc::new(AtomicBool::new(false)),
             filler_filter,
             None,
+            false,
             move |text| {
                 sink_log.lock().unwrap().push(text.clone());
                 async move { text }
@@ -2194,6 +2241,7 @@ pub(crate) mod tests {
             Arc::new(AtomicBool::new(false)),
             None,
             None,
+            false,
             move |text| {
                 let release = Arc::clone(&sink_release);
                 let sink_log = Arc::clone(&sink_log);
@@ -2476,6 +2524,7 @@ pub(crate) mod tests {
             audio_feedback_volume: 0.5,
             backend_name: "test".into(),
             keys: KeystrokeSettings::from_config(&config.input),
+            paste: false,
             clipboard_fallback: false,
             clipboard_only: true,
             terminal_classes: Vec::new(),
@@ -3272,9 +3321,7 @@ pub(crate) mod tests {
 
     /// A clipboard that records every `set_text`, so the tests below can
     /// assert the copy policy byte for byte, including that nothing is ever
-    /// written. The streaming path never reads the clipboard, so a read
-    /// panics: on a row that expects a write, a read before it leaves the
-    /// write out.
+    /// written. Copy-only and fallback copies never read the clipboard.
     #[derive(Default)]
     struct ClipboardLog {
         writes: StdMutex<Vec<String>>,

@@ -655,10 +655,8 @@ pub struct GeneralConfig {
     ///
     /// Unlike `[[llm_commands]]`, which does the same rewrite but needs a
     /// dedicated hotkey per entry, this is simply on for `whisrs toggle`.
-    /// Batch path only, and that is not an oversight: streaming
-    /// backends type partials at the cursor as they arrive, so there is never
-    /// a whole transcript to hand the LLM. [`Config::validate`] warns when
-    /// this is paired with one of them.
+    /// Batch dictation only. [`Config::validate`] warns on streaming backends,
+    /// even when [`InputConfig::paste`] delays delivery until the stop.
     #[serde(default)]
     pub llm_post_process: bool,
     /// Instruction applied to the transcript when [`Self::llm_post_process`]
@@ -850,10 +848,8 @@ pub struct InputConfig {
     /// text (all of it if nothing was typed yet) is copied to the clipboard
     /// instead, and a warning is logged. Text already typed stays put.
     ///
-    /// Streaming backends ignore this cap: before every key they wait for
-    /// the release however long it takes, later deltas queue behind it and
-    /// are typed in order, and nothing goes to the clipboard. `whisrs cancel`
-    /// ends the wait and discards the text not typed yet.
+    /// Streaming dictation waits without a cap before each typed key or the
+    /// final paste. `whisrs cancel` ends the wait and discards any unsent text.
     ///
     /// `0` means don't wait: if a modifier is held, the rest of the text goes
     /// straight to the clipboard; otherwise it is typed at once. When
@@ -881,16 +877,9 @@ pub struct InputConfig {
     /// the text through the clipboard, which is layout-independent and
     /// Unicode-complete, so it comes out verbatim.
     ///
-    /// Trade-offs: briefly replaces the clipboard (restored right after) and
-    /// the target app must support Ctrl+V. It covers batch (non-streaming)
-    /// dictation and command-mode output (`whisrs command` injects its LLM
-    /// result with a single injection call, so it honors this regardless of
-    /// the configured backend). The streaming *dictation* path is the
-    /// exception: streaming backends (including `local-transcribe`, and
-    /// `local-whisper` unless its `segmentation` is `"none"`) type
-    /// incrementally as text arrives and ignore this setting.
-    /// [`Config::validate`] warns when
-    /// this is set alongside one of those backends.
+    /// Briefly replaces the clipboard and requires a target that supports
+    /// paste. Streaming dictation collects the text and pastes it once when
+    /// recording stops. With this off, it types as text arrives.
     #[serde(default)]
     pub paste: bool,
     /// Leave the injected text in the system clipboard as a manual-fix
@@ -2690,35 +2679,6 @@ impl Config {
         warnings.extend(self.openrouter_prompt_warnings());
         warnings.extend(self.openai_languages_warnings(backend));
 
-        // Streaming backends (including local-transcribe, and local-whisper
-        // unless its `segmentation` is "none") type dictated text
-        // incrementally as it arrives and never go through the
-        // paste-injection path, so `[input] paste` does not apply to
-        // dictation with them. Command mode is unaffected whatever backend
-        // transcribed the instruction: the instruction is never injected, and
-        // the LLM result goes out in a single injection call through the same
-        // wrapper the batch dictation path uses.
-        //
-        // The "switch to" list must stay limited to backends that actually
-        // transcribe: `local-vosk` and `local-parakeet` parse as valid config
-        // but their `transcribe()` bails with "not yet implemented", so
-        // recommending them would trade a no-op flag for broken dictation.
-        // Keep them out of every recommendation here until they are real.
-        if self.input.paste && self.dictation_streams(backend) {
-            warnings.push(ConfigWarning {
-                message: format!(
-                    "[input] paste = true does not apply to dictation with backend = \
-                     \"{backend}\": streaming backends (deepgram-streaming, openai-realtime, \
-                     openai-compatible-realtime, local-whisper, local-transcribe) type text \
-                     incrementally as it arrives and never use the paste path. Command mode output is injected in \
-                     one shot, so it still uses paste where that mode is configured. Switch to \
-                     a non-streaming backend (deepgram, groq, openai, asr-sidecar) to use \
-                     paste injection for dictation too.{}",
-                    Self::local_whisper_batch_hint(backend)
-                ),
-            });
-        }
-
         // `[input] clipboard_only` is the terminal form of copy-to-clipboard:
         // nothing is ever injected, so both of the injection-shaping keys
         // below are accepted and then ignored. A key that parses fine and
@@ -2767,27 +2727,14 @@ impl Config {
                 });
             }
 
-            // Same backend list as the `[input] paste` warning above — both
-            // the matched set and the recommended replacements, and for the
-            // same reasons (see the note there on the unimplemented stubs).
-            // With these, dictation never reaches the batch path, so there is
-            // never a whole transcript to post-process. local-whisper and
-            // local-transcribe belong here even though their `transcribe()` is
-            // a real batch path (which is why the llm_commands warning below
-            // excludes them) — dictation with them streams (local-whisper's
-            // unless `segmentation = "none"`). Unlike
-            // llm_commands there is no degraded mode: the flag does nothing
-            // at all.
+            // Streaming skips the batch rewrite even if delivery waits for
+            // the stop. Only suggest batch backends that can transcribe.
             if self.dictation_streams(backend) {
                 warnings.push(ConfigWarning {
                     message: format!(
                         "[general] llm_post_process = true does not apply to dictation with \
-                         backend = \"{backend}\": streaming backends (deepgram-streaming, \
-                         openai-realtime, openai-compatible-realtime, local-whisper, \
-                         local-transcribe) type text incrementally as it arrives, so there is \
-                         never a whole transcript to post-process. Nothing runs — dictation is \
-                         typed unmodified. Switch to a non-streaming backend (deepgram, groq, \
-                         openai, asr-sidecar) to post-process dictation, or use an \
+                         backend = \"{backend}\". Streaming skips the rewrite. Switch to \
+                         a batch backend (deepgram, groq, openai, asr-sidecar) or use an \
                          [[llm_commands]] hotkey, which works whatever the backend.{}",
                         Self::local_whisper_batch_hint(backend)
                     ),
@@ -3471,7 +3418,7 @@ impl Config {
     }
 
     /// Whether dictation with `backend` takes the streaming path, which
-    /// ignores `[input] paste` and `[general] llm_post_process`.
+    /// ignores `[general] llm_post_process`.
     ///
     /// local-whisper streams unless `[local-whisper] segmentation = "none"`;
     /// a missing section means the default, `"silence"`, which streams.
@@ -3490,10 +3437,7 @@ impl Config {
         }
     }
 
-    /// Extra sentence for the streaming-dictation warnings when the user is
-    /// already on local-whisper: `segmentation = "none"` fixes it without leaving the
-    /// backend. Empty for every other backend, so no warning ever points a
-    /// user *towards* local-whisper (see `assert_no_stub_backend_advice`).
+    /// Only suggest disabling segmentation to users already on local-whisper.
     fn local_whisper_batch_hint(backend: &str) -> &'static str {
         match backend {
             "local-whisper" | "local" => {
@@ -4576,58 +4520,26 @@ mod tests {
     }
 
     #[test]
-    fn config_validate_paste_with_non_streaming_backend_no_warning() {
-        let mut config = keyed_groq_config();
-        config.input.paste = true;
-        let warnings = config.validate().unwrap();
-        assert!(
-            warnings.iter().all(|w| !w.message.contains("paste")),
-            "groq is not a streaming backend; paste should not warn: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn config_validate_paste_with_streaming_backend_warns() {
+    fn config_validate_accepts_paste_for_batch_and_streaming_dictation() {
         for backend in [
+            "groq",
             "deepgram-streaming",
             "openai-realtime",
+            "openai-compatible-realtime",
             "local-whisper",
             "local-transcribe",
         ] {
-            let mut config = bare_config(backend);
+            let mut config = validatable_config(backend);
             config.input.paste = true;
-            config.deepgram = Some(DeepgramConfig {
-                api_key: "test-key".to_string(),
-                model: default_deepgram_model(),
-                ..Default::default()
-            });
-            config.openai = Some(OpenAiConfig {
-                api_key: "test-key".to_string(),
-                model: default_openai_model(),
-                languages: Vec::new(),
-            });
-            let warnings = config.validate().unwrap();
-            let warning = warnings
-                .iter()
-                .find(|w| w.message.contains("[input] paste = true"))
-                .unwrap_or_else(|| {
-                    panic!(
-                        "backend {backend} streams and ignores paste for dictation; \
-                         expected a warning, got: {warnings:?}"
-                    )
-                });
+            let warnings = config
+                .validate()
+                .unwrap_or_else(|e| panic!("{backend}: {e}"));
             assert!(
-                warning.message.contains("does not apply to dictation"),
-                "the warning must scope itself to dictation, not claim paste is a global \
-                 no-op: {}",
-                warning.message
+                warnings
+                    .iter()
+                    .all(|w| !w.message.contains("[input] paste")),
+                "{backend}: {warnings:?}"
             );
-            assert!(
-                warning.message.contains("Command mode"),
-                "the warning must say command mode still pastes: {}",
-                warning.message
-            );
-            assert_no_stub_backend_advice(&warning.message);
         }
     }
 
@@ -4662,7 +4574,6 @@ mod tests {
                 None,
             ),
         ] {
-            // Groq does not stream, so no paste warning of its own.
             let mut config = keyed_groq_config();
             config.input = input;
             let warnings = config.validate().unwrap();
@@ -4689,12 +4600,8 @@ mod tests {
     ///
     /// Every recommendation in this file opens with an imperative verb, and
     /// the set is small enough to enumerate: "Switch ...", "Use ...", "Trim
-    /// ...". The split exists because a backend name in a warning means two
-    /// different things — `[input] paste` and `[general] llm_post_process`
-    /// both *describe* local-whisper as one of the streaming backends that
-    /// ignore the key, in the same message whose closing sentence recommends
-    /// something else entirely — and only the recommending half is what
-    /// [`assert_no_stub_backend_advice`] may police.
+    /// ...". A warning can describe a backend without recommending it.
+    /// Only the advice is checked by [`assert_no_stub_backend_advice`].
     ///
     /// A new recommendation opening with a verb not listed here does not slip
     /// through silently: the caller asserts it found at least one sentence, so
@@ -4786,11 +4693,8 @@ mod tests {
     /// business naming `local-whisper` at all: they are about `[general]
     /// prompt` and `[general] vocabulary` on backends that drop them, and
     /// local-whisper is neither the subject nor an admissible destination.
-    /// The two warnings that legitimately do name it — `[input] paste` and
-    /// `[general] llm_post_process`, which *describe* it as one of the
-    /// streaming backends that ignore the key, the second even interpolating
-    /// `backend = "local-whisper"` into its own text — are not built here,
-    /// and keep the looser helper.
+    /// The `[general] llm_post_process` warning can name local-whisper
+    /// when it is the selected backend, so it keeps the looser helper.
     fn assert_inert_prompt_advice_is_reachable(message: &str) {
         assert_no_stub_backend_advice(message);
         assert!(
@@ -6745,10 +6649,7 @@ mod tests {
                         .contains("[general] llm_post_process = true does not apply")
                 })
                 .unwrap_or_else(|| {
-                    panic!(
-                        "backend {backend} streams dictation, so there is no whole transcript \
-                         to post-process; expected a warning, got: {warnings:?}"
-                    )
+                    panic!("expected a post-processing warning for {backend}, got: {warnings:?}")
                 });
             assert!(
                 warning
@@ -6758,7 +6659,7 @@ mod tests {
                 warning.message
             );
             assert!(
-                warning.message.contains("Nothing runs"),
+                warning.message.contains("skips the rewrite"),
                 "the warning must say the flag does nothing, not that it degrades: {}",
                 warning.message
             );
@@ -6791,7 +6692,7 @@ mod tests {
     #[test]
     fn config_validate_local_whisper_no_segmentation_takes_batch_path() {
         // segmentation = "none" makes local-whisper dictation non-streaming,
-        // so neither batch-only key is inert and neither warning may fire.
+        // so post-processing is available.
         for segmentation in ["none", " None "] {
             let mut config = validatable_config("local-whisper");
             config.general.llm_post_process = true;
@@ -6836,28 +6737,25 @@ mod tests {
     }
 
     #[test]
-    fn config_validate_local_whisper_streaming_warnings_point_at_no_segmentation() {
-        // On local-whisper the warnings name the in-backend fix; on every
-        // other backend they must not mention it.
+    fn config_validate_local_whisper_post_process_warning_points_at_no_segmentation() {
         for (backend, expect_hint) in [("local-whisper", true), ("openai-realtime", false)] {
             let mut config = validatable_config(backend);
             config.general.llm_post_process = true;
             config.input.paste = true;
 
-            let warnings = config.validate().unwrap();
-            let streaming: Vec<_> = warnings
+            let warnings = config
+                .validate()
+                .unwrap_or_else(|e| panic!("{backend}: {e}"));
+            let warning = warnings
                 .iter()
-                .filter(|w| w.message.contains("does not apply"))
-                .collect();
-            assert_eq!(streaming.len(), 2, "{backend}: {warnings:?}");
-            for warning in streaming {
-                assert_eq!(
-                    warning.message.contains("segmentation = \"none\""),
-                    expect_hint,
-                    "{backend}: {}",
-                    warning.message
-                );
-            }
+                .find(|w| w.message.contains("llm_post_process = true does not apply"))
+                .unwrap_or_else(|| panic!("{backend}: {warnings:?}"));
+            assert_eq!(
+                warning.message.contains("segmentation = \"none\""),
+                expect_hint,
+                "{backend}: {}",
+                warning.message
+            );
         }
     }
 
@@ -6908,8 +6806,7 @@ mod tests {
     #[test]
     fn config_validate_no_streaming_warning_for_batch_backend_llm_commands() {
         // local-whisper and local-transcribe are deliberately absent from the
-        // streaming list here (unlike the paste warning): their transcribe()
-        // is a real batch path.
+        // streaming list here because their transcribe() supports batch.
         for backend in ["groq", "local-whisper", "local-transcribe"] {
             let mut config = validatable_config(backend);
             config

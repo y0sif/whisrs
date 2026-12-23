@@ -123,7 +123,7 @@ Guide: [Terminal detection](configuration.md#terminal-detection).
 | `backend` | string | `auto` | `auto`, `uinput`, `wayland-vk`, `xtest` | How text is typed. |
 | `key_delay_ms` | integer (ms) | `2` | 0 to 1000 | The pause between keys. Raise it if a terminal app drops characters. |
 | `modifier_wait_ms` | integer (ms) | `10000` | 0 to 600000; `0` = no wait | How long to wait for held Super, Alt, Ctrl or Shift before each key; if one is still held, the rest goes to the clipboard. At 0 (no wait), it goes there at once. |
-| `paste` | bool | `false` | `true`, `false` | Paste with Ctrl+V instead of typing (batch backends, command mode and LLM commands). |
+| `paste` | bool | `false` | `true`, `false` | Paste dictation and command results with Ctrl+V. Streaming dictation pastes once when you stop. |
 | `clipboard_fallback` | bool | `false` | `true`, `false` | Also leave the text in the clipboard, to paste if typing went wrong. |
 | `clipboard_only` | bool | `false` | `true`, `false` | Only copy the text to the clipboard, never type it. |
 | `xtest_spare_keycodes` | bool | `false` | `true`, `false` | With the xtest backend, type characters the active layout lacks on a spare key instead of pasting them. |
