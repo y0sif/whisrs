@@ -610,6 +610,7 @@ mod tests {
             agents: Vec::new(),
             agent_overlay: None,
             replacements: Default::default(),
+            profile_services: Default::default(),
             recording: None,
             overlay: None,
             tts: None,

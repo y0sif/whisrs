@@ -562,6 +562,18 @@ pub fn is_local_url(url: &str) -> bool {
     local_server(url).is_some()
 }
 
+/// The llama.cpp preset, including alternate loopback names.
+pub(crate) fn is_llama_cpp_url(url: &str) -> bool {
+    let url = url.trim();
+    let url = url.strip_suffix('/').unwrap_or(url);
+    local_server(url).is_some_and(|server| {
+        server.ends_with(":8080")
+            && url
+                .strip_suffix("/v1/chat/completions")
+                .is_some_and(|base| base.eq_ignore_ascii_case(&format!("http://{server}")))
+    })
+}
+
 /// The `host:port` of `url` when it is a server on this machine
 /// ([`is_local_url`]).
 fn local_server(url: &str) -> Option<String> {

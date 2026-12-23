@@ -15,8 +15,8 @@
 //!
 //! On a profile ([`load_profile`], profile mode) the rows show the config
 //! the profile makes over config.toml, each tagged with whose value it is;
-//! an edit goes into the profile, `x` takes a key out of it, and `w` writes
-//! only the profile's file ([`save_profile`]).
+//! `x` takes a key out of it. [`save_profile`] writes profile edits there
+//! and the global llama-server toggle to config.toml.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -26,6 +26,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use toml::Value;
+use whisrs::config::catalog::LLAMA_CPP_URL;
 use whisrs::config::keys::{self, KeySummary};
 use whisrs::config::profile;
 use whisrs::config::setup::key_test::{
@@ -35,6 +36,7 @@ use whisrs::config::vocabulary::{self, VocabularyBaseline};
 use whisrs::config::write::{self, ExistingConfig};
 
 use whisrs::overlay::palette::Palette;
+use whisrs::service::ServiceManager;
 
 use crate::tui::app::{App, Dialog};
 use crate::tui::complete;
@@ -42,7 +44,8 @@ use crate::tui::form::{self, Form};
 use crate::tui::keys::{Action, Mode};
 use crate::tui::options::{self, Listed, Listing, Lists};
 use crate::tui::schema::{
-    self, Body, Check, Entries, Field, Kind, ListKind, Section, Steps, SECTIONS,
+    self, Body, Check, Entries, Field, Kind, ListKind, Section, Steps, MANAGE_LLAMA_SERVER,
+    SECTIONS,
 };
 use crate::tui::theme::Rgb;
 use crate::tui::widgets::frame::{self, Header};
@@ -278,7 +281,12 @@ pub fn save(screen: &ConfigScreen, paths: &Paths, overwrite: bool) -> Result<Sav
             return Err(SaveError::Changed(file));
         }
     }
-    write_out(screen.form.config(), &screen.vocabulary, paths, None)
+    let config = screen.form.config();
+    if screen.form.is_dirty_at("profile_services") {
+        profile::validate_services(&config.profile_services, ServiceManager::detect())
+            .map_err(SaveError::Failed)?;
+    }
+    write_out(config, &screen.vocabulary, paths, None)
 }
 
 /// Write `keys` (dotted) of `answers` onto config.toml as it is on disk now,
@@ -384,6 +392,8 @@ const VOCABULARY: &str = "general.vocabulary";
 /// config.toml as loaded.
 pub struct ProfileEdit {
     pub name: String,
+    /// A save spanning both files must start with both as loaded.
+    original: String,
     /// config.toml as loaded: what a row the profile does not set shows,
     /// and what `x` puts back.
     base: Form,
@@ -459,6 +469,7 @@ pub fn load_profile(paths: &Paths, name: &str) -> Result<ProfileLoad, String> {
         },
         edit: ProfileEdit {
             name: name.to_string(),
+            original: text,
             base: base.form,
             set: merged.set,
             added: BTreeSet::new(),
@@ -479,6 +490,8 @@ fn read_base(paths: &Paths) -> Result<String, String> {
 /// What a profile's save did.
 pub struct ProfileSaved {
     pub name: String,
+    /// A change to the global toggle also refreshed config.toml.
+    pub base: Option<Box<Loaded>>,
     /// The state file names it: the daemon runs on it once restarted.
     pub active: bool,
     pub warnings: Vec<String>,
@@ -498,11 +511,17 @@ pub fn save_profile(screen: &ConfigScreen, paths: &Paths) -> Result<ProfileSaved
         .ok_or_else(|| "not a profile".to_string())?;
     let profiles = paths.profile_paths();
     let label = edit.label();
+    let global = screen.form.is_dirty_at(MANAGE_LLAMA_SERVER);
     let text = match std::fs::read_to_string(profiles.profile(&edit.name)) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) if !global && e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("cannot read {label}: {e}")),
     };
+    if global && (text != edit.original || screen.disk.config != OnDisk::read(paths).config) {
+        return Err(format!(
+            "config.toml or {label} changed on disk. Reopen the profile."
+        ));
+    }
     let mut doc: toml_edit::DocumentMut = text
         .parse()
         .map_err(|_| format!("{label} is not valid TOML any more: e opens it to fix it, then w"))?;
@@ -517,14 +536,48 @@ pub fn save_profile(screen: &ConfigScreen, paths: &Paths) -> Result<ProfileSaved
             None => remove_leaf(&mut doc, path),
         }
     }
-    let written = doc.to_string();
+    let written = if edit.added.is_empty() && edit.removed.is_empty() {
+        text.clone()
+    } else {
+        doc.to_string()
+    };
     let warnings = check_profile(&read_base(paths)?, &edit.name, &written)?;
     if written != text {
         profile::write_profile(&profiles, &edit.name, &written)
             .map_err(|e| format!("cannot write {label}: {e}"))?;
     }
+    // Leave the global permission untouched if the profile failed to save.
+    // If the base write fails, undo only our own profile write.
+    let base = if global {
+        match save_keys(screen, &[MANAGE_LLAMA_SERVER.into()], false, paths, false) {
+            Ok(saved) => Some(Box::new(saved.loaded)),
+            Err(error) => {
+                let why = match error {
+                    SaveError::Changed(file) => {
+                        format!("{file} changed on disk. Reopen the profile.")
+                    }
+                    SaveError::Failed(why) => why,
+                    SaveError::Reread(why) => {
+                        return Err(format!("saved but cannot reload: {why}"))
+                    }
+                };
+                if written != text {
+                    let current = std::fs::read_to_string(profiles.profile(&edit.name));
+                    if current.as_deref().ok() != Some(written.as_str())
+                        || profile::write_profile(&profiles, &edit.name, &text).is_err()
+                    {
+                        return Err(format!("{why}. Could not restore {label}"));
+                    }
+                }
+                return Err(why);
+            }
+        }
+    } else {
+        None
+    };
     Ok(ProfileSaved {
         name: edit.name.clone(),
+        base,
         active: profile::read_active(&profiles.state) == Ok(Some(edit.name.clone())),
         warnings,
         load: load_profile(paths, &edit.name)?,
@@ -830,6 +883,8 @@ pub struct ConfigScreen {
     pub spin: usize,
     /// Profile mode: the profile edited, over config.toml.
     pub profile: Option<ProfileEdit>,
+    /// The preset turned management on. Leave it unset if we step past the preset.
+    suggested_management: bool,
     /// On base, the active profile and the paths it sets: its rows say it
     /// overrides them.
     pub overrides: Option<(String, BTreeSet<String>)>,
@@ -860,6 +915,18 @@ impl ConfigScreen {
             })
     }
 
+    /// The files that profile mode's next save will change.
+    pub fn unsaved_profile_files(&self) -> Option<String> {
+        let edit = self.profile.as_ref().filter(|_| self.is_dirty())?;
+        Some(if !self.form.is_dirty_at(MANAGE_LLAMA_SERVER) {
+            edit.label()
+        } else if edit.added.is_empty() && edit.removed.is_empty() {
+            "config.toml".into()
+        } else {
+            format!("{} and config.toml", edit.label())
+        })
+    }
+
     pub fn new(loaded: Loaded, env: Env) -> ConfigScreen {
         ConfigScreen {
             form: loaded.form,
@@ -881,6 +948,7 @@ impl ConfigScreen {
             tests: BTreeMap::new(),
             spin: 0,
             profile: None,
+            suggested_management: false,
             overrides: None,
             next_serial: 1,
         }
@@ -1008,6 +1076,7 @@ impl ConfigScreen {
     }
 
     pub fn discard(&mut self) {
+        self.suggested_management = false;
         self.form.discard();
         if let Some(edit) = &mut self.profile {
             edit.added.clear();
@@ -1038,6 +1107,7 @@ impl ConfigScreen {
 
     /// Edit on from config.toml as read again.
     pub fn reloaded(&mut self, loaded: Loaded) {
+        self.suggested_management = false;
         self.form = loaded.form;
         self.vocabulary = loaded.vocabulary;
         self.fresh = loaded.fresh;
@@ -1538,7 +1608,7 @@ impl ConfigScreen {
     }
 
     fn field_key(&mut self, field: &'static Field, path: &str, action: Action) -> Outcome {
-        if self.profile.is_some() {
+        if self.profile.is_some() && path != MANAGE_LLAMA_SERVER {
             if changes(&field.kind, action) {
                 if let Some(why) = self.refusal(path) {
                     return Outcome::say(Tone::Warn, why);
@@ -1565,7 +1635,16 @@ impl ConfigScreen {
                 }
             }
             (_, Action::Reset) => {
-                let result = self.form.reset(path);
+                let result = if path == MANAGE_LLAMA_SERVER
+                    && (self.profile.is_some() || self.pinned.is_some())
+                {
+                    self.form.set(path, self.form.saved(path).cloned())
+                } else {
+                    self.form.reset(path)
+                };
+                if path == "llm.api_url" {
+                    self.clear_suggestion();
+                }
                 return self.apply(path, field, result);
             }
             (Kind::Bool, Action::Enter | Action::Toggle | Action::Left | Action::Right) => {
@@ -2022,7 +2101,27 @@ impl ConfigScreen {
             );
         }
         let result = self.form.set(path, value);
+        if result.is_ok() && path == "llm.api_url" {
+            if self.form.value(path).and_then(Value::as_str) != Some(LLAMA_CPP_URL) {
+                self.clear_suggestion();
+            } else if self.form.value(MANAGE_LLAMA_SERVER).is_none() {
+                match self
+                    .form
+                    .set(MANAGE_LLAMA_SERVER, Some(Value::Boolean(true)))
+                {
+                    Ok(changed) => self.suggested_management = changed,
+                    Err(why) => return Outcome::say(Tone::Error, why),
+                }
+            }
+        }
         self.apply(path, field, result)
+    }
+
+    pub(super) fn clear_suggestion(&mut self) {
+        if self.suggested_management {
+            self.form.reset(MANAGE_LLAMA_SERVER).expect("optional bool");
+            self.suggested_management = false;
+        }
     }
 
     fn apply(&mut self, path: &str, field: &Field, result: Result<bool, String>) -> Outcome {
@@ -2059,6 +2158,10 @@ impl ConfigScreen {
     /// at config.toml's value; or, left unset as config.toml leaves it, no
     /// longer does.
     fn mark(&mut self, path: &str) {
+        if path == MANAGE_LLAMA_SERVER {
+            self.suggested_management = false;
+            return;
+        }
         let has = self.form.effective(path).is_some();
         let Some(edit) = self.profile.as_mut() else {
             return;
@@ -2097,6 +2200,9 @@ impl ConfigScreen {
         if changed {
             self.tests.remove(path);
         }
+        if path == "llm.api_url" {
+            self.clear_suggestion();
+        }
         Outcome {
             flash: Some(path.to_string()),
             ..Outcome::default()
@@ -2107,7 +2213,7 @@ impl ConfigScreen {
     /// set from here, if it is not.
     fn refusal(&self, path: &str) -> Option<String> {
         let edit = self.profile.as_ref()?;
-        if profile::is_base_only(path) {
+        if path != MANAGE_LLAMA_SERVER && profile::is_base_only(path) {
             return Some(profile::BASE_ONLY_NOTE.to_string());
         }
         if path == VOCABULARY {
@@ -2615,6 +2721,7 @@ fn shown(screen: &ConfigScreen, field: &Field, path: &str, env: &Env, ui: &Ui) -
     let on_off = |on: bool| Shown::plain(if on { "on" } else { "off" });
     let text = value.and_then(Value::as_str);
     match &field.kind {
+        Kind::Bool if path == MANAGE_LLAMA_SERVER && value.is_none() => Shown::muted("unset"),
         Kind::Bool => on_off(value.and_then(Value::as_bool).unwrap_or(false)),
         Kind::MaybeBool { unset } => match value.and_then(Value::as_bool) {
             Some(on) => on_off(on),
@@ -2962,7 +3069,9 @@ fn tag(screen: &ConfigScreen, item: &Item) -> Option<(String, Tone)> {
         Item::Element(_) | Item::Heading(_) => return None,
     };
     if let Some(edit) = &screen.profile {
-        return Some(if edit.sets(&path) {
+        return Some(if path == MANAGE_LLAMA_SERVER {
+            ("global".to_string(), Tone::Accent)
+        } else if edit.sets(&path) {
             ("profile".to_string(), Tone::Accent)
         } else if screen.refusal(&path).is_some() {
             ("base only".to_string(), Tone::Muted)
@@ -3017,6 +3126,9 @@ fn help(screen: &ConfigScreen, item: Option<&Item>) -> String {
         }
         (_, Some(Item::Field { field, path })) => {
             let mut text = field.help.to_string();
+            if path == "llm.api_url" && screen.suggested_management {
+                text.push_str(" Automatic llama-server management is on for all profiles. Turn it off to run your own server.");
+            }
             text.push_str(&layer_note(screen, path));
             if let Some(gate) = field.gate.filter(|gate| !gate.built()) {
                 text.push_str(&format!(
@@ -3046,6 +3158,9 @@ fn help(screen: &ConfigScreen, item: Option<&Item>) -> String {
                 article(entries.noun),
                 entries.noun
             ),
+            Body::Map(map) if screen.refusal(map.path).is_some() => {
+                format!("Edit {} in the base config.", section.title)
+            }
             Body::Map(map) => format!(
                 "{} a adds one, enter edits its {}, d deletes it.",
                 map.help, map.value_label
@@ -3059,6 +3174,9 @@ fn help(screen: &ConfigScreen, item: Option<&Item>) -> String {
 /// the profile sets it (and `x` takes it out), leaves it to config.toml,
 /// or cannot set it; on base, that the active profile overrides it.
 fn layer_note(screen: &ConfigScreen, path: &str) -> String {
+    if path == MANAGE_LLAMA_SERVER {
+        return " Saved in config.toml.".into();
+    }
     if let Some(edit) = &screen.profile {
         let name = &edit.name;
         return if let Some(why) = screen.refusal(path) {
@@ -3680,11 +3798,13 @@ pub fn draw_rows(
         Target::EntryName => Some(("name", &e.input)),
         _ => None,
     });
-    // A heading is not lined up with the rows' labels.
+    // Headings and the long global toggle have their own widths.
     let label_width = rows
         .iter()
         .zip(&items)
-        .filter(|(_, item)| !matches!(item, Item::Heading(_)))
+        .filter(|(_, item)| {
+            !matches!(item, Item::Heading(_)) && flash_key(item) != Some(MANAGE_LLAMA_SERVER)
+        })
         .map(|((label, _, _), _)| width(label))
         .chain(new_row.map(|(label, _)| width(label)))
         .max()
@@ -3710,6 +3830,9 @@ pub fn draw_rows(
         let empty = match (screen.view(), section.body) {
             (View::List { .. }, _) => "empty: a adds an item".to_string(),
             (_, Body::Entries(entries)) => format!("no {}s yet: a adds one", entries.noun),
+            (_, Body::Map(map)) if screen.refusal(map.path).is_some() => {
+                format!("no {}s yet", map.value_label)
+            }
             (_, Body::Map(map)) => format!("no {}s yet: a adds one", map.value_label),
             _ if !screen.filter.is_empty() => format!("nothing matches /{}", screen.filter),
             _ => String::new(),
@@ -3759,6 +3882,11 @@ pub fn draw_rows(
             input: input_on(item),
             tag: tags[i].as_ref().map(|(text, tone)| (text.as_str(), *tone)),
             ..Row::new(&label, value)
+        };
+        let label_width = if flash_key(item) == Some(MANAGE_LLAMA_SERVER) {
+            (width(&label) + 2).min(usize::from(area.width).saturating_sub(14))
+        } else {
+            label_width
         };
         row.draw(
             Rect::new(area.x, y, area.width, 1),
@@ -4099,6 +4227,34 @@ mod tests {
     }
 
     #[test]
+    fn saving_checks_service_assignments_only_when_edited() {
+        let mut fixture = app("[profile_services]\noffline = \"*.service\"\n");
+        let paths = paths(fixture.dir.path());
+        open(&mut fixture, "General");
+        to_row(&mut fixture, "notifications");
+        press(&mut fixture.app, " ");
+        let saved = save(&fixture.app.config, &paths, false).expect("unrelated edit");
+        fixture.app.update(crate::tui::app::Msg::Saved(Ok(saved)));
+
+        open(&mut fixture, "Profile services");
+        for (unit, valid) in [("whisrs.service", false), ("llama-server.service", true)] {
+            press(&mut fixture.app, "\n");
+            chord(&mut fixture.app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+            type_text(&mut fixture.app, unit);
+            press(&mut fixture.app, "\n");
+            match save(&fixture.app.config, &paths, false) {
+                Ok(saved) if valid => {
+                    assert_eq!(saved.loaded.form.config().profile_services["offline"], unit)
+                }
+                Err(SaveError::Failed(why)) if !valid => {
+                    assert!(why.contains("profile_services"), "{why}")
+                }
+                _ => panic!("unexpected save result for {unit}"),
+            }
+        }
+    }
+
+    #[test]
     fn an_agent_is_added_edited_and_deleted_after_asking() {
         let mut fixture = app("");
         open(&mut fixture, "Agents");
@@ -4233,6 +4389,26 @@ mod tests {
         to_row(&mut fixture, "recording color");
         press(&mut fixture.app, "h");
         assert_eq!(fixture.app.config.focus, Focus::Sections);
+
+        // An existing URL alone changes nothing. Choosing it enables management,
+        // stepping away discards the suggestion, and an explicit opt-out sticks.
+        let mut fixture = app(&format!("[llm]\napi_url = \"{LLAMA_CPP_URL}\"\n"));
+        open(&mut fixture, "LLM");
+        to_row(&mut fixture, "api_url");
+        let manage = |f: &Fixture| config(f).general.manage_llama_server;
+        assert_eq!(manage(&fixture), None);
+        press(&mut fixture.app, "\n\n");
+        assert_eq!(manage(&fixture), Some(true));
+        press(&mut fixture.app, "h");
+        assert_eq!(manage(&fixture), None);
+        press(&mut fixture.app, "l");
+        to_row(&mut fixture, "Manage llama-server automatically");
+        press(&mut fixture.app, " ");
+        let saved = save(&fixture.app.config, &fixture.app.paths, false).expect("opt out");
+        fixture.app.update(crate::tui::app::Msg::Saved(Ok(saved)));
+        to_row(&mut fixture, "api_url");
+        press(&mut fixture.app, "hl");
+        assert_eq!(manage(&fixture), Some(false));
     }
 
     #[test]
@@ -5784,9 +5960,11 @@ mod profile_tests {
             said(&fixture).text,
             "Replacements is edited on base: e sets it in profiles/offline.toml"
         );
-        section(&mut fixture, "Agents");
-        press(&mut fixture.app, "a");
-        assert_eq!(said(&fixture).text, profile::BASE_ONLY_NOTE);
+        for title in ["Agents", "Profile services"] {
+            section(&mut fixture, title);
+            press(&mut fixture.app, "a");
+            assert_eq!(said(&fixture).text, profile::BASE_ONLY_NOTE, "{title}");
+        }
         assert!(!on(&fixture).is_dirty());
     }
 
@@ -5945,7 +6123,12 @@ mod profile_tests {
             press(&mut fixture.app, " ");
             fixture
         };
-        let unsaved = |after| Some(Dialog::UnsavedProfile(after, "offline".into()));
+        let unsaved = |after| {
+            Some(Dialog::UnsavedProfile(
+                after,
+                "profiles/offline.toml".into(),
+            ))
+        };
         let mut fixture = edited();
         press(&mut fixture.app, "\x1b\x1b");
         assert_eq!(fixture.app.dialog, unsaved(After::Leave));
@@ -5992,9 +6175,9 @@ mod profile_tests {
         assert_eq!(clean.app.screen(), Screen::Profiles);
     }
 
-    /// Saving the active profile restarts the daemon, as a base save does.
+    /// Saving the active profile or a global change restarts the daemon.
     #[test]
-    fn saving_the_active_profile_restarts_the_daemon() {
+    fn saving_the_active_profile_or_a_global_change_restarts_the_daemon() {
         let mut fixture = profile_mode("offline", Some("offline"));
         section(&mut fixture, "General");
         to(&mut fixture, "general.notify");
@@ -6007,6 +6190,61 @@ mod profile_tests {
             said(&fixture).text,
             "saved profiles/offline.toml, restarting the daemon"
         );
+
+        let mut fixture = profile_mode("offline", None);
+        section(&mut fixture, "LLM");
+        to(&mut fixture, "llm.api_url");
+        press(&mut fixture.app, "\n");
+        type_text(&mut fixture.app, "llama.cpp");
+        press(&mut fixture.app, "\n");
+        let path = fixture.app.paths.config.clone();
+        let base = std::fs::read_to_string(&path).unwrap();
+        let before = file(&fixture, "offline");
+        std::fs::write(&path, format!("{base}# another edit\n")).unwrap();
+        assert_eq!(save(&mut fixture), None);
+        assert_eq!(file(&fixture, "offline"), before);
+        assert!(on(&fixture).is_dirty());
+        std::fs::write(&path, &base).unwrap();
+        assert_eq!(
+            save(&mut fixture),
+            Some(Effect::All(vec![Effect::ReadProfiles, Effect::Restart]))
+        );
+        let text = file(&fixture, "offline");
+        assert!(text.contains(LLAMA_CPP_URL) && !text.contains("manage_llama_server"));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.replace("manage_llama_server = true\n", ""), base);
+        assert_eq!(
+            fixture.app.config.form.config().general.manage_llama_server,
+            Some(true)
+        );
+        assert!(!fixture.app.config.is_dirty());
+        // A global edit leaves the profile's CRLFs and missing final newline alone.
+        let text = text.trim_end().replace('\n', "\r\n");
+        std::fs::write(fixture.app.paths.profile_paths().profile("offline"), &text).unwrap();
+        open_profile(&mut fixture, "offline");
+        to(&mut fixture, MANAGE_LLAMA_SERVER);
+        press(&mut fixture.app, " ");
+        assert_eq!(
+            on(&fixture).unsaved_profile_files().as_deref(),
+            Some("config.toml")
+        );
+        assert_eq!(press(&mut fixture.app, "ew"), [Effect::SaveProfile]);
+        let saved = save_profile(on(&fixture), &fixture.app.paths);
+        assert_eq!(
+            fixture.app.update(Msg::ProfileSaved(saved)),
+            Some(Effect::All(vec![
+                Effect::ReadProfiles,
+                Effect::Restart,
+                Effect::EditProfile("offline".into())
+            ]))
+        );
+        assert_eq!(file(&fixture, "offline"), text);
+        assert_eq!(
+            fixture.app.config.form.config().general.manage_llama_server,
+            Some(false)
+        );
+        press(&mut fixture.app, " x");
+        assert!(!on(&fixture).is_dirty());
     }
 
     /// A profile whose file is not TOML does not open, saying why.

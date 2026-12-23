@@ -87,6 +87,10 @@ pub struct Config {
     /// [`crate::replacements`]. Empty by default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub replacements: BTreeMap<String, String>,
+    /// Exact systemd unit or OpenRC user service name for each profile or `base`.
+    /// Only assignments in config.toml count, even on a profile switch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_services: BTreeMap<String, String>,
     /// The recording feature: record mic + system audio, then transcribe it.
     #[serde(default)]
     pub recording: Option<RecordingConfig>,
@@ -667,6 +671,11 @@ pub struct GeneralConfig {
     /// sensible; blank means "post-process nothing" (and is warned about).
     #[serde(default = "default_llm_instruction")]
     pub llm_instruction: String,
+    /// Let whisrsd manage the user service for the llama.cpp preset.
+    /// An unset choice leaves the service alone. A saved false opts out
+    /// even when selecting the preset again.
+    #[serde(default)]
+    pub manage_llama_server: Option<bool>,
 }
 
 impl Default for GeneralConfig {
@@ -687,6 +696,7 @@ impl Default for GeneralConfig {
             overlay: false,
             llm_post_process: false,
             llm_instruction: default_llm_instruction(),
+            manage_llama_server: None,
         }
     }
 }
@@ -5401,6 +5411,7 @@ mod tests {
             agents: Vec::new(),
             agent_overlay: None,
             replacements: BTreeMap::new(),
+            profile_services: BTreeMap::new(),
             recording: None,
             overlay: None,
             tts: None,

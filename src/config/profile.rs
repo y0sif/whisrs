@@ -17,7 +17,7 @@
 //! predicts it ([`Check::Client`]), since a missing API key can live in the
 //! daemon's environment alone.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ use super::types::{
     config_path, unknown_config_keys, unknown_config_keys_with_paths, unknown_keys_warning,
     with_position, Config,
 };
+use crate::service::{ServiceManager, OPENRC_SERVICE, SYSTEMD_UNIT};
 
 /// The base config's name: `config.toml` alone.
 pub const BASE: &str = "base";
@@ -43,17 +44,20 @@ pub const NAME_MAX: usize = 32;
 /// one section but `[replacements]`, whose keys are words. Hotkeys stay so a
 /// profile can never drop the key that switches out of it; `[recording] dir`
 /// stays so every reader of the recordings folder finds the same one.
-pub const BASE_ONLY: [&str; 5] = [
+/// Only the base config can grant control of a user service.
+pub const BASE_ONLY: [&str; 7] = [
     "hotkeys",
     "llm_commands",
     "agents",
+    "profile_services",
+    "general.manage_llama_server",
     "*.api_key",
     "recording.dir",
 ];
 
 /// Why a key in [`BASE_ONLY`] is ignored in a profile.
-pub const BASE_ONLY_NOTE: &str =
-    "api keys, hotkeys, [[llm_commands]], [[agents]] and [recording] dir stay in config.toml";
+pub const BASE_ONLY_NOTE: &str = "api keys, hotkeys, [[llm_commands]], [[agents]], \
+    [profile_services], [general] manage_llama_server and [recording] dir stay in config.toml";
 
 /// What `next` answers with no profile to switch to.
 pub const NO_PROFILES: &str =
@@ -90,6 +94,42 @@ pub fn check_name(name: &str) -> Result<(), String> {
         return Err(format!(
             "'{name}' is not a profile name: use 1 to {NAME_MAX} of a-z, 0-9, - and _"
         ));
+    }
+    Ok(())
+}
+
+/// Check the whole assignment table before starting or stopping any service.
+/// A bad entry could otherwise make a needed service look unused.
+pub fn validate_services(
+    services: &BTreeMap<String, String>,
+    manager: ServiceManager,
+) -> Result<(), String> {
+    for (name, unit) in services {
+        if name != BASE {
+            check_name(name).map_err(|why| format!("[profile_services] {why}"))?;
+        }
+        if matches!(unit.as_str(), SYSTEMD_UNIT | OPENRC_SERVICE) {
+            return Err(format!("[profile_services] {name} cannot manage {unit}"));
+        }
+        let (stem, example) = match manager {
+            ServiceManager::Systemd => (unit.strip_suffix(".service"), "llama-server.service"),
+            // OpenRC uses the init script name verbatim, including any dots.
+            ServiceManager::OpenRc | ServiceManager::None => (Some(unit.as_str()), "llama-server"),
+        };
+        let valid = stem.is_some_and(|stem| {
+            !matches!(unit.as_str(), "." | "..")
+                && stem.splitn(2, '@').all(|part| {
+                    !part.is_empty()
+                        && part.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                        })
+                })
+        });
+        if !valid || unit.starts_with('-') || unit.len() > 255 {
+            return Err(format!(
+                "[profile_services] {name} needs a plain service name such as {example}"
+            ));
+        }
     }
     Ok(())
 }
@@ -877,6 +917,49 @@ max_duration_minutes = 90
     }
 
     #[test]
+    fn service_assignments_require_a_profile_and_a_literal_user_service() {
+        use ServiceManager::{OpenRc, Systemd};
+
+        let too_long = format!("{}.service", "x".repeat(248));
+        for (manager, name, unit, valid) in [
+            (Systemd, "base", "local_llm-v2.1.service", true),
+            (Systemd, "offline", "llama-server.service", true),
+            (Systemd, "offline", "llama-server@small.service", true),
+            (Systemd, "next", "llama-server.service", false),
+            (Systemd, "bad name", "llama-server.service", false),
+            (Systemd, "offline", "whisrs.service", false),
+            (Systemd, "offline", ".service", false),
+            (Systemd, "offline", "model.socket", false),
+            (Systemd, "offline", "model@.service", false),
+            (Systemd, "offline", "@small.service", false),
+            (Systemd, "offline", "model@one@two.service", false),
+            (Systemd, "offline", "-a.service", false),
+            (Systemd, "offline", "*.service", false),
+            (Systemd, "offline", "dir/model.service", false),
+            (Systemd, "offline", &too_long, false),
+            (Systemd, "offline", "llama-server", false),
+            (OpenRc, "offline", "llama-server", true),
+            (OpenRc, "base", "llama-server.small", true),
+            (OpenRc, "offline", "llama-server.service", true),
+            (ServiceManager::None, "offline", "name@small.service", true),
+            (OpenRc, "offline", "whisrs", false),
+            (OpenRc, "offline", "whisrs.service", false),
+            (OpenRc, "offline", "-a", false),
+            (OpenRc, "offline", "dir/model", false),
+            (OpenRc, "offline", "*", false),
+            (OpenRc, "offline", ".", false),
+            (OpenRc, "offline", "..", false),
+        ] {
+            let map = BTreeMap::from([(name.to_string(), unit.to_string())]);
+            assert_eq!(
+                validate_services(&map, manager).is_ok(),
+                valid,
+                "{manager:?} {name}: {unit}"
+            );
+        }
+    }
+
+    #[test]
     fn base_only_covers_its_list() {
         for path in [
             "hotkeys",
@@ -1021,7 +1104,9 @@ max_duration_minutes = 90
     fn base_only_keys_are_dropped_with_a_warning_each() {
         let eff = eff(Some(
             "[hotkeys]\ntoggle = \"Super+P\"\n\
+             [general]\nmanage_llama_server = true\n\
              [groq]\napi_key = \"gsk_profile\"\nmodel = \"whisper-large-v3\"\n\
+             [profile_services]\noffline = \"model.service\"\n\
              [recording]\ndir = \"/profile/recordings\"\nmax_duration_minutes = 30\n\
              [[llm_commands]]\nname = \"x\"\nhotkey = \"Super+X\"\ninstruction = \"y\"\n\
              [[agents]]\nname = \"jarvis\"\n",
@@ -1031,18 +1116,22 @@ max_duration_minutes = 90
             eff.dropped,
             [
                 "agents",
+                "general.manage_llama_server",
                 "groq.api_key",
                 "hotkeys",
                 "llm_commands",
+                "profile_services",
                 "recording.dir"
             ]
         );
-        assert_eq!(eff.warnings.len(), 5, "{:?}", eff.warnings);
+        assert_eq!(eff.warnings.len(), 7, "{:?}", eff.warnings);
         assert_eq!(
-            eff.warnings[1],
+            eff.warnings[2],
             format!("profiles/offline.toml: groq.api_key is ignored ({BASE_ONLY_NOTE})")
         );
         let config = &eff.config;
+        assert_eq!(config.general.manage_llama_server, None);
+        assert!(config.profile_services.is_empty());
         assert_eq!(
             config.hotkeys.as_ref().unwrap().toggle.as_deref(),
             Some("Super+Shift+D")

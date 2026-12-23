@@ -77,6 +77,11 @@ const GUIDES: &[(&str, &str, &str)] = &[
     ),
     ("[recording]", "Recording", "recording.md"),
     ("[hooks]", "Hooks", "configuration.md#hooks"),
+    (
+        "[profile_services]",
+        "Profiles",
+        "configuration.md#profiles",
+    ),
 ];
 
 /// One config table of the page: its rows, each with the feature it needs.
@@ -396,10 +401,10 @@ fn render() -> String {
                 &mut tables,
                 format!("[{}]", map.path),
                 [
-                    code("\"phrase\""),
+                    code(format!("\"{}\"", map.key_label)),
                     "string".into(),
                     "none".into(),
-                    "the text it becomes".into(),
+                    map.value_label.into(),
                     text(map.help),
                 ],
                 section.gate,

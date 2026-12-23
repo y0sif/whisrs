@@ -25,6 +25,7 @@ Guide: [Batch and streaming backends](configuration.md#batch-and-streaming-backe
 | `remove_filler_words` | bool | `false` | `true`, `false` | Strip filler words (um, uh) from each dictation. Built-in list: English and Russian. |
 | `filler_words` | list | built-in list | strings | Your own filler words; other languages and auto need them. Empty uses the built-in list. |
 | `overlay` | bool | `false` | `true`, `false` | Show a small pill on screen while you dictate or hear text read aloud. Recordings show none. Needs the `overlay` build feature. |
+| `manage_llama_server` | bool | unset | `true`, `false` | Global for base and all profiles. Start the user service for the llama.cpp preset and stop it for other endpoints. The preset turns this on unless you switch it off. |
 | `llm_post_process` | bool | `false` | `true`, `false` | Run every dictation through the LLM with llm_instruction before it is typed. Batch backends only. |
 | `llm_instruction` | string | `Fix punctuation, capitalization and obvious transcription errors in the following text. Keep the wording and the meaning unchanged. Return only the corrected text, with no explanations and no quotes.` | text | What the LLM does with each dictation when post-processing is on. |
 
@@ -111,7 +112,7 @@ Guide: [Word replacements](configuration.md#word-replacements).
 
 | Key | Type | Default | Values | Description |
 |---|---|---|---|---|
-| `"phrase"` | string | none | the text it becomes | Whole-word fix-ups applied to every dictation and recording transcript: package build becomes PKGBUILD. |
+| `"phrase"` | string | none | replacement | Whole-word fix-ups applied to every dictation and recording transcript: package build becomes PKGBUILD. |
 
 ## [input]
 
@@ -262,6 +263,14 @@ Needs the `hooks` build feature. Guide: [Hooks](configuration.md#hooks).
 | `media_auto_pause` | bool | `false` | `true`, `false` | Pause the media that is playing while whisrs listens to you, and resume exactly that after. Recordings pause nothing. |
 | `on_record_start` | string | unset | text | A shell command run when whisrs starts listening to you: dictation, command mode, LLM commands and agent voice turns. Recordings run none. |
 | `on_record_stop` | string | unset | text | A shell command run when whisrs stops listening to you. Recordings run none. |
+
+## [profile_services]
+
+Guide: [Profiles](configuration.md#profiles).
+
+| Key | Type | Default | Values | Description |
+|---|---|---|---|---|
+| `"profile"` | string | none | service | Assign a dedicated user service to a profile or base. Use its exact name, e.g. llama-server.service on systemd or llama-server on OpenRC. On startup whisrsd starts the loaded profile's service and stops the others listed here. |
 
 ## [local-vosk]
 

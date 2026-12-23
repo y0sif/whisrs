@@ -1431,6 +1431,9 @@ args = ["--model", "haiku"]
         let mut config = parse_config(COMMENTED_CONFIG);
         config.general.prompt = Some("Vocabulary: whisrs, Hyprland".to_string());
         config.hotkeys.as_mut().unwrap().speak = Some("Super+R".to_string());
+        config
+            .profile_services
+            .insert("local-llm".into(), "llama-server.service".into());
         write_config_to(&config, &path).unwrap();
 
         let out = fs::read_to_string(&path).unwrap();
@@ -1448,6 +1451,8 @@ args = ["--model", "haiku"]
             Some("Vocabulary: whisrs, Hyprland")
         );
         assert_eq!(reparsed.hotkeys.unwrap().speak.as_deref(), Some("Super+R"));
+        assert_eq!(reparsed.profile_services, config.profile_services);
+        assert!(crate::config::unknown_config_keys(&out).is_empty());
     }
 
     #[test]

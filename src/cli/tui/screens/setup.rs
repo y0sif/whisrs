@@ -34,7 +34,7 @@ use whisrs::service::ServiceManager;
 use crate::tui::app::{App, Dialog, Effect};
 use crate::tui::keys::{Action, Mode};
 use crate::tui::options::{self, Listed, Loading, ModelFile, Options, Pick};
-use crate::tui::schema::{self, Field, Gate, Kind, ListKind};
+use crate::tui::schema::{self, Field, Gate, Kind, ListKind, MANAGE_LLAMA_SERVER};
 use crate::tui::screens::config::{self, ConfigScreen, Loaded, Outcome, Pane, Test};
 use crate::tui::widgets::frame::{self, Header};
 use crate::tui::widgets::picker::{self, Picked, Picker};
@@ -169,7 +169,13 @@ impl Step {
                 "openai.api_key",
                 "deepgram.api_key",
             ],
-            Step::Command => &["llm.api_url", "llm.model", "llm.api_key", "hotkeys.command"],
+            Step::Command => &[
+                "llm.api_url",
+                MANAGE_LLAMA_SERVER,
+                "llm.model",
+                "llm.api_key",
+                "hotkeys.command",
+            ],
             Step::ReadAloud => &[
                 "tts.enabled",
                 "tts.backend",
@@ -567,12 +573,17 @@ impl Setup {
                 rows.extend(self.recording_key().map(f));
                 rows
             }
-            Step::Command => vec![
-                f("llm.api_url"),
-                f("llm.model"),
-                f("llm.api_key"),
-                hotkey("hotkeys.command"),
-            ],
+            Step::Command => {
+                let mut rows = vec![f("llm.api_url")];
+                let form = &self.editor.form;
+                if form.value("llm.api_url").and_then(Value::as_str) == Some(catalog::LLAMA_CPP_URL)
+                    || form.is_dirty_at(MANAGE_LLAMA_SERVER)
+                {
+                    rows.push(f(MANAGE_LLAMA_SERVER));
+                }
+                rows.extend([f("llm.model"), f("llm.api_key"), hotkey("hotkeys.command")]);
+                rows
+            }
             Step::ReadAloud => {
                 let mut rows = vec![f("tts.backend"), f("tts.model"), f("tts.voice")];
                 if matches!(self.tts_backend().as_str(), "tts-sidecar" | "openai-compat") {
@@ -1074,7 +1085,7 @@ impl Setup {
             if self.step == Step::Mic && now != device {
                 reply.mic = Some(Some(now));
             }
-            if matches!(self.step, Step::Recording | Step::ReadAloud)
+            if matches!(self.step, Step::Recording | Step::Command | Step::ReadAloud)
                 && self.editor.mode() == Mode::Browse
             {
                 let rows = self.rows();
@@ -1490,6 +1501,9 @@ impl Setup {
         let Some(before) = self.set_up.remove(&self.step) else {
             return;
         };
+        if self.step == Step::Command {
+            self.editor.clear_suggestion();
+        }
         let owned: Vec<String> = self
             .rows_of(Step::Key)
             .into_iter()
@@ -2095,6 +2109,9 @@ impl Setup {
                     add.push("local-whisper.model_path".to_string());
                 }
                 Step::Recording => add.extend(self.recording_relies_on().map(str::to_string)),
+                Step::Command if !self.editor.form.is_dirty_at(MANAGE_LLAMA_SERVER) => {
+                    add.retain(|key| key != MANAGE_LLAMA_SERVER);
+                }
                 Step::ReadAloud => {
                     add.push("tts.enabled".to_string());
                     add.extend(self.tts_key().map(str::to_string));

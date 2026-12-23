@@ -63,6 +63,8 @@ pub(crate) struct ProfileRuntime {
     error: std::sync::Mutex<Option<String>>,
     paths: Paths,
     restarter: Restarter,
+    /// Let startup finish its service commands before a restart can race them.
+    pub(crate) services: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// A switch wrote the state file and its restart is on the way.
     switching: AtomicBool,
 }
@@ -95,6 +97,7 @@ impl ProfileRuntime {
             error: std::sync::Mutex::new(error),
             paths,
             restarter,
+            services: Mutex::new(None),
             switching: AtomicBool::new(false),
         }
     }

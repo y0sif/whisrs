@@ -594,7 +594,7 @@ fn config_row(app: &App, id: &str, action: &Action, value: Option<&str>) -> Opti
     let (at, item) = rows.iter().enumerate().find(|(_, item)| match item {
         Item::Field { path, .. } => tree::ROW.key(id) == Some(path.as_str()),
         Item::Entry(i) => tree::ENTRY.parse(id) == Some(*i),
-        Item::Pair(key) => tree::PAIR.key(id) == Some(key.as_str()),
+        Item::Pair(key) => tree::pair_space(screen).key(id) == Some(key.as_str()),
         Item::Element(i) => {
             tree::ITEM.parse::<u64>(id).is_some()
                 && tree::ITEM.parse::<u64>(id) == screen.item_serial(*i)
@@ -1401,6 +1401,17 @@ mod tests {
         refused(&mut general(), |f| {
             act(f, "row-audio.device", Action::Activate, None)
         });
+        // A replacement's id cannot delete a service with the same key.
+        let mut fixture = testing::app("[profile_services]\noffline = \"model.service\"\n");
+        open_section(&mut fixture.app, "Profile services");
+        refused(&mut fixture, |f| {
+            act(f, "pair-offline", custom(tree::DELETE), None)
+        });
+        assert_eq!(
+            act(&mut fixture, "service-offline", custom(tree::DELETE), None).0,
+            InputStatus::Delivered
+        );
+        assert!(fixture.app.config.form.config().profile_services.is_empty());
         // A picker's option once the picker is gone.
         let mut fixture = general();
         press(&mut fixture.app, "\n");

@@ -67,6 +67,8 @@ use tokio::sync::{oneshot, watch, OnceCell};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use crate::service::systemctl;
+
 use super::progress::{activity_for_tool, InterimTracker};
 use super::{
     claude, Agent, AgentPhase, Driver, IdleEvent, SessionRef, TurnIo, TurnOutcome, TurnRequest,
@@ -112,9 +114,6 @@ const LOG_LINE_MAX: usize = 300;
 
 /// The longest harness error quoted in a notification, in characters.
 const ERROR_MAX: usize = 300;
-
-/// How long a `systemctl --user` call may take.
-const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // What a harness module provides
@@ -638,28 +637,6 @@ impl Tree {
                 unsafe { libc::kill(pid, signal) };
             }
         }
-    }
-}
-
-/// Run `systemctl --user args`: its stdout, or why it gave none.
-async fn systemctl(args: &[&str]) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new("systemctl");
-    cmd.arg("--user")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let child = cmd.spawn().map_err(|e| format!("systemctl: {e}"))?;
-    match tokio::time::timeout(SYSTEMCTL_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into()),
-        Ok(Ok(out)) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-        Ok(Err(e)) => Err(format!("systemctl: {e}")),
-        Err(_) => Err(format!(
-            "systemctl --user {} did not answer in {} seconds",
-            args.first().copied().unwrap_or(""),
-            SYSTEMCTL_TIMEOUT.as_secs()
-        )),
     }
 }
 

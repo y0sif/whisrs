@@ -27,7 +27,7 @@ pub enum Body {
     Rows(&'static [Field]),
     /// An array of tables (`[[agents]]`): an entry list, then a form.
     Entries(&'static Entries),
-    /// A table of strings (`[replacements]`): a two-column editor.
+    /// A table of strings: a two-column editor.
     Map(&'static MapField),
 }
 
@@ -1096,6 +1096,8 @@ const TTS: &[Field] = &[
     ),
 ];
 
+pub const MANAGE_LLAMA_SERVER: &str = "general.manage_llama_server";
+
 const LLM: &[Field] = &[
     field(
         "llm.api_key",
@@ -1125,6 +1127,13 @@ const LLM: &[Field] = &[
             from: Source::List(catalog::LLM_URLS),
         },
         "The chat completions endpoint.",
+    ),
+    field(
+        MANAGE_LLAMA_SERVER,
+        "Manage llama-server automatically",
+        Kind::Bool,
+        "Global for base and all profiles. Start the user service for the llama.cpp preset \
+         and stop it for other endpoints. The preset turns this on unless you switch it off.",
     ),
     field(
         "llm.reasoning_effort",
@@ -1267,6 +1276,15 @@ const REPLACEMENTS: MapField = MapField {
     value_label: "replacement",
     help: "Whole-word fix-ups applied to every dictation and recording transcript: \
            package build becomes PKGBUILD.",
+};
+
+const PROFILE_SERVICES: MapField = MapField {
+    path: "profile_services",
+    key_label: "profile",
+    value_label: "service",
+    help: "Assign a dedicated user service to a profile or base. Use its exact name, \
+           e.g. llama-server.service on systemd or llama-server on OpenRC. On startup \
+           whisrsd starts the loaded profile's service and stops the others listed here.",
 };
 
 const RECORDING: &[Field] = &[
@@ -1527,6 +1545,12 @@ pub const SECTIONS: &[Section] = &[
         gate: None,
         entry_hotkeys: false,
     },
+    Section {
+        title: "Profile services",
+        body: Body::Map(&PROFILE_SERVICES),
+        gate: None,
+        entry_hotkeys: false,
+    },
 ];
 
 /// The row of a section's key at `path` (`general.language`).
@@ -1599,6 +1623,7 @@ mod tests {
                 tray: true,
                 overlay: true,
                 llm_post_process: true,
+                manage_llama_server: Some(true),
                 llm_instruction: "i".into(),
             },
             audio: AudioConfig {
@@ -1725,6 +1750,7 @@ mod tests {
                 feedback: "brief".into(),
             }],
             replacements: BTreeMap::from([("a".to_string(), "b".to_string())]),
+            profile_services: BTreeMap::from([("offline".into(), "llama-server.service".into())]),
             recording: Some(RecordingConfig {
                 backend: some("groq"),
                 user_name: some("u"),
@@ -1821,8 +1847,7 @@ mod tests {
             stale.is_empty(),
             "rows for keys that do not exist: {stale:?}"
         );
-        // All 22 top-level entries have a home.
-        assert_eq!(table.len(), 22);
+        assert_eq!(table.len(), 23);
     }
 
     /// The field names `T`'s `Deserialize` declares: every one, an `Option`
@@ -1908,7 +1933,7 @@ mod tests {
             ("agents", fields_of::<AgentConfig>()),
             ("recording", fields_of::<RecordingConfig>()),
         ];
-        // Every section of `Config` is listed here, but the one map.
+        // Every section of `Config` is listed here except the maps.
         let top: BTreeSet<&str> = fields_of::<Config>()
             .into_iter()
             .filter(|name| !ALIASES.contains(name))
@@ -1917,7 +1942,7 @@ mod tests {
             .iter()
             .map(|(name, _)| *name)
             .filter(|name| !name.contains('.'))
-            .chain(["replacements"])
+            .chain(["replacements", "profile_services"])
             .collect();
         assert_eq!(top, listed);
 
@@ -2173,13 +2198,16 @@ mod tests {
 
     #[test]
     fn help_and_labels_have_no_dashes() {
-        let mut texts = vec![RECORDING_MISSING, REPLACEMENTS.help];
+        let mut texts = vec![RECORDING_MISSING];
         for section in SECTIONS {
             texts.push(section.title);
             let fields = match section.body {
                 Body::Rows(fields) => fields,
                 Body::Entries(entries) => entries.fields,
-                Body::Map(_) => continue,
+                Body::Map(map) => {
+                    texts.extend([map.key_label, map.value_label, map.help]);
+                    continue;
+                }
             };
             for field in fields {
                 texts.extend([field.label, field.help]);
