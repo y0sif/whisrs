@@ -1487,7 +1487,7 @@ fn default_groq_model() -> String {
     "whisper-large-v3-turbo".to_string()
 }
 fn default_openai_model() -> String {
-    "gpt-4o-mini-transcribe".to_string()
+    "gpt-transcribe".to_string()
 }
 fn default_tts_backend() -> String {
     "groq".to_string()
@@ -2677,6 +2677,7 @@ impl Config {
         warnings.extend(self.deepgram_paragraphs_warning(backend));
         warnings.extend(self.inert_prompt_warnings(backend));
         warnings.extend(self.openrouter_prompt_warnings());
+        warnings.extend(self.openai_model_warnings(backend));
         warnings.extend(self.openai_languages_warnings(backend));
 
         // `[input] clipboard_only` is the terminal form of copy-to-clipboard:
@@ -3329,21 +3330,18 @@ impl Config {
             .unwrap_or_default()
     }
 
-    /// The OpenAI realtime model this config will actually transcribe with.
-    ///
-    /// Not [`default_openai_model`], on purpose. `[openai] model` is shared
-    /// with the plain `openai` REST backend, whose serde default is
-    /// `gpt-4o-mini-transcribe`, a different string, and one that takes a
-    /// prompt where gpt-realtime-whisper does not. Resolving the realtime
-    /// fallback through it would silently flip the gate in
-    /// [`Config::inert_prompt_warnings`] to the opposite answer from the one
-    /// the wire gets.
-    ///
-    /// `pub` for the same reason [`Config::deepgram_model`] above is, and
-    /// `get_model_for_backend` calls it rather than keeping its own literal.
-    /// `whisrs setup` still writes the string by hand into the `[openai]`
-    /// section it creates; that copy is harmless, because the value is read
-    /// back through here, and it is the last one.
+    /// Batch OpenAI transcription uses the same default with or without
+    /// an `[openai]` section.
+    pub(crate) fn openai_model(&self) -> String {
+        self.openai
+            .as_ref()
+            .map(|o| o.model.clone())
+            .unwrap_or_else(default_openai_model)
+    }
+
+    /// Realtime shares `[openai] model` with batch transcription. Without
+    /// the section it uses a different model, which drops the prompt.
+    /// [`Config::inert_prompt_warnings`] and the request must agree on it.
     pub fn openai_realtime_model(&self) -> String {
         self.openai
             .as_ref()
@@ -3553,6 +3551,61 @@ impl Config {
             return DeepgramHintChannel::NothingFits { usable };
         }
         DeepgramHintChannel::Live
+    }
+
+    /// Warn once per model, even when dictation and recordings share it.
+    /// Shutdown dates from <https://developers.openai.com/api/docs/deprecations>.
+    fn openai_model_warnings(&self, backend: &str) -> Vec<ConfigWarning> {
+        let mut warnings = Vec::new();
+        let mut warn = |section: &str, model: &str, date: &str, replacement: &str| {
+            warnings.push(ConfigWarning {
+                message: format!(
+                    "[{section}] model = \"{model}\" stops working on {date}. \
+                     Switch to model = \"{replacement}\"."
+                ),
+            });
+        };
+        if let Some(chat) = self.llm.as_ref().filter(|c| llm::is_openai_url(&c.api_url)) {
+            if matches!(
+                chat.model.as_str(),
+                "gpt-4o-mini"
+                    | "gpt-4o-mini-2024-07-18"
+                    | "gpt-4o"
+                    | "gpt-4o-2024-08-06"
+                    | "gpt-4o-2024-11-20"
+                    | "gpt-4.1"
+                    | "gpt-4.1-2025-04-14"
+                    | "gpt-4.1-mini"
+                    | "gpt-4.1-mini-2025-04-14"
+            ) {
+                warn(
+                    "llm",
+                    &chat.model,
+                    "2027-01-14",
+                    &llm::LlmConfig::default().model,
+                );
+            }
+        }
+        let recording = cfg!(feature = "recording")
+            && self
+                .recording
+                .as_ref()
+                .and_then(|r| r.backend.as_deref())
+                .is_some_and(|name| name.trim() == "openai");
+        let transcribing = recording || matches!(backend, "openai" | "openai-realtime");
+        if let Some(openai) = self.openai.as_ref().filter(|_| transcribing) {
+            let date = match openai.model.as_str() {
+                "gpt-4o-mini-transcribe-2025-03-20" => "2027-01-20",
+                "whisper-1"
+                | "gpt-4o-transcribe"
+                | "gpt-4o-transcribe-diarize"
+                | "gpt-4o-mini-transcribe"
+                | "gpt-4o-mini-transcribe-2025-12-15" => "2027-02-26",
+                _ => return warnings,
+            };
+            warn("openai", &openai.model, date, &default_openai_model());
+        }
+        warnings
     }
 
     /// Load-time warnings about `[openai] languages` that will not reach the
@@ -3952,7 +4005,7 @@ impl Config {
                         "[general] prompt is ignored with backend = \"{backend}\" on [openai] \
                          model = \"{model}\": gpt-realtime-whisper takes no prompt, so the \
                          session.update omits it and the hint never reaches the wire. Switch \
-                         [openai] model to gpt-live-transcribe or gpt-4o-transcribe to send it, \
+                         [openai] model to gpt-live-transcribe or gpt-transcribe to send it, \
                          or to a backend that always does (groq, openai, asr-sidecar)."
                     ),
                     // A model that takes vocabulary has a hint channel left.
@@ -4017,7 +4070,7 @@ impl Config {
                     "[general] vocabulary is ignored with backend = \"{backend}\" on [openai] \
                      model = \"{model}\": the {terms} term(s) are folded into the transcription \
                      prompt, and gpt-realtime-whisper takes no prompt, so they reach nothing. \
-                     Switch [openai] model to gpt-live-transcribe or gpt-4o-transcribe, or to a \
+                     Switch [openai] model to gpt-live-transcribe or gpt-transcribe, or to a \
                      backend that always sends the prompt (groq, openai, asr-sidecar)."
                 )),
                 // The terms go to the engine on their own, not in the
@@ -5551,6 +5604,62 @@ mod tests {
         assert!(tts_warnings(&config).is_empty());
     }
 
+    #[test]
+    fn warn_once_per_retiring_model_used_on_openai() {
+        let check = |config: &Config, model: &str, replacement: &str, date: Option<&str>| {
+            let warnings = config.validate().unwrap_or_else(|e| panic!("{model}: {e}"));
+            let retirements: Vec<_> = warnings
+                .iter()
+                .map(|w| &w.message)
+                .filter(|msg| msg.contains("stops working on"))
+                .collect();
+            assert_eq!(
+                retirements.len(),
+                usize::from(date.is_some()),
+                "{model}: {retirements:?}"
+            );
+            if let Some(date) = date {
+                for term in [model, replacement, date] {
+                    assert!(
+                        retirements[0].contains(term),
+                        "{model} needs {term}: {retirements:?}"
+                    );
+                }
+            }
+        };
+        let mut config = validatable_config("groq");
+        config.llm.as_mut().unwrap().model = "gpt-4o-mini".into();
+        check(&config, "gpt-4o-mini", "gpt-6-luna", Some("2027-01-14"));
+        config.llm.as_mut().unwrap().api_url = "https://example.com/v1/chat/completions".into();
+        check(&config, "gpt-4o-mini", "gpt-6-luna", None);
+
+        for (backend, recording, model, date) in [
+            ("openai", true, "gpt-4o-mini-transcribe", Some("2027-02-26")),
+            (
+                "openai-realtime",
+                false,
+                "gpt-4o-mini-transcribe-2025-03-20",
+                Some("2027-01-20"),
+            ),
+            (
+                "groq",
+                true,
+                "whisper-1",
+                cfg!(feature = "recording").then_some("2027-02-26"),
+            ),
+            ("groq", false, "gpt-4o-transcribe", None),
+            ("openai", false, "gpt-transcribe", None),
+        ] {
+            let mut config = validatable_config(backend);
+            config.openai.as_mut().unwrap().model = model.into();
+            config.recording = recording.then(|| RecordingConfig {
+                backend: Some("openai".into()),
+                ..Default::default()
+            });
+            check(&config, model, "gpt-transcribe", date);
+        }
+    }
+
     /// The `[tts] backend = "openai"` shutdown warnings out of `validate()`
     /// or `validate_to_write()`.
     fn openai_tts_shutdown_warnings_of(warnings: Vec<ConfigWarning>) -> Vec<String> {
@@ -6860,9 +6969,6 @@ mod tests {
 
     #[test]
     fn config_openai_realtime_model_falls_back_to_the_daemon_literal() {
-        // Not default_openai_model(): that is the REST backend's
-        // gpt-4o-mini-transcribe, which takes a prompt and would invert the
-        // gate below.
         let mut config = validatable_config("openai-realtime");
         config.openai = None;
         assert_eq!(config.openai_realtime_model(), "gpt-realtime-whisper");
@@ -6895,7 +7001,7 @@ mod tests {
             },
             // No hint channel at all: another model on the same backend, or
             // another backend entirely.
-            "openai-realtime" => &["gpt-live-transcribe", "gpt-4o-transcribe", "groq"],
+            "openai-realtime" => &["gpt-live-transcribe", "gpt-transcribe", "groq"],
             "openai-compatible-realtime" => &["groq"],
             // The vocabulary is a hint channel of its own on a model that
             // takes it; on one that does not, another backend.

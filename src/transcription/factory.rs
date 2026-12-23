@@ -373,11 +373,7 @@ pub fn model_for_backend(name: &str, config: &Config) -> String {
         // inert-prompt gate decides whether the model takes a prompt from this
         // accessor, so a copy here could drift from what the wire carries.
         "openai-realtime" => config.openai_realtime_model(),
-        "openai" => config
-            .openai
-            .as_ref()
-            .map(|o| o.model.clone())
-            .unwrap_or_else(|| "gpt-4o-mini-transcribe".to_string()),
+        "openai" => config.openai_model(),
         "openai-compatible-realtime" => config
             .openai_compatible_realtime
             .as_ref()
@@ -825,56 +821,30 @@ mod tests {
         );
     }
 
-    /// The model the openai-realtime arm puts on the wire is the model
-    /// `Config::openai_realtime_model` reports, on an absent `[openai]`
-    /// section and on an explicit one.
-    ///
-    /// `Config::validate`'s inert-prompt warning reads that accessor to decide
-    /// whether the model takes a prompt, which decides whether the
-    /// session.update carries `[general] prompt` at all. Let the two answers
-    /// drift apart and the daemon warns that the prompt is dropped while
-    /// sending it, or stays silent while dropping it. Same pin as the deepgram
-    /// arm above, for the same reason.
-    ///
-    /// What is pinned is agreement, not routing. Re-duplicating the literal
-    /// keeps this green, since a copy holding the same string still answers
-    /// the same; drift is what it catches, and drift is the failure that
-    /// actually happened on the deepgram arm.
+    /// The realtime prompt warning and request must agree on the model.
+    /// Only an absent section gives realtime a separate fallback.
     #[test]
-    fn openai_realtime_model_on_the_wire_is_the_one_the_prompt_gate_reads() {
-        // No [openai] section at all: the fallback has to be the accessor's,
-        // which is the case `whisrs setup` leaves behind for anyone who wrote
-        // the config by hand.
-        let absent: Config = toml::from_str("[general]\nbackend = \"openai-realtime\"\n")
-            .expect("[openai] is optional");
-        assert!(
-            absent.openai.is_none(),
-            "the fixture must exercise the fallback"
-        );
-        assert_eq!(
-            model_for_backend(&absent.general.backend, &absent),
-            absent.openai_realtime_model(),
-            "the model the daemon sends and the model the inert-prompt gate reads have \
-             diverged on the fallback"
-        );
-
-        // An explicit model: still the accessor, and still the configured
-        // string rather than the plain-openai serde default.
-        let explicit: Config = toml::from_str(
-            "[general]\nbackend = \"openai-realtime\"\n\
-             [openai]\napi_key = \"test-key\"\nmodel = \"gpt-4o-transcribe\"\n",
-        )
-        .expect("an [openai] section with a model parses");
-        assert_eq!(
-            model_for_backend(&explicit.general.backend, &explicit),
-            "gpt-4o-transcribe"
-        );
-        assert_eq!(
-            model_for_backend(&explicit.general.backend, &explicit),
-            explicit.openai_realtime_model(),
-            "the model the daemon sends and the model the inert-prompt gate reads have \
-             diverged on an explicit [openai] model"
-        );
+    fn openai_models_on_the_wire_follow_the_configured_backend() {
+        for (section, batch, realtime) in [
+            ("", "gpt-transcribe", "gpt-realtime-whisper"),
+            (
+                "[openai]\napi_key = \"k\"",
+                "gpt-transcribe",
+                "gpt-transcribe",
+            ),
+            (
+                "[openai]\nmodel = \"gpt-4o-transcribe\"",
+                "gpt-4o-transcribe",
+                "gpt-4o-transcribe",
+            ),
+        ] {
+            let config: Config =
+                toml::from_str(section).unwrap_or_else(|e| panic!("{section:?}: {e}"));
+            assert_eq!(model_for_backend("openai", &config), batch, "{section:?}");
+            let sent = model_for_backend("openai-realtime", &config);
+            assert_eq!(sent, realtime, "{section:?}");
+            assert_eq!(sent, config.openai_realtime_model(), "{section:?}");
+        }
     }
 
     /// `[openai] languages` and `[general] language` both reach the realtime

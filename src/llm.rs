@@ -37,39 +37,62 @@ use tracing::{debug, info, warn};
 
 /// Configuration for the LLM backend used in command mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "LlmSettings")]
 pub struct LlmConfig {
     /// API key for the LLM provider.
-    #[serde(default)]
     pub api_key: String,
-    /// Chat model to use (e.g. "gpt-4o-mini", "llama-3.3-70b-versatile").
-    #[serde(default = "default_llm_model")]
+    /// Chat model to use (e.g. "gpt-6-luna", "llama-3.3-70b-versatile").
     pub model: String,
     /// API base URL. Defaults to OpenAI. Set to Groq or other provider URL.
-    #[serde(default = "default_llm_url")]
     pub api_url: String,
     /// `reasoning_effort` of each chat request. `None` leaves it out, so the
     /// model uses its default.
-    #[serde(default)]
     pub reasoning_effort: Option<String>,
+}
+
+// An explicit model always wins. Resolve an omitted one after reading the URL.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct LlmSettings {
+    api_key: String,
+    model: Option<String>,
+    api_url: Option<String>,
+    reasoning_effort: Option<String>,
 }
 
 impl Default for LlmConfig {
     fn default() -> Self {
+        LlmSettings::default().into()
+    }
+}
+
+impl From<LlmSettings> for LlmConfig {
+    fn from(settings: LlmSettings) -> Self {
+        let api_url = settings
+            .api_url
+            .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".into());
         Self {
-            api_key: String::new(),
-            model: default_llm_model(),
-            api_url: default_llm_url(),
-            reasoning_effort: None,
+            api_key: settings.api_key,
+            model: settings
+                .model
+                .unwrap_or_else(|| default_llm_model(&api_url).to_owned()),
+            api_url,
+            reasoning_effort: settings.reasoning_effort,
         }
     }
 }
 
-fn default_llm_model() -> String {
-    "gpt-4o-mini".to_string()
+pub(crate) fn is_openai_url(url: &str) -> bool {
+    reqwest::Url::parse(url.trim()).is_ok_and(|u| u.host_str() == Some("api.openai.com"))
 }
 
-fn default_llm_url() -> String {
-    "https://api.openai.com/v1/chat/completions".to_string()
+pub(crate) fn default_llm_model(api_url: &str) -> &'static str {
+    if is_openai_url(api_url) {
+        "gpt-6-luna"
+    } else {
+        // Other servers can still use this name, including as a local alias.
+        "gpt-4o-mini"
+    }
 }
 
 /// A named custom LLM command: dictate → the configured instruction is

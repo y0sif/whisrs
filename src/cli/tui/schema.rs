@@ -1115,8 +1115,8 @@ const LLM: &[Field] = &[
             check: None,
             from: Source::LlmModels,
         },
-        "The chat model. Suggested for the OpenAI, Groq, OpenRouter and Gemini URLs; a server \
-         on this machine lists its own. Any other name can be typed.",
+        "Pick a chat model or type its name. The default is gpt-6-luna on api.openai.com \
+         and gpt-4o-mini on other hosts.",
     ),
     field(
         "llm.api_url",

@@ -121,6 +121,10 @@ impl Form {
 
     /// Put `path` back to its default.
     pub fn reset(&mut self, path: &str) -> Result<bool, String> {
+        if path == "llm.model" {
+            // Deserializing without the key uses the current server's default.
+            return self.set(path, None);
+        }
         let default = self.defaults_at(path).cloned();
         if default.is_some() && self.value(path).is_none() {
             return Ok(false);
@@ -384,11 +388,16 @@ mod tests {
 
     #[test]
     fn an_optional_value_is_removed_and_a_plain_one_reset() {
-        let mut form = form("[general]\nprompt = \"p\"\nlanguage = \"de\"\n");
+        let mut form = form(
+            "[general]\nprompt = \"p\"\nlanguage = \"de\"\n\
+             [llm]\napi_url = \"http://localhost\"\nmodel = \"local\"\n",
+        );
         assert_eq!(form.set("general.prompt", None), Ok(true));
         assert_eq!(form.config().general.prompt, None);
         assert_eq!(form.reset("general.language"), Ok(true));
         assert_eq!(form.config().general.language, "en");
+        assert_eq!(form.reset("llm.model"), Ok(true));
+        assert_eq!(form.config().llm.as_ref().unwrap().model, "gpt-4o-mini");
     }
 
     #[test]

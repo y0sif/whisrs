@@ -21,7 +21,7 @@
                                                   │   Hotkeys                 groq api_key      WHISRS_GROQ_API_KEY (this shell)          base only  │
                                                   │   Overlay                 groq model        whisper-large-v3-turbo                         base  │
                                                   │   Read aloud (TTS)        openai api_key    not set                                   base only  │
-                                                  │   Agents                  openai model      gpt-4o-mini-transcribe                         base  │
+                                                  │   Agents                  openai model      gpt-transcribe                                 base  │
                                                   │   LLM                     openai languages  none                                           base  │
                                                   │   LLM commands            whisper model     /m/ggml-base.bin                            profile  │
                                                   │   Recording               segmentation      silence                                        base  │

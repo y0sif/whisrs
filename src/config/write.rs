@@ -1,8 +1,6 @@
-//! Reading and writing `config.toml` for the interactive flows: the load they
-//! start from, the refusals for a file they cannot use, and the
-//! format-preserving write (only the leaves that changed, merged into the file
-//! on disk, atomic, 0600, with a `.bak` when it cannot merge). The daemon
-//! persists through the same write.
+//! The interactive flows load `config.toml` here and refuse unusable files.
+//! Both they and the daemon use [`write_config_noting`] for atomic,
+//! format-preserving writes (0600, with a `.bak` when merging fails).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -223,15 +221,12 @@ pub fn write_config_to(config: &Config, config_path: &Path) -> Result<()> {
 /// [`write_config_to`] that prints nothing: a file it had to regenerate
 /// comes back, for a caller that owns the screen (the TUI) to say so.
 ///
-/// Only what changed is written. `config` is compared with what the file on
-/// disk says now, leaf by leaf ([`changes_only`]): a changed value is set, a
-/// value set back to its default is removed (so the default applies again,
-/// and a later change to it reaches the user), and an unchanged one is never
-/// written, whether the file has it or not. Writing every default pinned it:
-/// `history = true`, a login-derived `user_name`, `llm_commands = []`, every
-/// `[recording]` key. Lists and arrays of tables change whole, matched entry
-/// by entry. Nothing else is appended. A write that changes nothing writes
-/// nothing, and the file keeps its bytes and its mtime.
+/// Compare `config` with the file leaf by leaf ([`changes_only`]). Set changed
+/// values and remove keys reset to their defaults. An unchanged value stays
+/// as written, except that a change of LLM URL may require writing the model
+/// to keep it when the new server has a different default. Lists and arrays
+/// of tables change whole, matched entry by entry. A write that changes
+/// nothing keeps the file's bytes and mtime.
 pub fn write_config_noting(config: &Config, config_path: &Path) -> Result<Option<Regenerated>> {
     let config_dir = config_path
         .parent()
@@ -432,13 +427,9 @@ fn checked(output: String, after: &toml::Table, full: impl FnOnce() -> String) -
     }
 }
 
-/// What a write changes: `fresh` (the whole config, as serialized) cut down
-/// to the leaves where `after` (the config written) differs from `before`
-/// (what the file says now), plus the unchanged leaves `disk` (the file's
-/// document) already has, which the merge then leaves alone. A changed leaf
-/// equal to its default is cut too: the merge removes it from the file. An
-/// absent section with nothing changed in it stays absent. Also what the
-/// cut file reads back as: `after` without the tables left out.
+/// Trim `fresh` for the merge described in [`write_config_noting`].
+/// Return the trimmed document and the config it should read back as
+/// (`after` without the omitted tables).
 fn changes_only(
     fresh: &DocumentMut,
     after: &toml::Table,
@@ -578,6 +569,16 @@ fn keep_with(
                     })
                     .collect();
                 keep.insert(key.clone(), toml::Value::Array(kept));
+            }
+            toml::Value::String(model) if path == "llm" && key == "model" => {
+                // A URL edit can turn an implicit model into a non-default.
+                // Keep the model shown in the editor, even in that case.
+                let url = after["api_url"].as_str().expect("serialized LLM URL");
+                if (was == Some(value) && disk.is_some())
+                    || model != crate::llm::default_llm_model(url)
+                {
+                    keep.insert(key.clone(), value.clone());
+                }
             }
             _ => {
                 let unchanged = was == Some(value);
@@ -1420,6 +1421,28 @@ args = ["--model", "haiku"]
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "[general]\n# mine\nlanguage = \"de\"\n"
+        );
+
+        // On a custom server, Luna is an explicit choice. A change to the
+        // URL alone must also keep the model shown in the editor.
+        let custom = "http://localhost:1234/v1/chat/completions";
+        let original = format!("[llm]\napi_url = \"{custom}\"\n");
+        fs::write(&path, &original).unwrap();
+        let mut config = parse_config(&original);
+        assert_eq!(config.llm.as_ref().unwrap().model, "gpt-4o-mini");
+        config.llm.as_mut().unwrap().model = "gpt-6-luna".into();
+        write_config_to(&config, &path).unwrap();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("model = \"gpt-6-luna\""));
+        config.llm.as_mut().unwrap().model = "gpt-4o-mini".into();
+        write_config_to(&config, &path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        config.llm.as_mut().unwrap().api_url = crate::llm::LlmConfig::default().api_url;
+        write_config_to(&config, &path).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[llm]\nmodel = \"gpt-4o-mini\"\n"
         );
     }
 
