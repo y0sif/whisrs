@@ -26,7 +26,7 @@
         mkWhisrs = { features ? [ ], nativeExtra ? [ ], buildExtra ? [ ] }:
           pkgs.rustPlatform.buildRustPackage {
             pname = "whisrs";
-            version = "0.3.0";
+            version = "0.3.1";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             buildFeatures = features;

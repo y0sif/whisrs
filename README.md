@@ -27,7 +27,7 @@ Other hotkeys read selected text aloud, rewrite it with an LLM, or hand a task t
 - **Dictation**: text is typed while you talk on a streaming backend, or when you stop on a batch one, with your keyboard layout's own keys (AltGr and dead keys too). [Batch and streaming](docs/configuration.md#batch-and-streaming-backends)
 - **Offline, on CPU or GPU**: whisper.cpp, Parakeet and Cohere Transcribe models run on your machine; a Vulkan, CUDA or HIP build moves them to the GPU. [Offline models](docs/configuration.md#offline-models), [GPU acceleration](docs/gpu-acceleration.md)
 - **Read aloud**: select text and hear it, through Groq, Deepgram, or a local or OpenRouter speech server. [`[tts]`](docs/config-reference.md#tts)
-- **Voice + LLM**: rewrite the selection with a spoken instruction, give named instructions their own hotkeys, or clean up every dictation, with any OpenAI-compatible endpoint, local ones included. [LLM commands](docs/configuration.md#llm-commands)
+- **Voice + LLM**: rewrite the selection with a spoken instruction, give named instructions their own hotkeys, or clean up batch dictation, with any OpenAI-compatible endpoint, local ones included. [LLM commands](docs/configuration.md#llm-commands)
 - **Voice + coding agents**: give Claude Code, OpenCode, Codex or GitHub Copilot a hotkey; it works in its project, answers in a short reply spoken through `[tts]`, and an optional overlay shows what it is doing. [Agent mode](docs/agents.md)
 - **Meeting transcription**: record your mic and the system audio, then get a timestamped Markdown transcript with [speaker names](docs/recording.md#speaker-names), an optional [summary](docs/recording.md#summaries), and a read-only [MCP server](docs/recording.md#mcp-server) so an agent can search your recordings. [Recording](docs/recording.md)
 - **Setup and config**: a setup wizard, a full-screen [config editor](#configuration) that an AI agent can drive too (through `taria-mcp`, see `man whisrs`), and [profiles](docs/configuration.md#profiles) that switch the backend and other settings (offline, work) with one command.
@@ -41,7 +41,7 @@ What changed in each release: [GitHub Releases](https://github.com/y0sif/whisrs/
 curl -sSf https://y0sif.github.io/whisrs/install.sh | bash
 ```
 
-The script installs the latest release for x86_64 or aarch64 in `/usr/local/bin`, with its runtime libraries, then runs `whisrs setup`. Run it again to upgrade. Put `WHISRS_VERSION=v0.3.0` before `bash` to pin a release, or `WHISRS_MINIMAL=1` for the build without local models (cloud backends only).
+The script installs the latest release for x86_64 or aarch64 in `/usr/local/bin`, with its runtime libraries, then runs `whisrs setup`. Run it again to upgrade. Put `WHISRS_VERSION=v0.3.1` before `bash` to pin a release, or `WHISRS_MINIMAL=1` for the build without local models (cloud backends only).
 
 <details>
 <summary>Arch Linux (AUR)</summary>

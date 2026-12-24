@@ -66,15 +66,15 @@ so use the packages above and `cargo install` instead.
 
 ## Verify it worked
 
-Both binaries that run a model should link against the Vulkan loader:
+For a Vulkan build, check that both binaries link against the Vulkan loader.
 
 ```bash
 ldd "$(command -v whisrsd)" | grep vulkan
 ldd "$(command -v whisrs-engine)" | grep vulkan
 ```
 
-A command with no output means that binary is a CPU build. Then start the daemon in the
-foreground and watch it report the device it picked up:
+If either check finds no match, verify that the Vulkan build is on your `PATH`.
+Start the daemon in the foreground to see which device it uses.
 
 ```bash
 RUST_LOG=debug whisrsd
