@@ -138,6 +138,20 @@ async fn next_dictation_chunk(
     rx.recv().await
 }
 
+fn streaming_backend_error(result: Result<Result<()>, tokio::task::JoinError>) -> Option<String> {
+    match result {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => {
+            error!("streaming transcription error: {e:#}");
+            Some(format_api_error(&e))
+        }
+        Err(e) => {
+            error!("streaming backend task panicked: {e}");
+            Some(format!("transcription task panicked: {e}"))
+        }
+    }
+}
+
 /// Stream audio, monitor for auto-stop and deliver the transcript.
 pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> Result<String> {
     let StreamingPipelineParams {
@@ -197,7 +211,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
 
     // Spawn the transcription backend.
     let config_clone = config.clone();
-    let backend_task = tokio::spawn(async move {
+    let mut backend_task = tokio::spawn(async move {
         backend
             .transcribe_stream(backend_rx, text_tx, &config_clone)
             .await
@@ -358,7 +372,28 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
 
     let mut cue =
         (audio_feedback && audio_feedback_volume > 0.0).then(feedback::StartCueFilter::new);
-    while let Some(chunk) = next_dictation_chunk(&mut audio_rx, &mut cue).await {
+    // In paste mode only delivery waits for stop. Report a failed backend
+    // even if no more audio arrives, and keep listening for auto-stop.
+    let mut finished_early = false;
+    let mut stream_error = None;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            result = &mut backend_task, if paste && !finished_early => {
+                finished_early = true;
+                stream_error = streaming_backend_error(result);
+                if let Some(msg) = &stream_error {
+                    if notify_error && !cancel_flag.load(Ordering::SeqCst) {
+                        send_notification("whisrs", &format!("Transcription error: {msg}"));
+                    }
+                }
+                continue;
+            }
+            chunk = next_dictation_chunk(&mut audio_rx, &mut cue) => match chunk {
+                Some(chunk) => chunk,
+                None => break,
+            },
+        };
         // Check for auto-stop.
         if auto_stop.feed(&chunk) {
             info!("silence auto-stop triggered after {silence_timeout_ms}ms");
@@ -385,16 +420,14 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
             }
             // A short timeout can fire inside the filter's final buffer,
             // which can still contain the end of the first word.
-            if cue.is_some() {
+            if cue.is_some() && !finished_early {
                 drop(ds);
                 let _ = audio_tx.send(chunk).await;
             }
             break;
         }
 
-        // If a backend exits early, a pending paste still needs the
-        // user's stop or auto-stop before it can reach the cursor.
-        if audio_tx.send(chunk).await.is_err() && !paste {
+        if !finished_early && audio_tx.send(chunk).await.is_err() && !paste {
             break;
         }
     }
@@ -412,7 +445,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
 
     // Drain remaining audio from the capture channel into the backend.
     while let Some(chunk) = next_dictation_chunk(&mut audio_rx, &mut cue).await {
-        if audio_tx.send(chunk).await.is_err() {
+        if finished_early || audio_tx.send(chunk).await.is_err() {
             break;
         }
     }
@@ -420,21 +453,9 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     // Close the audio channel to signal end-of-stream to the backend.
     drop(audio_tx);
 
-    // Wait for backend to finish.
-    let mut stream_error: Option<String> = None;
-    match backend_task.await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            let friendly = format_api_error(&e);
-            error!("streaming transcription error: {e:#}");
-            stream_error = Some(friendly);
-        }
-        Err(e) => {
-            error!("streaming backend task panicked: {e}");
-            stream_error = Some(format!("transcription task panicked: {e}"));
-        }
+    if !finished_early {
+        stream_error = streaming_backend_error(backend_task.await);
     }
-
     drop(until_stop);
 
     // Wait for the typing side to observe the closed text channel and drain
@@ -505,10 +526,9 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         full_text
     };
 
-    // Notify user about streaming errors. Errors always pop, even with the
-    // overlay on — the overlay can't carry the failure detail.
+    // Report late errors after delivery so we can mention partial text.
     if let Some(err_msg) = &stream_error {
-        if notify_error && !cancelled {
+        if notify_error && !cancelled && !finished_early {
             if full_text.is_empty() {
                 send_notification("whisrs", &format!("Transcription error: {err_msg}"));
             } else {
@@ -561,12 +581,13 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         ds.session_language = None;
         state_tx.publish(&ds);
         let failed = paste_failed.load(Ordering::SeqCst);
-        if audio_feedback && !cancelled && !failed {
+        let failed_early = finished_early && stream_error.is_some();
+        if audio_feedback && !cancelled && !failed && !failed_early {
             feedback::play_done(audio_feedback_volume);
         }
         if failed && notify_error && !cancelled {
             send_notification("whisrs", "Could not paste dictation");
-        } else if notify_state && !cancelled {
+        } else if notify_state && !cancelled && !failed_early {
             let preview = truncate_preview(&full_text, 77);
             if !preview.is_empty() {
                 send_notification("whisrs", &format!("Done: {preview}"));
@@ -2430,8 +2451,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// A streaming backend that takes the audio and sends no text.
-    struct SilentStream;
+    /// A streaming backend that sends no text.
+    enum SilentStream {
+        Drain,
+        Refuse,
+    }
 
     #[async_trait::async_trait]
     impl TranscriptionBackend for SilentStream {
@@ -2465,6 +2489,9 @@ pub(crate) mod tests {
             _text_tx: tokio::sync::mpsc::Sender<String>,
             _config: &TranscriptionConfig,
         ) -> Result<()> {
+            if matches!(self, Self::Refuse) {
+                anyhow::bail!("connection refused");
+            }
             while audio_rx.recv().await.is_some() {}
             Ok(())
         }
@@ -2481,17 +2508,17 @@ pub(crate) mod tests {
         /// The pipeline released its cancel slot.
         released: bool,
         state: State,
+        before_stop: Vec<String>,
         toasts: Vec<String>,
         history: Vec<String>,
     }
 
     /// A streaming dictation over `samples` in 50 ms chunks, paced in
-    /// (paused) real time, on [`SilentStream`], auto-stop after 2 s. Toasts
-    /// and history are on (recorded, not shown or written, by the test
-    /// seams), the done cue and the overlay off, and nothing is typed
-    /// (`clipboard_only`). A session still recording at the end gets the
-    /// stop press.
-    async fn streaming_run(samples: &[i16]) -> StreamingRun {
+    /// (paused) real time. Stop manually if still recording at the end.
+    async fn streaming_run(
+        samples: &[i16],
+        configure: impl FnOnce(&mut StreamingPipelineParams),
+    ) -> StreamingRun {
         crate::notify::take_sent_toasts();
         take_saved_history();
         let config: Config = toml::from_str("").unwrap();
@@ -2504,9 +2531,9 @@ pub(crate) mod tests {
             ds.session_language = Some("en".into());
         }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let pipeline = tokio::spawn(run_streaming_pipeline(StreamingPipelineParams {
+        let mut params = StreamingPipelineParams {
             audio_rx: rx,
-            backend: Arc::new(SilentStream),
+            backend: Arc::new(SilentStream::Drain),
             daemon_state: Arc::clone(&daemon_state),
             window_tracker: Arc::new(whisrs::window::NoopTracker),
             state_tx: StateBus::new(),
@@ -2529,7 +2556,9 @@ pub(crate) mod tests {
             clipboard_only: true,
             terminal_classes: Vec::new(),
             history: true,
-        }));
+        };
+        configure(&mut params);
+        let pipeline = tokio::spawn(run_streaming_pipeline(params));
         let mut stopped = None;
         for (c, chunk) in samples.chunks(800).enumerate() {
             tx.send(chunk.to_vec()).unwrap();
@@ -2540,13 +2569,15 @@ pub(crate) mod tests {
                 break;
             }
         }
+        // Leave capture open without another chunk so a backend failure
+        // has to surface independently of audio arriving or stopping.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before_stop = crate::notify::take_sent_toasts();
         if stopped.is_none() {
-            daemon_state
-                .lock()
-                .await
-                .state_machine
-                .transition(Action::Toggle)
-                .unwrap();
+            let mut ds = daemon_state.lock().await;
+            assert_eq!(ds.state_machine.state(), State::Recording);
+            assert!(ds.streaming_cancel.is_some());
+            ds.state_machine.transition(Action::Toggle).unwrap();
         }
         // The capture's channel closes, as a stopped capture's does.
         drop(tx);
@@ -2558,6 +2589,7 @@ pub(crate) mod tests {
             cancelled: cancel_flag.load(Ordering::SeqCst),
             released: ds.streaming_cancel.is_none(),
             state: ds.state_machine.state(),
+            before_stop,
             toasts: crate::notify::take_sent_toasts(),
             history: take_saved_history(),
         }
@@ -2570,14 +2602,34 @@ pub(crate) mod tests {
     /// speech", which a too-quiet voice outranks.
     #[tokio::test(start_paused = true)]
     async fn a_too_quiet_streaming_dictation_says_too_quiet() {
-        let run = streaming_run(&quiet_voice(12, -70.0)).await;
+        let run = streaming_run(&quiet_voice(12, -70.0), |_| {}).await;
         assert_eq!(run.stopped, None, "{run:?}");
         assert!(!run.cancelled && run.released, "{run:?}");
+        assert!(run.before_stop.is_empty(), "{run:?}");
         assert_eq!(
             run.toasts,
             ["Nothing typed: the audio was too quiet (speech at -68 dB)"]
         );
         assert!(run.history.is_empty());
+        assert_eq!((run.state, run.text.as_str()), (State::Idle, ""));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streaming_paste_reports_backend_failure_once_before_stop() {
+        let run = streaming_run(&[], |params| {
+            params.backend = Arc::new(SilentStream::Refuse);
+            params.paste = true;
+            params.clipboard_only = false;
+            params.silence_timeout_ms = 0;
+        })
+        .await;
+        assert_eq!(
+            run.before_stop,
+            ["Transcription error: Cannot reach API. Check your internet connection"],
+            "{run:?}"
+        );
+        assert!(run.toasts.is_empty() && run.history.is_empty(), "{run:?}");
+        assert!(!run.cancelled && run.released, "{run:?}");
         assert_eq!((run.state, run.text.as_str()), (State::Idle, ""));
     }
 

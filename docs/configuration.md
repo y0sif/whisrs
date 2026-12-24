@@ -111,10 +111,10 @@ virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
   set `GTK_IM_MODULE=gtk-im-context-simple`, or set `paste = true`.
 - `key_delay_ms` (default 2) is the pause between keys. Raise it to 4 to 10 when a terminal UI
   drops characters (some Ink-based ones, such as Claude Code, do); uinput treats 0 as 1.
-- `paste = true` pastes the full text once when you stop, even on streaming backends.
-  This avoids garbled text with input methods and [non-US layouts](troubleshooting.md#garbled-output--wrong-characters-on-non-us-layouts).
-  whisrs restores the clipboard after Ctrl+V (Ctrl+Shift+V in a recognized terminal).
-  If it cannot read the clipboard as text, it falls back to typing.
+- `paste = true` pastes once at stop to avoid garbled text with input methods and [non-US layouts](troubleshooting.md#garbled-output--wrong-characters-on-non-us-layouts).
+  With notifications on, whisrs warns when a backend reports an error during recording.
+  Stop to paste any partial text or run `whisrs cancel` to discard it. whisrs restores the clipboard
+  after Ctrl+V (Ctrl+Shift+V in recognized terminals) and types if it cannot read it as text.
 - `clipboard_fallback = true` also leaves the text in the clipboard (only the untyped rest
   when a held modifier stopped the typing). `clipboard_only = true` copies and never types
   or pastes, whatever the two keys above say. `whisrs cancel` never copies anything.
