@@ -672,7 +672,11 @@ fn run_whisper_segments(
                 .map(|t| t.into_owned())
                 .unwrap_or_default(),
             no_speech_prob: f64::from(segment.no_speech_probability()),
-            avg_logprob: (tokens > 0).then(|| logprob_sum / tokens as f64),
+            avg_logprob: if tokens == 0 {
+                None
+            } else {
+                Some(logprob_sum / tokens as f64)
+            },
         });
     }
     Ok(out)
