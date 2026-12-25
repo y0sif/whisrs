@@ -267,6 +267,7 @@ const COMPOSITOR_ENV_VARS: &[&str] = &[
     "DISPLAY",
     "XAUTHORITY",
     "HYPRLAND_INSTANCE_SIGNATURE",
+    "NIRI_SOCKET",
     "SWAYSOCK",
     "UMBRIEL_SOCKET",
     "XDG_CURRENT_DESKTOP",
@@ -331,6 +332,13 @@ pub(crate) async fn import_compositor_env() {
     }
 }
 
+fn compositor_env_vars(stdout: &str) -> impl Iterator<Item = (&str, &str)> {
+    stdout
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| COMPOSITOR_ENV_VARS.contains(key))
+}
+
 /// Try to read compositor env vars from systemd's user environment.
 ///
 /// Returns a summary string of imported vars on success, or None if no
@@ -348,12 +356,10 @@ fn try_import_from_systemd() -> Option<String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut imported = Vec::new();
 
-    for line in stdout.lines() {
-        if let Some((key, value)) = line.split_once('=') {
-            if COMPOSITOR_ENV_VARS.contains(&key) && std::env::var(key).is_err() {
-                std::env::set_var(key, value);
-                imported.push(key.to_string());
-            }
+    for (key, value) in compositor_env_vars(&stdout) {
+        if std::env::var(key).is_err() {
+            std::env::set_var(key, value);
+            imported.push(key.to_string());
         }
     }
 
@@ -466,6 +472,18 @@ pub(crate) fn validate_config(config: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn systemd_compositor_env_keeps_the_display_and_tracking_socket() {
+        let env = "WAYLAND_DISPLAY=wayland-1\nPATH=/usr/bin\nNIRI_SOCKET=/run/niri.sock\n";
+        assert_eq!(
+            compositor_env_vars(env).collect::<Vec<_>>(),
+            [
+                ("WAYLAND_DISPLAY", "wayland-1"),
+                ("NIRI_SOCKET", "/run/niri.sock")
+            ]
+        );
+    }
 
     /// [`load_config_from`] on a config.toml in a temp dir, with no profile
     /// (the state file would be beside it, and is not there).
