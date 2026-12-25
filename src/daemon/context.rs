@@ -74,6 +74,9 @@ pub(crate) struct DaemonState {
     /// phrase). Setting this flag makes the typing loop discard everything
     /// instead, so `cancel` never types text. Created per recording.
     pub(crate) streaming_cancel: Option<Arc<AtomicBool>>,
+    /// Active only for opt-in, revisable dictation. The same lock that
+    /// starts a session also revokes it before another can begin.
+    pub(crate) ibus: Option<crate::ibus::Engine>,
     /// When recording started (for duration tracking).
     pub(crate) recording_started_at: Option<std::time::Instant>,
     /// The language for the active dictation session, resolved at the
@@ -125,6 +128,7 @@ impl DaemonState {
             recording_window_id: None,
             streaming_task: None,
             streaming_cancel: None,
+            ibus: None,
             recording_started_at: None,
             session_language: None,
             command_mode: None,
@@ -158,6 +162,17 @@ impl DaemonState {
                 .filter(|_| self.tts_stop.is_some() && self.tts_origin == Some(SpeakOrigin::Agent)),
         }?;
         Some(AgentVoice { name, state })
+    }
+
+    /// Clear a draft even when the detached output task is waiting for a
+    /// provider that has gone silent.
+    pub(crate) fn cancel_streaming(&mut self) {
+        if let Some(cancel) = self.streaming_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+            if let Some(engine) = &self.ibus {
+                engine.cancel();
+            }
+        }
     }
 
     /// End a streaming session's claim on `streaming_cancel`: clear the slot

@@ -932,6 +932,9 @@ pub struct InputConfig {
     /// become no-ops), so `whisrsd` never injects while this is set.
     #[serde(default)]
     pub clipboard_only: bool,
+    /// Show revisable drafts through the Whisrs IBus input source.
+    #[serde(default)]
+    pub ibus_drafts: bool,
     /// With `backend = "xtest"`, type a character the active XKB group
     /// lacks (Latin while a Hebrew layout is active, or an emoji) on a
     /// keycode the keymap leaves empty, bound to that character for the
@@ -977,6 +980,7 @@ impl Default for InputConfig {
             paste: false,
             clipboard_fallback: false,
             clipboard_only: false,
+            ibus_drafts: false,
             xtest_spare_keycodes: false,
             terminal_classes: Vec::new(),
         }

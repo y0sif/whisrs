@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -138,6 +138,10 @@ async fn toggle(
             // stop-toggle can apply it to the batch path and history too.
             let session_language = resolve_language(language, &context.config.general.language);
 
+            // Bind to the current field before opening the microphone. If
+            // it loses focus we must never refocus or type into a new field.
+            let drafts = ds.ibus.as_ref().and_then(crate::ibus::Engine::begin);
+
             // Capture focused window before recording.
             let window_id = match context.window_tracker.get_focused_window() {
                 Ok(id) => {
@@ -182,7 +186,7 @@ async fn toggle(
                 let config = build_transcription_config(&context.config, &session_language);
 
                 // Restore focus before starting the pipeline.
-                let wid_for_focus = window_id.clone();
+                let wid_for_focus = window_id.as_ref().filter(|_| drafts.is_none());
 
                 // Per-recording cancel flag: lets `handle_cancel` stop the
                 // typing loop, which keeps running detached when the outer
@@ -200,6 +204,7 @@ async fn toggle(
                     window_tracker: Arc::clone(&context.window_tracker),
                     state_tx: context.state_tx.clone(),
                     cancel_flag: Arc::clone(&cancel_flag),
+                    drafts,
                     config,
                     window_id: window_id.clone(),
                     language: session_language.clone(),
@@ -229,7 +234,7 @@ async fn toggle(
                 ds.streaming_cancel = Some(cancel_flag);
 
                 // Focus the window now (so text goes to the right place from the start).
-                if let Some(wid) = &wid_for_focus {
+                if let Some(wid) = wid_for_focus {
                     if let Err(e) = context.window_tracker.focus_window(wid) {
                         warn!("failed to pre-focus window: {e}");
                     }
@@ -510,9 +515,7 @@ fn cancel(ds: &mut DaemonState, context: &DaemonContext) -> Response {
         // flag ends the wait, the pending text is discarded, and the
         // pipeline's own tail moves the state to Idle.
         Err(_) if ds.streaming_session_draining() => {
-            if let Some(cancel) = ds.streaming_cancel.take() {
-                cancel.store(true, Ordering::SeqCst);
-            }
+            ds.cancel_streaming();
             info!("cancelled streaming session after stop; discarding untyped text");
             if context.notify_state() {
                 send_notification("whisrs", "Dictation cancelled");
@@ -556,9 +559,7 @@ fn discard_recording_session(ds: &mut DaemonState) {
         capture.stop();
         tokio::task::spawn_blocking(move || drop(capture));
     }
-    if let Some(cancel) = ds.streaming_cancel.take() {
-        cancel.store(true, Ordering::SeqCst);
-    }
+    ds.cancel_streaming();
     if let Some(task) = ds.streaming_task.take() {
         task.abort();
     }
@@ -622,6 +623,8 @@ pub(crate) fn validate_toggle_language(language: Option<String>) -> Result<Optio
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
     use whisrs::Config;
 
@@ -733,8 +736,8 @@ mod tests {
     /// contexts (that is the signal the background tasks bail on), flip the
     /// streaming cancel flag, and clear every per-session
     /// field, leaving the machine in Idle.
-    #[test]
-    fn cancel_discards_command_and_llm_command_sessions() {
+    #[tokio::test]
+    async fn cancel_discards_command_and_llm_command_sessions() {
         use crate::context::{CommandModeContext, LlmCommandContext};
 
         let mut ds = DaemonState::new();
@@ -753,6 +756,9 @@ mod tests {
         ds.session_language = Some("pl".to_string());
         let streaming_flag = Arc::new(AtomicBool::new(false));
         ds.streaming_cancel = Some(Arc::clone(&streaming_flag));
+        let (engine, _output) = crate::ibus::test_engine();
+        let session = engine.begin().unwrap();
+        ds.ibus = Some(engine);
 
         ds.state_machine.transition(Action::Cancel).unwrap(); // → Idle
         discard_recording_session(&mut ds);
@@ -769,6 +775,7 @@ mod tests {
         assert!(ds.recording_started_at.is_none());
         assert!(ds.session_language.is_none());
         assert!(ds.streaming_cancel.is_none());
+        assert!(!session.is_valid(), "the recording's draft was revoked");
         assert!(
             streaming_flag.load(Ordering::SeqCst),
             "streaming typing loop must be told to discard its tail"
@@ -948,8 +955,8 @@ mod tests {
     /// after an early pipeline error/panic) must leave a later
     /// `Transcribing` (e.g. command mode) on the plain "cannot cancel" path,
     /// and must never clear a newer session's flag.
-    #[test]
-    fn release_streaming_cancel_ends_post_stop_cancel_window() {
+    #[tokio::test]
+    async fn release_streaming_cancel_ends_post_stop_cancel_window() {
         let mut ds = DaemonState::new();
         let old_flag = Arc::new(AtomicBool::new(false));
         ds.streaming_cancel = Some(Arc::clone(&old_flag));
@@ -960,6 +967,13 @@ mod tests {
         );
         ds.state_machine.transition(Action::Toggle).unwrap(); // → Transcribing
         assert!(ds.streaming_session_draining());
+
+        let (engine, _output) = crate::ibus::test_engine();
+        let session = engine.begin().unwrap();
+        ds.ibus = Some(engine);
+        cancel(&mut ds, &hold_context());
+        assert!(!session.is_valid(), "the draining draft was revoked");
+        assert!(old_flag.load(Ordering::SeqCst));
 
         // A newer session's flag is never cleared by the old session.
         let new_flag = Arc::new(AtomicBool::new(false));

@@ -18,6 +18,7 @@ mod dictation;
 mod factory;
 #[cfg(feature = "hooks")]
 mod hooks;
+mod ibus;
 mod injection;
 mod notify;
 mod pipeline;
@@ -64,6 +65,13 @@ fn log_directives(rust_log: Option<&str>) -> String {
         Some(v) if v.contains("pulseaudio") => v.to_string(),
         Some(v) => format!("{v},pulseaudio=off"),
     }
+}
+
+fn ibus_drafts_enabled(
+    input: &whisrs::InputConfig,
+    backend: &dyn whisrs::transcription::TranscriptionBackend,
+) -> bool {
+    input.ibus_drafts && !input.paste && !input.clipboard_only && backend.draft_stream().is_some()
 }
 
 #[tokio::main]
@@ -181,7 +189,14 @@ async fn main() -> Result<()> {
         profile: crate::profile::ProfileRuntime::new(profile, profile_error),
     });
 
-    let daemon_state = Arc::new(Mutex::new(DaemonState::new()));
+    let mut state = DaemonState::new();
+    if ibus_drafts_enabled(
+        &context.config.input,
+        context.transcription_backend.as_ref(),
+    ) {
+        state.ibus = Some(ibus::Engine::start());
+    }
+    let daemon_state = Arc::new(Mutex::new(state));
 
     // Shared command channel for in-process command sources (hotkeys, tray
     // menu). One dispatch loop drains it and routes every command through
@@ -689,6 +704,30 @@ const RECORDING_MISSING: &str = "this whisrsd was built without the recording fe
 mod tests {
     use super::*;
     use clap::{error::ErrorKind, CommandFactory};
+
+    #[test]
+    fn ibus_drafts_require_opted_in_live_typing_and_a_revisable_backend() {
+        use whisrs::transcription::deepgram::{DeepgramRestBackend, DeepgramStreamingBackend};
+        use whisrs::transcription::TranscriptionBackend;
+        let stream = DeepgramStreamingBackend::new(String::new(), Default::default());
+        let rest = DeepgramRestBackend::new(String::new(), Default::default());
+        let live: &dyn TranscriptionBackend = &stream;
+        for (name, backend, ibus_drafts, paste, clipboard_only, expected) in [
+            ("off", live, false, false, false, false),
+            ("opted in", live, true, false, false, true),
+            ("paste", live, true, true, false, false),
+            ("clipboard only", live, true, false, true, false),
+            ("unsupported", &rest, true, false, false, false),
+        ] {
+            let input = whisrs::InputConfig {
+                ibus_drafts,
+                paste,
+                clipboard_only,
+                ..Default::default()
+            };
+            assert_eq!(ibus_drafts_enabled(&input, backend), expected, "{name}");
+        }
+    }
 
     /// Catches a malformed arg definition — duplicate names, conflicting
     /// shorts — the moment `Args` grows a real flag.

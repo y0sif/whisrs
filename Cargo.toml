@@ -43,6 +43,7 @@ include = [
     "/contrib/openrc/whisrs.confd",
     "/contrib/70-whisrs.rules",
     "/contrib/gnome-shell-extension/**",
+    "/contrib/ibus/whisrs.xml",
 ]
 
 [package.metadata.docs.rs]
@@ -72,8 +73,8 @@ local-whisper = ["dep:whisper-rs"]
 # `whisrs-engine` binary only (whisrsd and whisrs never link it).
 local-transcribe = ["dep:transcribe-cpp"]
 tray = ["dep:ksni", "dep:png"]
-overlay = ["dep:smithay-client-toolkit", "dep:wayland-client", "dep:tiny-skia", "dep:fontdue", "dep:zbus"]
-hooks = ["dep:zbus"]
+overlay = ["dep:smithay-client-toolkit", "dep:wayland-client", "dep:tiny-skia", "dep:fontdue"]
+hooks = []
 # The recording feature: mic + system audio recordings transcribed after the
 # stop, with speakers, names and summaries (`whisrs recording`, its tray items,
 # `[recording]`). Without it, `whisrs recording` exits with an error, the
@@ -160,7 +161,7 @@ transcribe-cpp = { version = "=0.6.0", optional = true, default-features = false
 # (feature `opus`), with no C toolchain and nothing to link at run time.
 unsafe-libopus = { version = "0.2", optional = true }
 x11rb = { version = "0.13", features = ["randr", "shape"] }
-zbus = { version = "5", optional = true }
+zbus = "5.14"
 
 [dependencies.ksni]
 version = "0.3"
