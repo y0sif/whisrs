@@ -112,9 +112,12 @@ chmod 600 ~/.config/whisrs/config.toml
 
 On GNOME and KDE whisrs cannot focus the window you started in again ([Terminal detection](configuration.md#terminal-detection) says why), so keep the target window focused until the text appears.
 
-## TUI drops characters while whisrs types
+## An app drops characters while whisrs types
 
-Some terminal UIs drop characters when whisrs types fast: raise `[input] key_delay_ms` as [Typing](configuration.md#typing) describes, then run `whisrs restart`.
+If the transcript in `whisrs log` is complete but letters go missing in a browser editor or
+terminal UI, try `key_delay_ms = 8` under `[input]`. Run `whisrs restart` and try the same
+field again. The delay applies to every app, so use the lowest value that works.
+See [Typing](configuration.md#typing) for the separate IBus issue with misplaced punctuation.
 
 ## Typing is slow on X11
 

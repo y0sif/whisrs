@@ -93,7 +93,7 @@ whisrs types through a virtual keyboard. `[input] backend = "auto"` uses the Way
 virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
 
 - `xtest` (X11 only, never picked by `auto`) types through the X server: no `/dev/uinput`
-  access needed, and `key_delay_ms = 0` drops no keys. It reads the X server's keymap and
+  access needed. It reads the X server's keymap and
   the layout active at that moment, so with two layouts (`us,il`) the text comes out right
   whichever one is active; a character the active layout lacks is pasted. A locked
   Caps Lock is turned off while it types and back on after, so its light may blink. It
@@ -109,8 +109,9 @@ virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
   1.5.29 (Ubuntu 24.04, Mint 22), XTEST puts spaces and punctuation late when a text mixes
   them with characters outside ASCII; 1.5.35 does not. A key delay is no fix: stop IBus,
   set `GTK_IM_MODULE=gtk-im-context-simple`, or set `paste = true`.
-- `key_delay_ms` (default 2) is the pause between keys. Raise it to 4 to 10 when a terminal UI
-  drops characters (some Ink-based ones, such as Claude Code, do); uinput treats 0 as 1.
+- `key_delay_ms` (default 2) is the pause after each key press and release. If an app
+  drops characters, try 4 to 10 ms. This can help in browser editors and Ink-based
+  terminal apps such as Claude Code. The uinput backend treats 0 as 1.
 - `paste = true` pastes once at stop to avoid garbled text with input methods and [non-US layouts](troubleshooting.md#garbled-output--wrong-characters-on-non-us-layouts).
   With notifications on, whisrs warns when a backend reports an error during recording.
   Stop to paste any partial text or run `whisrs cancel` to discard it. whisrs restores the clipboard
