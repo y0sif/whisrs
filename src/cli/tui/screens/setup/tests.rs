@@ -9,7 +9,7 @@ use ratatui::crossterm::event::KeyCode;
 use whisrs::config::setup::key_test::{Outcome as Checked, Source, Target, Tested};
 use whisrs::config::setup::keybind::{Binding, Compositor};
 use whisrs::config::setup::model::DownloadError;
-use whisrs::config::setup::uinput::Uinput;
+use whisrs::config::setup::uinput::{Uinput, GUIX_FIX, NIXOS_FIX};
 use whisrs::config::setup::unit::UnitFile;
 use whisrs::service::ServiceManager;
 
@@ -2098,7 +2098,7 @@ fn setup_names_what_the_active_profile_overrides() {
 }
 
 #[test]
-fn nixos_uinput_checks_require_declarative_setup() {
+fn declarative_uinput_checks_offer_advice_without_a_sudo_action() {
     let mut fixture = setup_on(Some("[general]\n"), &[("HOME", "/home/ada")]);
     press(&mut fixture.app, "j\n");
     for state in [
@@ -2109,19 +2109,37 @@ fn nixos_uinput_checks_require_declarative_setup() {
         let mut result = checks();
         result.uinput = state.clone();
         fixture.app.update(Msg::Checked(Box::new(result)));
-        setup_mut(&mut fixture).nixos = true;
-        let rows = setup(&fixture).check_rows(false);
-        assert!(rows[0].fix.is_none());
-        if state == Uinput::Ok {
-            assert_eq!(rows[0].mark, Mark::Done);
-        } else {
-            assert!(rows[0].text.contains("hardware.uinput.enable = true"));
-            assert!(rows[0].text.contains("extraGroups"));
-            assert!(rows[0].text.contains("nixos-rebuild switch"));
-            assert!(rows[0].text.contains("log out and back in"));
+        for (advice, rule, groups, apply) in [
+            (
+                NIXOS_FIX,
+                "hardware.uinput.enable = true",
+                "extraGroups",
+                "nixos-rebuild switch",
+            ),
+            (
+                GUIX_FIX,
+                "udev-rules-service",
+                "supplementary-groups",
+                "guix system reconfigure",
+            ),
+        ] {
+            setup_mut(&mut fixture).uinput_advice = Some(advice);
+            let rows = setup(&fixture).check_rows(false);
+            let row = &rows[0];
+            assert!(row.fix.is_none(), "{state:?}: {apply}");
+            if state == Uinput::Ok {
+                assert_eq!(row.mark, Mark::Done, "{apply}");
+            } else {
+                for part in [rule, groups, apply, "log out and back in"] {
+                    assert!(row.text.contains(part), "{state:?}: missing {part}");
+                }
+            }
+            assert!(
+                press(&mut fixture.app, " ").is_empty(),
+                "{state:?}: {apply}"
+            );
         }
-        assert!(press(&mut fixture.app, " ").is_empty());
-        setup_mut(&mut fixture).nixos = false;
+        setup_mut(&mut fixture).uinput_advice = None;
         let rows = setup(&fixture).check_rows(false);
         if state == Uinput::Denied {
             assert_eq!(rows[0].fix, Some(Fix::Uinput));

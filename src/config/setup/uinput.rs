@@ -1,7 +1,7 @@
 //! Access to `/dev/uinput`, which the uinput typing backend writes keys to,
-//! and the sudo commands that grant it.
+//! and how to grant it through system configuration or sudo.
 //!
-//! The commands are only returned: the TUI runs them in the plain terminal,
+//! The TUI runs the returned commands in the plain terminal,
 //! where sudo can ask for a password. None of them restarts systemd-udevd.
 
 use std::io::ErrorKind;
@@ -11,7 +11,7 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Uinput {
     Ok,
-    /// Permission denied: [`fix_commands`] grants it.
+    /// Permission denied. See [`declarative_fix`] or [`fix_commands`].
     Denied,
     /// Anything else (no such device, the module not loaded), and why.
     Other(String),
@@ -46,6 +46,29 @@ pub const NIXOS_FIX: &str = "In your NixOS configuration, set hardware.uinput.en
     and users.users.<name>.extraGroups = [ \"uinput\" ]; (replace <name> with your user). \
     Run sudo nixos-rebuild switch, then log out and back in.";
 
+/// Guix System manages udev rules and user groups together.
+pub const GUIX_FIX: &str = "On Guix System, use udev-rules-service to give the uinput group \
+    access to /dev/uinput (see docs/troubleshooting.md). Add \"uinput\" to your user's \
+    supplementary-groups. Run sudo guix system reconfigure with your configuration file, \
+    then log out and back in.";
+
+/// Instructions for systems that manage udev rules declaratively.
+pub fn declarative_fix() -> Option<&'static str> {
+    declarative_fix_at(is_nixos(), Path::new("/etc/os-release"))
+}
+
+fn declarative_fix_at(nixos: bool, os_release: &Path) -> Option<&'static str> {
+    if nixos {
+        return Some(NIXOS_FIX);
+    }
+    // Guix can also be installed as a package manager on other distributions.
+    std::fs::read_to_string(os_release)
+        .ok()?
+        .lines()
+        .any(|line| matches!(line.trim(), "ID=guix" | "ID=\"guix\"" | "ID='guix'"))
+        .then_some(GUIX_FIX)
+}
+
 /// The udev rule written when `contrib/70-whisrs.rules` is not on disk
 /// (`cargo install`): its two rules, without the comments.
 pub const UDEV_RULE: &str = "KERNEL==\"uinput\", SUBSYSTEM==\"misc\", MODE=\"0660\", GROUP=\"input\", TAG+=\"uaccess\", OPTIONS+=\"static_node=uinput\"\nKERNEL==\"uinput\", SUBSYSTEM==\"misc\", TEST==\"/usr/bin/setfacl\", RUN+=\"/usr/bin/setfacl -m g:input:rw /dev/$name\"";
@@ -55,13 +78,17 @@ pub const UDEV_RULE: &str = "KERNEL==\"uinput\", SUBSYSTEM==\"misc\", MODE=\"066
 /// `None` to write [`UDEV_RULE`]), reload the rules and apply them, then add
 /// `user` to the input group, which takes effect at the next login.
 /// Installing the rule creates `/etc/udev/rules.d`, which some distributions
-/// do not ship. Returns no commands on NixOS; use [`NIXOS_FIX`] there.
+/// do not ship. Returns no commands when [`declarative_fix`] applies.
 pub fn fix_commands(rule: Option<&Path>, user: &str) -> Vec<Vec<String>> {
-    fix_commands_for_platform(rule, user, is_nixos())
+    fix_commands_for_platform(rule, user, declarative_fix().is_some())
 }
 
-fn fix_commands_for_platform(rule: Option<&Path>, user: &str, nixos: bool) -> Vec<Vec<String>> {
-    if nixos {
+fn fix_commands_for_platform(
+    rule: Option<&Path>,
+    user: &str,
+    declarative: bool,
+) -> Vec<Vec<String>> {
+    if declarative {
         return Vec::new();
     }
     let words = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
@@ -105,12 +132,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nixos_detection_and_command_guard() {
+    fn declarative_systems_skip_the_sudo_repair() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("NIXOS");
+        let release = dir.path().join("os-release");
         assert!(!is_nixos_at(&marker));
+        assert!(declarative_fix_at(false, &release).is_none());
+        for (os, expected) in [
+            ("NAME=\"Guix System\"\nID=guix\n", Some(GUIX_FIX)),
+            ("ID=\"guix\"", Some(GUIX_FIX)),
+            ("ID='guix'", Some(GUIX_FIX)),
+            ("ID=arch\nID_LIKE=guix\n# ID=guix", None),
+            ("ID=guix-example", None),
+        ] {
+            std::fs::write(&release, os).unwrap();
+            assert_eq!(declarative_fix_at(false, &release), expected, "{os}");
+        }
         std::fs::write(&marker, "").unwrap();
-        assert!(is_nixos_at(&marker));
+        assert_eq!(
+            declarative_fix_at(is_nixos_at(&marker), &release),
+            Some(NIXOS_FIX)
+        );
         assert!(fix_commands_for_platform(None, "ada", true).is_empty());
         assert!(fix_commands_for_platform(Some(Path::new("rule")), "ada", true).is_empty());
     }
