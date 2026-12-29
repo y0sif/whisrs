@@ -802,7 +802,7 @@ fn default_vad() -> String {
 /// On X11, uinput keys pass through the kernel's evdev queue to the X
 /// server, and a fast burst overflows it: the server drops the rest of the
 /// text. The opt-in XTEST backend sends keys straight to the X server
-/// instead, so nothing is dropped even at `key_delay_ms = 0`. `auto` never
+/// instead, bypassing that queue even at `key_delay_ms = 0`. `auto` never
 /// picks it. It refuses to start on Xwayland and when an XKB option moved
 /// Shift or Ctrl.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -889,8 +889,7 @@ pub struct InputConfig {
     /// to uinput. Set this to `wayland-vk` to fix garbled bilingual /
     /// code-switching dictation on Wayland, where the uinput
     /// backend can only emit characters present in the active XKB layout.
-    /// On X11, `xtest` types through the X server instead of uinput, so
-    /// `key_delay_ms = 0` drops no keys.
+    /// On X11, `xtest` types through the X server and allows `key_delay_ms = 0`.
     #[serde(default)]
     pub backend: InjectorBackend,
     /// Inject text by clipboard paste (Ctrl+V) instead of typing keystrokes.

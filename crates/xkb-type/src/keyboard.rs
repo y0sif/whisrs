@@ -309,9 +309,9 @@ impl Keyboard {
     /// Create a keyboard that injects through the X server's XTEST extension
     /// instead of uinput, with auto-detected layout and clipboard.
     ///
-    /// XTEST events go straight to the X server, which processes them in
-    /// order, so nothing is dropped however fast they are sent: `key_delay`
-    /// can be zero. Needs no `/dev/uinput` access and no settle delay.
+    /// The X server processes XTEST events in order even with a zero
+    /// `key_delay`. Some applications need a delay to keep up.
+    /// Needs no `/dev/uinput` access and no settle delay.
     ///
     /// Each character is typed on the key that gives it in the X server's
     /// keymap and its active XKB group; one the group lacks is pasted, or,

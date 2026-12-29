@@ -99,8 +99,8 @@ The default `[input] backend = "auto"` uses the Wayland virtual keyboard or fall
   If the text needs more spare keys than available, each extra group takes about 150 ms.
 - IBus 1.5.29 (Ubuntu 24.04, Mint 22) can reorder XTEST punctuation and spaces in non-ASCII text even with a delay.
   Use IBus 1.5.35, stop IBus, set `GTK_IM_MODULE=gtk-im-context-simple` or set `paste = true`.
-- `key_delay_ms` (default 2) is the pause between keys. Raise it to 4 to 10 when a terminal UI
-  drops characters (some Ink-based ones, such as Claude Code, do); uinput treats 0 as 1.
+- `key_delay_ms` sets the pause after each key press and release (default 2 ms).
+  Try 4 to 10 ms if an app drops characters. uinput waits at least 1 ms.
 - `paste = true` pastes once at stop to avoid garbled text with input methods and [non-US layouts](troubleshooting.md#garbled-output--wrong-characters-on-non-us-layouts).
   On a backend error, whisrs warns if notifications are on. Stop to paste partial text or run `whisrs cancel` to discard it.
   whisrs restores the clipboard after Ctrl+V (Ctrl+Shift+V in recognized terminals) and types if it cannot read it as text.
