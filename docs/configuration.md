@@ -307,11 +307,11 @@ than real time, typing lags behind your speech and the last words arrive after y
 
 Lemonade finalizes each phrase at a pause with `turn_detection = "server-vad"`, while
 `"manual-commit"` waits until you stop or [auto-stop](#batch-and-streaming-backends) fires.
-`whisrs setup` fills in Lemonade's `url`, `ws://localhost:12345/realtime`; Lemonade must
-load the model (not only `pull` it), or it returns empty text. NVIDIA's Nemotron 3.5 ASR
-Streaming in [`nemo-speech`](../contrib/asr-sidecars/nemo-speech/) works with `lemonade`
-too, run with `--endpointing` to finalize each phrase at a pause. On GNOME, the separate
-[whisrs-ibus](https://github.com/deebot/whisrs-ibus) shows Lemonade's drafts as you talk.
+`whisrs setup` fills in `ws://localhost:12345/realtime`. Load the model after `pull` or Lemonade returns empty text.
+Enable [live drafts](#typing) with IBus or Fcitx 5, or use [whisrs-ibus](https://github.com/deebot/whisrs-ibus) on GNOME.
+
+The `lemonade` profile also works with NVIDIA's Nemotron 3.5 ASR Streaming in
+[`nemo-speech`](../contrib/asr-sidecars/nemo-speech/). Run it with `--endpointing` to finalize each phrase at a pause.
 
 ## Read aloud
 
