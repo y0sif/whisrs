@@ -2484,7 +2484,8 @@ mod tests {
             std::process::Command::new("systemd-run")
                 .args(claude::scope_args(
                     Some(&unit),
-                    true,
+                    // The script only uses $!. Older systemd-run rejects --expand-environment=no.
+                    false,
                     "sh",
                     &[
                         "-c".to_string(),
