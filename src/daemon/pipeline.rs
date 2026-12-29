@@ -82,7 +82,7 @@ pub(crate) struct StreamingPipelineParams {
     pub(crate) window_tracker: Arc<dyn WindowTracker>,
     pub(crate) state_tx: StateBus,
     pub(crate) cancel_flag: Arc<AtomicBool>,
-    pub(crate) drafts: Option<crate::ibus::Session>,
+    pub(crate) drafts: Option<crate::drafts::Session>,
 
     // Per-session values captured when recording started.
     pub(crate) config: TranscriptionConfig,
@@ -270,11 +270,11 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
             if let Err(e) = result {
                 if !typing_cancel.load(Ordering::SeqCst) {
                     sink_failed.store(true, Ordering::SeqCst);
-                    warn!("IBus dictation interrupted: {e:#}");
+                    warn!("Dictation interrupted: {e:#}");
                     if notify_error {
                         send_notification(
                             "whisrs",
-                            "IBus dictation interrupted. Check the focused field.",
+                            "Dictation interrupted. Check the focused field.",
                         );
                     }
                 }
@@ -660,11 +660,11 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     Ok(full_text)
 }
 
-/// Drafts update the IBus popup. Only final phrases enter the transcript.
+/// Drafts update the input method popup. Only final phrases enter the transcript.
 /// Keep finals in order with their drafts instead of delaying them in the
-/// typing batcher. A failed IBus send must not be retried as keystrokes.
+/// typing batcher. A failed commit must not be retried as keystrokes.
 async fn compose_drafts(
-    mut session: crate::ibus::Session,
+    mut session: crate::drafts::Session,
     mut events: tokio::sync::mpsc::Receiver<StreamEvent>,
     cancel: &AtomicBool,
     filler_filter: Option<&FillerFilter>,
@@ -677,7 +677,7 @@ async fn compose_drafts(
         if cancel.load(Ordering::SeqCst) {
             break;
         }
-        anyhow::ensure!(session.is_valid(), "IBus input context changed");
+        anyhow::ensure!(session.is_valid(), "input context changed");
         let is_final = matches!(event, StreamEvent::Final(_));
         let mut text = match event {
             StreamEvent::Draft(text) => clean_streaming_text(text, None, None),
@@ -2762,7 +2762,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn drafts_are_replaced_and_only_commits_reach_history() {
         for (case, lost) in [("focused", false), ("lost field", true)] {
-            let (engine, mut output) = crate::ibus::test_engine();
+            let (engine, mut output) = crate::drafts::test_engine();
             let run = streaming_run(&[], |params| {
                 params.backend = Arc::new(TestStream::Drafts);
                 params.clipboard_only = false;

@@ -329,7 +329,7 @@ fn defaults() -> toml::Table {
     }
     let source: String = tables.iter().map(|t| format!("[{t}]\n")).collect();
     let config: Config = toml::from_str(&source).expect("every table parses empty");
-    toml::Table::try_from(config).expect("Config serializes")
+    super::form::defaults_table(config).expect("Config serializes")
 }
 
 /// One entry of `entries` with only its required keys set, serialized.

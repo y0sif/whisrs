@@ -243,6 +243,13 @@ pub const INPUT_BACKENDS: &[Entry] = &[
     ("xtest", "the X server's XTEST (X11, fastest)"),
 ];
 
+/// `[input] drafts`.
+pub const DRAFT_PROVIDERS: &[Entry] = &[
+    ("off", "no draft popup"),
+    ("ibus", "Whisrs IBus input source"),
+    ("fcitx5", "Whisrs addon for Fcitx 5"),
+];
+
 /// `[overlay] theme`.
 pub const OVERLAY_THEMES: &[Entry] = &[
     ("carbon", "soft white and teal"),

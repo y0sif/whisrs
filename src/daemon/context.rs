@@ -76,7 +76,7 @@ pub(crate) struct DaemonState {
     pub(crate) streaming_cancel: Option<Arc<AtomicBool>>,
     /// Active only for opt-in, revisable dictation. The same lock that
     /// starts a session also revokes it before another can begin.
-    pub(crate) ibus: Option<crate::ibus::Engine>,
+    pub(crate) drafts: Option<crate::drafts::Engine>,
     /// When recording started (for duration tracking).
     pub(crate) recording_started_at: Option<std::time::Instant>,
     /// The language for the active dictation session, resolved at the
@@ -128,7 +128,7 @@ impl DaemonState {
             recording_window_id: None,
             streaming_task: None,
             streaming_cancel: None,
-            ibus: None,
+            drafts: None,
             recording_started_at: None,
             session_language: None,
             command_mode: None,
@@ -169,7 +169,7 @@ impl DaemonState {
     pub(crate) fn cancel_streaming(&mut self) {
         if let Some(cancel) = self.streaming_cancel.take() {
             cancel.store(true, Ordering::SeqCst);
-            if let Some(engine) = &self.ibus {
+            if let Some(engine) = &self.drafts {
                 engine.cancel();
             }
         }

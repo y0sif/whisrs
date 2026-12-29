@@ -1,166 +1,25 @@
 //! IBus input source for dictation. Ordinary keys pass through.
 //! Drafts stay in the IBus panel. Starting a preedit can delete a selection
 //! in GTK before the user has a chance to cancel.
-//! One task handles focus changes and output in order. Each session leases
-//! one focused field. Revocation is synchronous, including on cancellation.
-//! CommitText is a signal without a receipt. Never replay it on failure.
+//! CommitText is a signal without a receipt.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
 
 use anyhow::{ensure, Context, Result};
 use futures_util::TryStreamExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tracing::debug;
 use zbus::fdo::{DBusProxy, RequestNameFlags, RequestNameReply};
 use zbus::zvariant::{ObjectPath, Value};
 use zbus::{Connection, Message, MessageStream};
+
+use super::{popup_line, Request, State, BUS_TIMEOUT};
 
 const NAME: &str = "org.freedesktop.IBus.Whisrs";
 const ENGINE: &str = "org.freedesktop.IBus.Engine";
 const FACTORY: &str = "/org/freedesktop/IBus/Factory";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-const BUS_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[derive(Clone)]
-pub(crate) struct Engine {
-    tx: mpsc::UnboundedSender<Request>,
-    state: Arc<Mutex<State>>,
-}
-
-#[derive(Default)]
-struct State {
-    ready: bool,
-    next: u64,
-    active: Option<u64>,
-}
-
-pub(crate) struct Session {
-    engine: Engine,
-    id: u64,
-}
-
-struct Request {
-    id: u64,
-    text: String,
-    commit: bool,
-    done: Option<oneshot::Sender<()>>,
-}
-
-impl Engine {
-    fn channel() -> (Self, mpsc::UnboundedReceiver<Request>) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (
-            Self {
-                tx,
-                state: Arc::default(),
-            },
-            rx,
-        )
-    }
-
-    pub(crate) fn start() -> Self {
-        let (engine, mut rx) = Self::channel();
-        let shared = Arc::clone(&engine.state);
-        tokio::spawn(async move {
-            while !rx.is_closed() {
-                if let Err(error) = serve(&mut rx, &shared).await {
-                    debug!(%error, "IBus drafts unavailable");
-                }
-                shared.lock().unwrap().invalidate(false);
-                while rx.try_recv().is_ok() {}
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        });
-        engine
-    }
-
-    pub(crate) fn begin(&self) -> Option<Session> {
-        let mut state = self.state.lock().unwrap();
-        if self.tx.is_closed() || !state.ready || state.active.is_some() {
-            return None;
-        }
-        state.next += 1;
-        state.active = Some(state.next);
-        Some(Session {
-            engine: self.clone(),
-            id: state.next,
-        })
-    }
-
-    pub(crate) fn cancel(&self) {
-        self.revoke(None);
-    }
-
-    fn revoke(&self, owner: Option<u64>) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(id) = state
-            .active
-            .filter(|id| owner.is_none_or(|owner| owner == *id))
-        {
-            state.active = None;
-            // A new session cannot enqueue a draft ahead of this clear.
-            let _ = self.tx.send(Request {
-                id,
-                text: String::new(),
-                commit: false,
-                done: None,
-            });
-        }
-    }
-}
-
-impl State {
-    fn invalidate(&mut self, ready: bool) {
-        self.ready = ready;
-        self.active = None;
-    }
-}
-
-impl Session {
-    pub(crate) fn is_valid(&self) -> bool {
-        !self.engine.tx.is_closed() && self.engine.state.lock().unwrap().active == Some(self.id)
-    }
-
-    pub(crate) async fn draft(&mut self, text: &str) -> Result<()> {
-        self.send(text, false).await
-    }
-
-    pub(crate) async fn clear(&mut self) -> Result<()> {
-        self.draft("").await
-    }
-
-    pub(crate) async fn commit(&mut self, text: &str) -> Result<()> {
-        self.send(text, true).await
-    }
-
-    async fn send(&self, text: &str, commit: bool) -> Result<()> {
-        let (done, receipt) = oneshot::channel();
-        {
-            let state = self.engine.state.lock().unwrap();
-            ensure!(state.active == Some(self.id), "IBus input context changed");
-            self.engine
-                .tx
-                .send(Request {
-                    id: self.id,
-                    text: text.to_owned(),
-                    commit,
-                    done: Some(done),
-                })
-                .ok()
-                .context("IBus unavailable")?;
-        }
-        receipt.await.context("IBus input context lost")
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.engine.revoke(Some(self.id));
-    }
-}
 
 #[derive(Default)]
 struct Focus {
@@ -236,7 +95,7 @@ struct Source<'a> {
     visible: Option<u64>,
 }
 
-async fn serve(
+pub(super) async fn serve(
     requests: &mut mpsc::UnboundedReceiver<Request>,
     state: &Mutex<State>,
 ) -> Result<()> {
@@ -277,20 +136,12 @@ async fn serve(
 
 impl Source<'_> {
     async fn deliver(&mut self, req: Request) -> Result<()> {
-        let Some(done) = req.done else {
-            if self.visible == Some(req.id) {
-                self.clear().await?;
-            }
-            return Ok(());
-        };
-        let state = self.state;
-        let valid = || !done.is_closed() && state.lock().unwrap().active == Some(req.id);
-        if !valid() {
+        if !req.valid(self.state, self.visible) {
             return Ok(());
         }
         if req.commit || req.text.is_empty() {
             self.clear().await?;
-            if !valid() {
+            if !req.valid(self.state, self.visible) {
                 return Ok(());
             }
             if !req.text.is_empty() {
@@ -308,7 +159,9 @@ impl Source<'_> {
             self.popup(&req.text).await?;
             self.visible = Some(req.id);
         }
-        let _ = done.send(());
+        if let Some(done) = req.done {
+            let _ = done.send(());
+        }
         Ok(())
     }
 
@@ -397,20 +250,7 @@ impl Source<'_> {
 }
 
 fn popup_signal(draft: &str) -> (&'static str, (Value<'static>, bool)) {
-    const LIMIT: usize = 60;
-    let mut line = draft.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() > LIMIT {
-        // Reserve one character for the ellipsis. Prefer whole words, but
-        // keep the tail even in languages without spaces.
-        let start = line.char_indices().rev().nth(LIMIT - 2).unwrap().0;
-        let tail = &line[start..];
-        let words = if line[..start].ends_with(' ') {
-            tail
-        } else {
-            tail.split_once(' ').map_or(tail, |(_, rest)| rest)
-        };
-        line = format!("…{words}");
-    }
+    let line = popup_line(draft);
     let visible = !line.is_empty();
     ("UpdateAuxiliaryText", (text(line), visible))
 }
@@ -449,22 +289,6 @@ fn drafts_use_a_single_line_panel_without_starting_preedit() {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_engine() -> (Engine, mpsc::UnboundedReceiver<(bool, String)>) {
-    let (engine, mut rx) = Engine::channel();
-    engine.state.lock().unwrap().ready = true;
-    let (tx, events) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Some(req) = rx.recv().await {
-            let _ = tx.send((req.commit, req.text));
-            if let Some(done) = req.done {
-                let _ = done.send(());
-            }
-        }
-    });
-    (engine, events)
-}
-
 #[tokio::test]
 async fn revoked_session_cannot_write_or_clear_its_successor() -> Result<()> {
     let call = |member| Message::method_call("/engine", member).unwrap();
@@ -497,7 +321,7 @@ async fn revoked_session_cannot_write_or_clear_its_successor() -> Result<()> {
         ("PIN", Some(content(9, 0)), false),
         ("private", Some(content(0, 1 << 11)), false),
     ] {
-        let (engine, mut events) = test_engine();
+        let (engine, mut events) = super::test_engine();
         let mut old = engine.begin().expect(name);
         if let Some(msg) = msg {
             let mut focus = Focus {

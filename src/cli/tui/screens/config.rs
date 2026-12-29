@@ -529,6 +529,10 @@ pub fn save_profile(screen: &ConfigScreen, paths: &Paths) -> Result<ProfileSaved
         .parse()
         .map_err(|_| format!("{label} is not valid TOML any more: e opens it to fix it, then w"))?;
     let file = profile::read_table(&text).unwrap_or_default();
+    // A provider choice supersedes the old boolean switch. Never write both.
+    if edit.added.contains("input.drafts") || edit.removed.contains("input.drafts") {
+        remove_leaf(&mut doc, "input.ibus_drafts");
+    }
     for path in &edit.removed {
         remove_leaf(&mut doc, path);
     }
@@ -2115,7 +2119,17 @@ impl ConfigScreen {
                 ),
             );
         }
-        let result = self.form.set(path, value);
+        // Cycling back to an implicit Off undoes a base edit. A profile
+        // can still pin Off independently of config.toml.
+        let result = if self.profile.is_none()
+            && path == "input.drafts"
+            && self.form.saved(path).is_none()
+            && value.as_ref().and_then(Value::as_str) == Some("off")
+        {
+            self.form.reset(path)
+        } else {
+            self.form.set(path, value)
+        };
         if result.is_ok() && path == "llm.api_url" {
             self.refresh_profile_model();
             if self.form.value(path).and_then(Value::as_str) != Some(LLAMA_CPP_URL) {
@@ -4382,7 +4396,25 @@ mod tests {
 
     #[test]
     fn choices_toggles_and_numbers_change_in_place() {
+        use whisrs::config::DraftProvider::{Fcitx5, Ibus, Off};
         let mut fixture = app("");
+        open(&mut fixture, "Typing");
+        to_row(&mut fixture, "drafts");
+        for (keys, expected) in [
+            ("l", Ibus),
+            ("l", Fcitx5),
+            ("l", Off),
+            ("l", Ibus),
+            ("x", Off),
+        ] {
+            press(&mut fixture.app, keys);
+            assert_eq!(config(&fixture).input.drafts(), expected, "{expected:?}");
+            assert_eq!(
+                fixture.app.config.is_dirty(),
+                expected != Off,
+                "{keys} to {expected:?}"
+            );
+        }
         open(&mut fixture, "General");
         to_row(&mut fixture, "notifications");
         press(&mut fixture.app, " ");
@@ -6072,6 +6104,21 @@ mod profile_tests {
         // A save with nothing to save says so.
         assert!(press(&mut fixture.app, "w").is_empty());
         assert_eq!(said(&fixture).text, "no changes to save");
+
+        let base = mockup_with("[input]\ndrafts = \"off\"\n");
+        let profiles = &[("voice", "[input]\nibus_drafts = true\n")];
+        let mut f = entered(with_profiles(base, profiles, None), "voice");
+        section(&mut f, "Typing");
+        to(&mut f, "input.drafts");
+        for (key, expected) in [
+            ("l", "[input]\ndrafts = \"fcitx5\""),
+            ("l", "[input]\ndrafts = \"off\""),
+            ("x", ""),
+        ] {
+            press(&mut f.app, key);
+            save(&mut f);
+            assert_eq!(file(&f, "voice").trim(), expected, "{key}");
+        }
     }
 
     /// `x` takes a key out of the profile, back to config.toml's value; on
