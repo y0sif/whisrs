@@ -116,9 +116,9 @@ in `whisrs config` under Typing. Leave `paste` and `clipboard_only` off. Install
 [whisrs.xml](../contrib/ibus/whisrs.xml) in `/usr/share/ibus/component/`, log out and back in,
 then run `whisrs restart`. On GNOME add **English > English (Whisrs)** in Settings > Keyboard > Input Sources.
 
-Select Whisrs before focusing a text field. Words can change until each phrase is final.
-Cancelling or leaving the field drops the draft and keeps completed phrases. If drafts
-are unavailable when dictation starts, whisrs types as usual.
+Select Whisrs before focusing a text field. The IBus panel shows the latest words in a popup.
+Only final phrases enter the field. Cancelling or leaving the field dismisses the draft.
+If drafts are unavailable when dictation starts, whisrs types as usual.
 
 ## Terminal detection
 

@@ -1,4 +1,6 @@
-//! IBus input source for inline dictation. Ordinary keys pass through.
+//! IBus input source for dictation. Ordinary keys pass through.
+//! Drafts stay in the IBus panel. Starting a preedit can delete a selection
+//! in GTK before the user has a chance to cancel.
 //! One task handles focus changes and output in order. Each session leases
 //! one focused field. Revocation is synchronous, including on cancellation.
 //! CommitText is a signal without a receipt. Never replay it on failure.
@@ -298,12 +300,12 @@ impl Source<'_> {
                         self.path.as_str(),
                         ENGINE,
                         "CommitText",
-                        &text(&req.text),
+                        &text(req.text),
                     )
                     .await?;
             }
         } else {
-            preedit(&self.bus, &self.path, &req.text).await?;
+            self.popup(&req.text).await?;
             self.visible = Some(req.id);
         }
         let _ = done.send(());
@@ -312,8 +314,16 @@ impl Source<'_> {
 
     async fn clear(&mut self) -> Result<()> {
         if self.visible.take().is_some() {
-            preedit(&self.bus, &self.path, "").await?;
+            self.popup("").await?;
         }
+        Ok(())
+    }
+
+    async fn popup(&self, draft: &str) -> Result<()> {
+        let (signal, body) = popup_signal(draft);
+        self.bus
+            .emit_signal(None::<&str>, self.path.as_str(), ENGINE, signal, &body)
+            .await?;
         Ok(())
     }
 
@@ -386,25 +396,57 @@ impl Source<'_> {
     }
 }
 
-async fn preedit(bus: &Connection, path: &str, draft: &str) -> Result<()> {
-    // IBus counts characters, not UTF-8 bytes. Mode 0 clears on focus loss.
-    let cursor = draft.chars().count() as u32;
-    bus.emit_signal(
-        None::<&str>,
-        path,
-        ENGINE,
-        "UpdatePreeditText",
-        &(text(draft), cursor, !draft.is_empty(), 0u32),
-    )
-    .await?;
-    Ok(())
+fn popup_signal(draft: &str) -> (&'static str, (Value<'static>, bool)) {
+    const LIMIT: usize = 60;
+    let mut line = draft.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > LIMIT {
+        // Reserve one character for the ellipsis. Prefer whole words, but
+        // keep the tail even in languages without spaces.
+        let start = line.char_indices().rev().nth(LIMIT - 2).unwrap().0;
+        let tail = &line[start..];
+        let words = if line[..start].ends_with(' ') {
+            tail
+        } else {
+            tail.split_once(' ').map_or(tail, |(_, rest)| rest)
+        };
+        line = format!("…{words}");
+    }
+    let visible = !line.is_empty();
+    ("UpdateAuxiliaryText", (text(line), visible))
 }
 
 // IBusSerializable prefixes every object with its class and attachments.
-fn text(s: &str) -> Value<'_> {
+fn text(s: String) -> Value<'static> {
     let empty = HashMap::<&str, Value<'_>>::new();
     let attrs = Value::from(("IBusAttrList", empty.clone(), Vec::<Value<'_>>::new()));
     Value::from(("IBusText", empty, s, attrs))
+}
+
+#[test]
+fn drafts_use_a_single_line_panel_without_starting_preedit() {
+    let limit = "語".repeat(60);
+    let long = format!("新{limit}");
+    for (name, draft, expected, visible) in [
+        ("clear", "", String::new(), false),
+        ("revision", " one\r\n two ", "one two".into(), true),
+        ("fits", &limit, limit.clone(), true),
+        ("no spaces", &long, format!("…{}", "語".repeat(59)), true),
+        (
+            "whole words",
+            &format!("{long} last words"),
+            "…last words".into(),
+            true,
+        ),
+    ] {
+        let (signal, (payload, show)) = popup_signal(draft);
+        assert_eq!(signal, "UpdateAuxiliaryText", "{name}");
+        assert_eq!(show, visible, "{name}");
+        let Value::Structure(message) = payload else {
+            panic!("{name}: expected IBusText")
+        };
+        assert_eq!(message.fields()[0], Value::from("IBusText"), "{name}");
+        assert_eq!(message.fields()[2], Value::from(expected), "{name}");
+    }
 }
 
 #[cfg(test)]

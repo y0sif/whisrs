@@ -932,7 +932,7 @@ pub struct InputConfig {
     /// become no-ops), so `whisrsd` never injects while this is set.
     #[serde(default)]
     pub clipboard_only: bool,
-    /// Show revisable drafts through the Whisrs IBus input source.
+    /// Show revisable drafts in the Whisrs IBus popup.
     #[serde(default)]
     pub ibus_drafts: bool,
     /// With `backend = "xtest"`, type a character the active XKB group

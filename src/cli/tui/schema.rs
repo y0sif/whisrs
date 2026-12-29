@@ -881,7 +881,7 @@ const TYPING: &[Field] = &[
         "input.ibus_drafts",
         "IBus drafts",
         Kind::Bool,
-        "Show drafts with the Whisrs IBus input source for Lemonade or deepgram-streaming. \
+        "Show a draft popup with the Whisrs IBus input source for Lemonade or deepgram-streaming. \
          Ignored with paste or clipboard_only.",
     ),
     field(

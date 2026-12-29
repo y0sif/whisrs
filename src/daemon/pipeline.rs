@@ -660,7 +660,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     Ok(full_text)
 }
 
-/// A draft replaces the field's preedit, never the committed transcript.
+/// Drafts update the IBus popup. Only final phrases enter the transcript.
 /// Keep finals in order with their drafts instead of delaying them in the
 /// typing batcher. A failed IBus send must not be retried as keystrokes.
 async fn compose_drafts(

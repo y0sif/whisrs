@@ -411,6 +411,11 @@ mod tests {
         serde_json::json!({ "type": format!("input_audio_buffer.{event}") })
     }
 
+    enum CloseAt {
+        WhileStreaming,
+        AfterCommit,
+    }
+
     #[derive(Default)]
     struct StreamCase {
         name: &'static str,
@@ -424,8 +429,7 @@ mod tests {
         after_commit: Vec<Value>,
         /// How long the server stays quiet after the first of those events.
         quiet_after_first: Duration,
-        /// The server closes the socket after those events, as llama.cpp does.
-        closes: bool,
+        close: Option<CloseAt>,
         typed_tail: &'static [&'static str],
         session_rate: Option<u32>,
         error: Option<&'static str>,
@@ -439,6 +443,21 @@ mod tests {
             ..Default::default()
         };
         let cases = [
+            StreamCase {
+                name: "server closes during a draft after a final",
+                live: vec![completed("a", "first"), delta("b", "unfinished")],
+                drafts: Some(vec![Final("first".into()), Draft("unfinished".into())]),
+                close: Some(CloseAt::WhileStreaming),
+                error: Some("closed while audio was still streaming"),
+                ..lemonade()
+            },
+            StreamCase {
+                name: "server closes after stop with no pending draft",
+                live: vec![completed("a", "first")],
+                drafts: Some(vec![Final("first".into())]),
+                close: Some(CloseAt::AfterCommit),
+                ..lemonade()
+            },
             StreamCase {
                 name: "draft starts after commit acknowledgement",
                 drafts: Some(vec![]),
@@ -633,7 +652,7 @@ mod tests {
                 live: vec![untagged("first"), buffer("speech_stopped")],
                 typed_live: &["first"],
                 after_commit: vec![buffer("cleared")],
-                closes: true,
+                close: Some(CloseAt::AfterCommit),
                 error: Some("closed before final completion"),
                 ..lemonade()
             },
@@ -656,7 +675,7 @@ mod tests {
                     completed("item_1", " Hello there friend"),
                 ],
                 quiet_after_first: Duration::from_millis(2500),
-                closes: true,
+                close: Some(CloseAt::AfterCommit),
                 typed_tail: &[" friend"],
                 session_rate: Some(16_000),
                 drafts: None,
@@ -673,11 +692,12 @@ mod tests {
             let addr = listener
                 .local_addr()
                 .unwrap_or_else(|e| panic!("{name}: address: {e}"));
+            let early_close = matches!(case.close, Some(CloseAt::WhileStreaming));
             let (live, after_commit, quiet, closes) = (
                 case.live,
                 case.after_commit,
                 case.quiet_after_first,
-                case.closes,
+                case.close.is_some(),
             );
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -692,7 +712,14 @@ mod tests {
                         .unwrap();
                 }
 
-                let commit = recv_json(&mut ws).await;
+                if !early_close {
+                    assert_eq!(
+                        recv_json(&mut ws).await,
+                        serde_json::json!({ "type": "input_audio_buffer.commit" }),
+                        "{name}: the end-of-stream commit"
+                    );
+                }
+                let close_is_only_reply = closes && after_commit.is_empty();
                 for (i, event) in after_commit.into_iter().enumerate() {
                     ws.send(Message::Text(event.to_string().into()))
                         .await
@@ -707,10 +734,10 @@ mod tests {
                 match ws.next().await {
                     Some(Ok(Message::Close(_))) | None => {}
                     Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)))
-                        if closes && case.error.is_some() => {}
+                        if close_is_only_reply || (closes && case.error.is_some()) => {}
                     other => panic!("{name}: expected the client's close, got {other:?}"),
                 }
-                (session, commit)
+                session
             });
 
             let mut backend = OpenAiCompatibleRealtimeBackend::new(
@@ -758,7 +785,10 @@ mod tests {
                 assert_eq!(event, Some(expected), "{name}: while streaming");
             }
 
-            drop(audio_tx);
+            // Keep the microphone open until the client observes the early close.
+            if !early_close {
+                drop(audio_tx);
+            }
             let mut tail = Vec::new();
             while let Some(text) = timeout(Duration::from_secs(5), text_rx.recv())
                 .await
@@ -786,7 +816,7 @@ mod tests {
                 (expected, _) => panic!("{name}: expected error {expected:?}, got {result:?}"),
             }
 
-            let (session, commit) = server
+            let session = server
                 .await
                 .unwrap_or_else(|e| panic!("{name}: server: {e}"));
             assert_eq!(session["type"], "session.update", "{name}");
@@ -799,11 +829,6 @@ mod tests {
                 session["session"]["audio"]["input"]["format"].get("rate"),
                 case.session_rate.map(Value::from).as_ref(),
                 "{name}: session input rate"
-            );
-            assert_eq!(
-                commit,
-                serde_json::json!({ "type": "input_audio_buffer.commit" }),
-                "{name}: the end-of-stream commit"
             );
         }
     }

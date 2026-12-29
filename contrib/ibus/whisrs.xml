@@ -10,7 +10,7 @@
     <engine>
       <name>whisrs</name>
       <longname>Whisrs</longname>
-      <description>Inline dictation drafts</description>
+      <description>Dictation drafts in an IBus popup</description>
       <language>en</language>
       <layout>default</layout>
       <license>MIT</license>

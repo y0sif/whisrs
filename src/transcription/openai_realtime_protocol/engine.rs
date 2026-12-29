@@ -695,6 +695,13 @@ impl OpenAiRealtimeProtocolEngine {
                 }
             }
             Ok(tungstenite::Message::Close(_)) => {
+                if state.drafts && !state.input_closed && profile == OpenAiRealtimeProfile::Lemonade
+                {
+                    anyhow::bail!(
+                        "realtime transcription endpoint {} closed while audio was still streaming",
+                        self.config.endpoint_display
+                    );
+                }
                 if state.awaiting_post_commit_completion() {
                     if state.can_finalize_without_post_commit_completion() {
                         warn!(
