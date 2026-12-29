@@ -878,10 +878,10 @@ const TYPING: &[Field] = &[
         "Only copy the text to the clipboard, never type it.",
     ),
     field(
-        "input.ibus_drafts",
-        "IBus drafts",
-        Kind::Bool,
-        "Show a draft popup with the Whisrs IBus input source for Lemonade or deepgram-streaming. \
+        "input.drafts",
+        "drafts",
+        Kind::Choice(catalog::DRAFT_PROVIDERS),
+        "Show a draft popup for Lemonade or deepgram-streaming. \
          Ignored with paste or clipboard_only.",
     ),
     field(
@@ -1645,7 +1645,7 @@ mod tests {
                 paste: true,
                 clipboard_fallback: true,
                 clipboard_only: true,
-                ibus_drafts: true,
+                drafts: Some(whisrs::config::DraftProvider::Ibus),
                 xtest_spare_keycodes: true,
                 terminal_classes: vec!["kitty".into()],
             },
@@ -1903,7 +1903,7 @@ mod tests {
 
     /// The names serde also accepts for a field or section, which are not
     /// keys of their own.
-    const ALIASES: &[&str] = &["local", "asr", "vibevoice", "read"];
+    const ALIASES: &[&str] = &["local", "asr", "vibevoice", "read", "ibus_drafts"];
 
     /// Every field of every section has a row, read from the types rather
     /// than from a config: a new `Option` field left `None` above would

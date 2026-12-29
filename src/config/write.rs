@@ -449,6 +449,19 @@ fn changes_only(
     let keep = keep_changes(after, sides, "", &raw);
     let mut fresh = fresh.clone();
     retain(fresh.as_table_mut(), &keep);
+    // Leave an unchanged switch in place, including its comments and order.
+    // Only a provider edit replaces it with the string-valued key.
+    let switch = disk
+        .and_then(|d| d.get("input"))
+        .and_then(Item::as_table_like)
+        .and_then(|input| input.get("ibus_drafts"));
+    if let Some((switch, input)) = switch.zip(fresh.get_mut("input").and_then(Item::as_table_mut)) {
+        let was = before.get("input").and_then(|input| input.get("drafts"));
+        if was == after.get("input").and_then(|input| input.get("drafts")) {
+            input.remove("drafts");
+            input.insert("ibus_drafts", switch.clone());
+        }
+    }
     (fresh, as_written(after, &keep, Some(before)))
 }
 
@@ -643,6 +656,7 @@ fn on_disk<'a>(disk: Option<&'a dyn TableLike>, path: &str, key: &str) -> Option
         ("", "local-whisper") => &["local"],
         ("", "asr-sidecar") => &["asr", "vibevoice"],
         ("hotkeys", "speak") => &["read"],
+        ("input", "drafts") => &["ibus_drafts"],
         _ => &[],
     };
     aliases.iter().find_map(|alias| disk.get(alias))
@@ -1366,6 +1380,22 @@ args = ["--model", "haiku"]
         over.audio.device = "mic".to_string();
         write_config_to(&over, &path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), sparse);
+
+        let legacy = "[input]\nibus_drafts = true # popup\npaste = false\n";
+        fs::write(&path, legacy).unwrap();
+        let mut config = parse_config(legacy);
+        config.input.paste = true;
+        write_config_to(&config, &path).unwrap();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("ibus_drafts = true # popup"));
+        config.input.drafts = Some(crate::config::DraftProvider::Fcitx5);
+        write_config_to(&config, &path).unwrap();
+        let out = fs::read_to_string(&path).unwrap();
+        assert!(
+            out.contains("drafts = \"fcitx5\"") && !out.contains("ibus_drafts"),
+            "{out}"
+        );
     }
 
     /// A table the file does not have is never added empty: an optional
@@ -2057,6 +2087,20 @@ stray = "keep me"
                 // Its real neighbour is at its default: not written at all.
                 gone: &["paste = "],
                 once: &[],
+            },
+            Row {
+                what: "enabled IBus draft switch",
+                contents: "[input]\nibus_drafts = true # popup\npaste = false\n",
+                kept: &["ibus_drafts = true # popup\npaste = false"],
+                gone: &["\ndrafts = "],
+                once: &["drafts = "],
+            },
+            Row {
+                what: "disabled IBus draft switch",
+                contents: "[input]\nibus_drafts = false # disabled\n",
+                kept: &["ibus_drafts = false # disabled"],
+                gone: &["\ndrafts = "],
+                once: &["drafts = "],
             },
             Row {
                 what: "a hotkey alias",

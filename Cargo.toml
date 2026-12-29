@@ -44,6 +44,7 @@ include = [
     "/contrib/70-whisrs.rules",
     "/contrib/gnome-shell-extension/**",
     "/contrib/ibus/whisrs.xml",
+    "/contrib/fcitx5/**",
 ]
 
 [package.metadata.docs.rs]

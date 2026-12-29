@@ -31,7 +31,7 @@ impl Form {
         let table = to_table(&config)?;
         let defaults = toml::from_str::<Config>(DEFAULTS)
             .map_err(|e| e.to_string())
-            .and_then(|config| to_table(&config))?;
+            .and_then(defaults_table)?;
         Ok(Form {
             baseline: table.clone(),
             table,
@@ -121,8 +121,8 @@ impl Form {
 
     /// Put `path` back to its default.
     pub fn reset(&mut self, path: &str) -> Result<bool, String> {
-        if path == "llm.model" {
-            // Deserializing without the key uses the current server's default.
+        if matches!(path, "llm.model" | "input.drafts") {
+            // Use the current server's model or the implicit draft provider.
             return self.set(path, None);
         }
         let default = self.defaults_at(path).cloned();
@@ -196,6 +196,12 @@ impl Form {
         self.config = config;
         Ok(changed)
     }
+}
+
+/// The optional provider has a concrete default in the picker and reference.
+pub(super) fn defaults_table(mut config: Config) -> Result<Table, String> {
+    config.input.drafts = Some(config.input.drafts());
+    to_table(&config)
 }
 
 fn to_table(config: &Config) -> Result<Table, String> {

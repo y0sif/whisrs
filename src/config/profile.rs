@@ -75,12 +75,13 @@ const RECENT_SWITCH: Duration = Duration::from_secs(5);
 
 /// The schema's serde aliases, as (the table they are in, alias, the field's
 /// own name). Both sides of a merge are renamed, so a merge never holds a
-/// field twice; a writer into a profile's file keeps the spelling it has.
-pub const ALIASES: [(&[&str], &str, &str); 4] = [
+/// field twice. Profile edits keep section aliases and migrate the draft switch.
+pub const ALIASES: [(&[&str], &str, &str); 5] = [
     (&[], "local", "local-whisper"),
     (&[], "asr", "asr-sidecar"),
     (&[], "vibevoice", "asr-sidecar"),
     (&["hotkeys"], "read", "speak"),
+    (&["input"], "ibus_drafts", "drafts"),
 ];
 
 /// Whether `name` can name a profile: `[a-z0-9_-]{1,32}`, not reserved. The
@@ -1022,7 +1023,10 @@ max_duration_minutes = 90
     fn aliases_are_the_schemas() {
         let mut aliases: Vec<&str> = ALIASES.iter().map(|(_, alias, _)| *alias).collect();
         aliases.sort();
-        assert_eq!(aliases, ["asr", "local", "read", "vibevoice"]);
+        assert_eq!(
+            aliases,
+            ["asr", "ibus_drafts", "local", "read", "vibevoice"]
+        );
         for (at, alias, name) in ALIASES {
             let section = |key: &str| match at {
                 [] => format!("[{key}]\n"),

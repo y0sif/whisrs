@@ -89,8 +89,7 @@ it with no tap or shortcut cancel, and a pause stops it as it stops a toggle; `c
 
 ## Typing
 
-The default `[input] backend = "auto"` uses the Wayland virtual keyboard when available,
-otherwise uinput (`/dev/uinput`).
+The default `[input] backend = "auto"` uses the Wayland virtual keyboard or falls back to uinput.
 
 - `backend = "xtest"` (X11 only, never picked by `auto`) needs no `/dev/uinput` access.
   It supports `key_delay_ms = 0`, temporarily turns off Caps Lock and pastes characters
@@ -98,32 +97,33 @@ otherwise uinput (`/dev/uinput`).
 - `xtest_spare_keycodes = true` lets XTEST type missing characters on unused keycodes,
   preserving the clipboard and layout. All X clients see the temporary keymap changes.
   If the text needs more spare keys than available, each extra group takes about 150 ms.
-- With IBus 1.5.29 (Ubuntu 24.04, Mint 22), XTEST can put spaces and punctuation late in
-  non-ASCII text even with a key delay. Use IBus 1.5.35, stop IBus, set
-  `GTK_IM_MODULE=gtk-im-context-simple` or set `paste = true`.
+- IBus 1.5.29 (Ubuntu 24.04, Mint 22) can reorder XTEST punctuation and spaces in non-ASCII text even with a delay.
+  Use IBus 1.5.35, stop IBus, set `GTK_IM_MODULE=gtk-im-context-simple` or set `paste = true`.
 - `key_delay_ms` (default 2) is the pause between keys. Raise it to 4 to 10 when a terminal UI
   drops characters (some Ink-based ones, such as Claude Code, do); uinput treats 0 as 1.
 - `paste = true` pastes once at stop to avoid garbled text with input methods and [non-US layouts](troubleshooting.md#garbled-output--wrong-characters-on-non-us-layouts).
-  With notifications on, whisrs warns when a backend reports an error during recording.
-  Stop to paste any partial text or run `whisrs cancel` to discard it. whisrs restores the clipboard
-  after Ctrl+V (Ctrl+Shift+V in recognized terminals) and types if it cannot read it as text.
-- `clipboard_fallback = true` also leaves the text in the clipboard (only the untyped rest
-  when a held modifier stopped the typing). `clipboard_only = true` copies and never types
-  or pastes, whatever the two keys above say. `whisrs cancel` never copies anything.
+  On a backend error, whisrs warns if notifications are on. Stop to paste partial text or run `whisrs cancel` to discard it.
+  whisrs restores the clipboard after Ctrl+V (Ctrl+Shift+V in recognized terminals) and types if it cannot read it as text.
+- `clipboard_fallback = true` also copies the text (only the remainder if a held modifier stopped typing).
+- `clipboard_only = true` always copies instead of typing or pasting. `whisrs cancel` never copies.
 
-**IBus drafts.** With Lemonade or `deepgram-streaming`, set `[input] ibus_drafts = true`
-in `whisrs config` under Typing. Leave `paste` and `clipboard_only` off. Install
-[whisrs.xml](../contrib/ibus/whisrs.xml) in `/usr/share/ibus/component/`, log out and back in,
-then run `whisrs restart`. On GNOME add **English > English (Whisrs)** in Settings > Keyboard > Input Sources.
+**Drafts.** In `whisrs config`, choose **Typing > drafts** for Lemonade or `deepgram-streaming`.
+Leave `paste` and `clipboard_only` off. The input method shows the latest words in a popup.
+Only final phrases enter the field, and cancelling or leaving the field dismisses the draft.
 
-Select Whisrs before focusing a text field. The IBus panel shows the latest words in a popup.
-Only final phrases enter the field. Cancelling or leaving the field dismisses the draft.
-If drafts are unavailable when dictation starts, whisrs types as usual.
+- `drafts = "ibus"` uses the IBus panel. Install [whisrs.xml](../contrib/ibus/whisrs.xml) in `/usr/share/ibus/component/`
+  and log out and back in. On GNOME add **English > English (Whisrs)** in Settings > Keyboard > Input Sources.
+  Select Whisrs before focusing a text field.
+- `drafts = "fcitx5"` uses the [addon](../contrib/fcitx5) with your current input method. Build from the whisrs
+  source with CMake, C++20 and Fcitx 5.1.22 or newer development headers (Core and D-Bus).
+  Run `cmake -S contrib/fcitx5 -B target/fcitx5 -DFCITX_INSTALL_USE_FCITX_SYS_PATHS=ON`,
+  `cmake --build target/fcitx5` and `sudo cmake --install target/fcitx5`. Restart Fcitx 5.
+
+Run `whisrs restart` after setup. If drafts are unavailable at the start, whisrs types as usual.
 
 ## Terminal detection
 
-whisrs treats a focused terminal differently, so that a line break never runs a command
-and copy and paste use the terminal's own shortcuts. In a terminal:
+In a recognized terminal, whisrs prevents line breaks from running commands and uses terminal shortcuts.
 
 - command mode clears the prompt line with Ctrl+A then Ctrl+K before typing (wrong inside a
   TUI, and GNU screen takes Ctrl+A as its prefix);

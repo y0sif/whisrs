@@ -140,7 +140,7 @@ async fn toggle(
 
             // Bind to the current field before opening the microphone. If
             // it loses focus we must never refocus or type into a new field.
-            let drafts = ds.ibus.as_ref().and_then(crate::ibus::Engine::begin);
+            let drafts = ds.drafts.as_ref().and_then(crate::drafts::Engine::begin);
 
             // Capture focused window before recording.
             let window_id = match context.window_tracker.get_focused_window() {
@@ -756,9 +756,9 @@ mod tests {
         ds.session_language = Some("pl".to_string());
         let streaming_flag = Arc::new(AtomicBool::new(false));
         ds.streaming_cancel = Some(Arc::clone(&streaming_flag));
-        let (engine, _output) = crate::ibus::test_engine();
+        let (engine, _output) = crate::drafts::test_engine();
         let session = engine.begin().unwrap();
-        ds.ibus = Some(engine);
+        ds.drafts = Some(engine);
 
         ds.state_machine.transition(Action::Cancel).unwrap(); // → Idle
         discard_recording_session(&mut ds);
@@ -968,9 +968,9 @@ mod tests {
         ds.state_machine.transition(Action::Toggle).unwrap(); // → Transcribing
         assert!(ds.streaming_session_draining());
 
-        let (engine, _output) = crate::ibus::test_engine();
+        let (engine, _output) = crate::drafts::test_engine();
         let session = engine.begin().unwrap();
-        ds.ibus = Some(engine);
+        ds.drafts = Some(engine);
         cancel(&mut ds, &hold_context());
         assert!(!session.is_valid(), "the draining draft was revoked");
         assert!(old_flag.load(Ordering::SeqCst));
