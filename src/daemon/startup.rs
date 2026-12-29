@@ -271,6 +271,7 @@ const COMPOSITOR_ENV_VARS: &[&str] = &[
     "SWAYSOCK",
     "UMBRIEL_SOCKET",
     "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
 ];
 
 /// Wait for compositor environment variables to become available.
@@ -474,15 +475,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn systemd_compositor_env_keeps_the_display_and_tracking_socket() {
-        let env = "WAYLAND_DISPLAY=wayland-1\nPATH=/usr/bin\nNIRI_SOCKET=/run/niri.sock\n";
-        assert_eq!(
-            compositor_env_vars(env).collect::<Vec<_>>(),
-            [
-                ("WAYLAND_DISPLAY", "wayland-1"),
-                ("NIRI_SOCKET", "/run/niri.sock")
-            ]
-        );
+    fn systemd_compositor_env_keeps_display_and_tracker_settings() {
+        for (env, expected) in [
+            (
+                "DISPLAY=:0\nXDG_SESSION_TYPE=x11\nPATH=/usr/bin\n",
+                [("DISPLAY", ":0"), ("XDG_SESSION_TYPE", "x11")],
+            ),
+            (
+                "WAYLAND_DISPLAY=wayland-1\nPATH=/usr/bin\nNIRI_SOCKET=/run/niri.sock\n",
+                [
+                    ("WAYLAND_DISPLAY", "wayland-1"),
+                    ("NIRI_SOCKET", "/run/niri.sock"),
+                ],
+            ),
+        ] {
+            assert_eq!(compositor_env_vars(env).collect::<Vec<_>>(), expected);
+        }
     }
 
     /// [`load_config_from`] on a config.toml in a temp dir, with no profile
