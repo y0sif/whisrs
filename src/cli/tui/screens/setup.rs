@@ -386,7 +386,7 @@ pub struct Setup {
     pub checks: Option<Box<Checks>>,
     /// The uinput fix ran in this session and every command worked.
     fixed: bool,
-    pub(crate) nixos: bool,
+    pub(crate) uinput_advice: Option<&'static str>,
     env: Env,
     models: PathBuf,
     config_path: PathBuf,
@@ -428,7 +428,7 @@ impl Setup {
             picker: None,
             checks: None,
             fixed: false,
-            nixos: whisrs::config::setup::uinput::is_nixos(),
+            uinput_advice: whisrs::config::setup::uinput::declarative_fix(),
             env,
             models,
             config_path,
@@ -2235,26 +2235,26 @@ impl Setup {
         let home = self.env.get("HOME");
         let show = |path: &Path| tilde(path, home).display().to_string();
         let mut rows = Vec::new();
-        rows.push(match &checks.uinput {
-            Uinput::Ok => CheckRow {
+        rows.push(match (&checks.uinput, self.uinput_advice) {
+            (Uinput::Ok, _) => CheckRow {
                 label: "uinput",
                 mark: Mark::Done,
                 text: "/dev/uinput can be written: whisrs can type".into(),
                 fix: None,
             },
-            Uinput::Denied | Uinput::Other(_) if self.nixos => CheckRow {
+            (_, Some(advice)) => CheckRow {
                 label: "uinput",
                 mark: Mark::ToDo,
-                text: whisrs::config::setup::uinput::NIXOS_FIX.into(),
+                text: advice.into(),
                 fix: None,
             },
-            Uinput::Denied if self.fixed => CheckRow {
+            (Uinput::Denied, None) if self.fixed => CheckRow {
                 label: "uinput",
                 mark: Mark::ToDo,
                 text: "the rule is in: log out and back in for the input group".into(),
                 fix: None,
             },
-            Uinput::Denied => CheckRow {
+            (Uinput::Denied, None) => CheckRow {
                 label: "uinput",
                 mark: Mark::ToDo,
                 text: "permission denied: space installs the udev rule and joins the input \
@@ -2262,7 +2262,7 @@ impl Setup {
                     .into(),
                 fix: Some(Fix::Uinput),
             },
-            Uinput::Other(why) => CheckRow {
+            (Uinput::Other(why), None) => CheckRow {
                 label: "uinput",
                 mark: Mark::Look,
                 text: why.clone(),

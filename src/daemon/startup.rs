@@ -376,25 +376,18 @@ pub(crate) fn check_uinput_access() {
     use std::fs::OpenOptions;
     match OpenOptions::new().write(true).open("/dev/uinput") {
         Ok(_) => info!("uinput access: ok"),
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                warn!(
-                    "Cannot open /dev/uinput — permission denied.\n\
-                     Fix: sudo usermod -aG input $USER\n\
-                          # Then log out and log back in\n\
-                     Or install the udev rule:\n\
-                          sudo install -Dm644 contrib/70-whisrs.rules /etc/udev/rules.d/70-whisrs.rules\n\
-                          # On NixOS/Guix, point the rule at your setfacl:\n\
-                          command -v setfacl >/dev/null && sudo sed -i \\\n\
-                              \"s|/usr/bin/setfacl|$(command -v setfacl)|g\" \\\n\
-                              /etc/udev/rules.d/70-whisrs.rules\n\
-                          sudo udevadm control --reload-rules\n\
-                          sudo udevadm trigger"
-                );
-            } else {
-                warn!("Cannot open /dev/uinput: {e}");
-            }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let fix = whisrs::config::setup::uinput::declarative_fix().unwrap_or(
+                "Fix: sudo usermod -aG input $USER\n\
+                      # Then log out and log back in\n\
+                 Or install the udev rule:\n\
+                      sudo install -Dm644 contrib/70-whisrs.rules /etc/udev/rules.d/70-whisrs.rules\n\
+                      sudo udevadm control --reload-rules\n\
+                      sudo udevadm trigger",
+            );
+            warn!("Cannot open /dev/uinput: permission denied.\n{fix}");
         }
+        Err(e) => warn!("Cannot open /dev/uinput: {e}"),
     }
 }
 

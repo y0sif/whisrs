@@ -1216,10 +1216,9 @@ fn new_uinput_keyboard(
         Err(e) => {
             let msg = format!("{e:#}");
             if msg.contains("Permission denied") || msg.contains("permission") {
-                anyhow::bail!(
-                    "Cannot open /dev/uinput — permission denied.\n\
-                     Fix: sudo usermod -aG input $USER"
-                );
+                let fix = whisrs::config::setup::uinput::declarative_fix()
+                    .unwrap_or("Fix: sudo usermod -aG input $USER");
+                anyhow::bail!("Cannot open /dev/uinput: permission denied.\n{fix}");
             }
             Err(e.context("failed to create virtual keyboard"))
         }

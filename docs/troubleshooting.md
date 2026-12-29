@@ -4,7 +4,24 @@ This page lists common whisrs problems by symptom, with the cause and the fix.
 
 ## /dev/uinput permission denied
 
-On NixOS, set `hardware.uinput.enable` and join the `uinput` group; `whisrs setup` shows how. Elsewhere, copy the udev rule and add yourself to the `input` group:
+On NixOS, set `hardware.uinput.enable` and join the `uinput` group as shown in `whisrs setup`.
+
+On Guix System, import `(gnu services base)`, `(gnu packages acl)` and `(guix gexp)`. Add this entry to your system's `services` list.
+
+```scheme
+(udev-rules-service 'whisrs
+  (file->udev-rule "99-whisrs.rules"
+    (mixed-text-file "whisrs.rules"
+      "KERNEL==\"uinput\", MODE=\"0660\", GROUP=\"uinput\", OPTIONS+=\"static_node=uinput\"\n"
+      "KERNEL==\"uinput\", SUBSYSTEM==\"misc\", RUN+=\"" acl "/bin/setfacl -m g:uinput:rw /dev/$name\"\n"))
+  #:groups '("uinput"))
+```
+
+Omit `#:groups '("uinput")` if the group already exists.
+Add `"uinput"` to your account's `supplementary-groups`.
+Run `sudo guix system reconfigure` with your configuration file, then log out and back in.
+
+On other distributions, run these commands to install the shipped rule and join the `input` group.
 
 ```bash
 sudo install -Dm644 contrib/70-whisrs.rules /etc/udev/rules.d/70-whisrs.rules
@@ -14,27 +31,8 @@ sudo usermod -aG input $USER
 
 Log out and back in for the group change to take effect.
 
-If you are already in the `input` group and still get permission denied, the
-`uinput` module is probably not loaded (`ls /sys/class/misc/uinput` fails). The
-rule's `static_node=uinput` option fixes that from the next boot. To fix it
-now:
-
-```bash
-sudo modprobe uinput
-```
-
-The rule also grants the `input` group an ACL on `/dev/uinput`, which matters when
-another rule (e.g. brltty) sets one. That line calls `/usr/bin/setfacl` and is
-skipped when the path does not exist, so on distributions that put `setfacl`
-elsewhere (Guix) rewrite it after copying:
-
-```bash
-command -v setfacl >/dev/null && sudo sed -i "s|/usr/bin/setfacl|$(command -v setfacl)|g" /etc/udev/rules.d/70-whisrs.rules
-sudo udevadm control --reload-rules && sudo udevadm trigger
-```
-
-Keep the `command -v` guard: without `setfacl` installed, the substitution
-breaks that line for good, even after you install `acl`.
+If `/sys/class/misc/uinput` is missing, run `sudo modprobe uinput` to load the module now or reboot to apply the rule's `static_node` option.
+If another rule (such as brltty's) sets an access control list, the shipped rule uses `/usr/bin/setfacl` when available to keep the `input` group's access.
 
 ## No microphone detected
 

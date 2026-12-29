@@ -85,7 +85,7 @@ To build `main` from source, use the flake: `nix --extra-experimental-features '
 
 ### First run
 
-`whisrs setup`, a full-screen wizard that needs a terminal, picks a backend and tests its API key or downloads a local model, sets the language and microphone, and offers recording, command mode, read-aloud and a coding agent. Then it checks `/dev/uinput` access (for typing), the user service and a hotkey, fixing each with a keypress.
+`whisrs setup`, a full-screen wizard that needs a terminal, picks a backend and tests its API key or downloads a local model, sets the language and microphone, and offers recording, command mode, read-aloud and a coding agent. Then it checks `/dev/uinput` access (for typing), the user service and a hotkey.
 
 Press your hotkey, speak, and press it again: the text appears at your cursor. If something does not work, see [troubleshooting](docs/troubleshooting.md).
 

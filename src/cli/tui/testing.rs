@@ -78,7 +78,7 @@ pub fn setup_on(toml: Option<&str>, env: &[(&str, &str)]) -> Fixture {
         ServiceManager::Systemd,
     )
     .expect("the fixture loads");
-    app.setup.as_mut().unwrap().nixos = false;
+    app.setup.as_mut().unwrap().uinput_advice = None;
     Fixture { dir, app }
 }
 
