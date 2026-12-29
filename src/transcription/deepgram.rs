@@ -18,7 +18,8 @@ use crate::audio::AudioChunk;
 use super::flac::recording_upload;
 use super::upload::{BatchUpload, UploadFormat};
 use super::{
-    secs_to_ms, Segment, StreamText, Transcript, TranscriptionBackend, TranscriptionConfig, Word,
+    secs_to_ms, DraftStream, Segment, StreamEvent, StreamOutput, StreamText, Transcript,
+    TranscriptionBackend, TranscriptionConfig, Word,
 };
 
 /// Deepgram REST API endpoint for pre-recorded audio.
@@ -397,8 +398,42 @@ struct StreamingResult {
     msg_type: String,
     #[serde(default)]
     is_final: bool,
+    start: Option<f64>,
+    duration: Option<f64>,
     #[serde(default)]
     channel: Option<StreamingChannel>,
+}
+
+impl StreamingResult {
+    fn event(self, drafts: bool, final_end: &mut u64) -> Option<StreamEvent> {
+        if !drafts && !self.is_final {
+            return None;
+        }
+        // A mono stream advances in audio order. Ignore replays of a
+        // finalized span, even if a newer preview is already visible.
+        if drafts {
+            if let Some((start, duration)) = self.start.zip(self.duration) {
+                let end = secs_to_ms(start + duration);
+                if duration > 0.0 && end <= *final_end {
+                    return None;
+                }
+                if self.is_final && duration > 0.0 {
+                    *final_end = end;
+                }
+            }
+        }
+        let text = self
+            .channel
+            .and_then(|channel| channel.alternatives.into_iter().next())
+            .map(|alt| alt.transcript.trim().to_owned())
+            .unwrap_or_default();
+        if self.is_final && !text.is_empty() {
+            debug!("deepgram final: {text}");
+            Some(StreamEvent::Final(text))
+        } else {
+            drafts.then_some(StreamEvent::Draft(text))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -746,10 +781,12 @@ impl TranscriptionBackend for DeepgramRestBackend {
 /// Deepgram streaming transcription backend.
 ///
 /// Opens a WebSocket to Deepgram, sends raw PCM audio as binary frames,
-/// and receives incremental transcription results. Only emits `is_final`
-/// results to avoid duplicates.
+/// and receives incremental transcription results. Only a [`DraftStream`]
+/// requests interim results.
 pub struct DeepgramStreamingBackend {
     api_key: String,
+    /// [`DEEPGRAM_WS_URL`]; tests point it at a local server.
+    url: String,
     /// `[deepgram]` formatting flags. The socket gets no `paragraphs`: the
     /// live endpoint returns none, and the config warns about it at load.
     format: DeepgramFormat,
@@ -757,12 +794,33 @@ pub struct DeepgramStreamingBackend {
 
 impl DeepgramStreamingBackend {
     pub fn new(api_key: String, format: DeepgramFormat) -> Self {
-        Self { api_key, format }
+        Self {
+            api_key,
+            format,
+            url: DEEPGRAM_WS_URL.to_owned(),
+        }
+    }
+}
+
+#[async_trait]
+impl DraftStream for DeepgramStreamingBackend {
+    async fn transcribe_drafts(
+        &self,
+        audio_rx: mpsc::Receiver<AudioChunk>,
+        events: mpsc::Sender<StreamEvent>,
+        config: &TranscriptionConfig,
+    ) -> anyhow::Result<()> {
+        self.stream(audio_rx, StreamOutput::Drafts(events), config)
+            .await
     }
 }
 
 #[async_trait]
 impl TranscriptionBackend for DeepgramStreamingBackend {
+    fn draft_stream(&self) -> Option<&dyn DraftStream> {
+        Some(self)
+    }
+
     async fn transcribe(
         &self,
         audio: &[u8],
@@ -804,131 +862,12 @@ impl TranscriptionBackend for DeepgramStreamingBackend {
 
     async fn transcribe_stream(
         &self,
-        mut audio_rx: mpsc::Receiver<AudioChunk>,
+        audio_rx: mpsc::Receiver<AudioChunk>,
         text_tx: mpsc::Sender<String>,
         config: &TranscriptionConfig,
     ) -> anyhow::Result<()> {
-        let api_key = resolve_api_key(&self.api_key)?;
-
-        let params = build_query_params(
-            config,
-            &self.format,
-            &[
-                ("encoding", "linear16"),
-                ("sample_rate", "16000"),
-                ("channels", "1"),
-                ("interim_results", "false"),
-            ],
-        );
-
-        // Build the WebSocket URL with query parameters.
-        let query_string = build_query_string(&params);
-        let url = format!("{DEEPGRAM_WS_URL}?{query_string}");
-
-        info!("connecting to Deepgram streaming API");
-
-        let request = tungstenite::http::Request::builder()
-            .uri(&url)
-            .header("Authorization", format!("Token {api_key}"))
-            .header(
-                "Sec-WebSocket-Key",
-                tungstenite::handshake::client::generate_key(),
-            )
-            .header("Sec-WebSocket-Version", "13")
-            .header("Host", "api.deepgram.com")
-            .header("Connection", "Upgrade")
-            .header("Upgrade", "websocket")
-            .body(())?;
-
-        let (ws_stream, _response) = tokio_tungstenite::connect_async(request).await?;
-        let (mut ws_sink, mut ws_source) = ws_stream.split();
-
-        info!("connected to Deepgram streaming API");
-
-        // Spawn a task to send audio as raw PCM binary frames.
-        let send_task = tokio::spawn(async move {
-            while let Some(chunk) = audio_rx.recv().await {
-                // Convert i16 samples to little-endian bytes.
-                let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-
-                if ws_sink
-                    .send(tungstenite::Message::Binary(bytes.into()))
-                    .await
-                    .is_err()
-                {
-                    error!("Deepgram WebSocket send failed — connection may be closed");
-                    break;
-                }
-            }
-
-            // Signal end of audio stream.
-            debug!("sending CloseStream to Deepgram");
-            let close_msg = r#"{"type":"CloseStream"}"#;
-            ws_sink
-                .send(tungstenite::Message::Text(close_msg.into()))
-                .await
-                .ok();
-        });
-
-        // Receive transcription results.
-        let timeout_duration = std::time::Duration::from_secs(15);
-        while let Ok(Some(msg_result)) =
-            tokio::time::timeout(timeout_duration, ws_source.next()).await
-        {
-            match msg_result {
-                Ok(tungstenite::Message::Text(text)) => {
-                    match serde_json::from_str::<StreamingResult>(&text) {
-                        Ok(result) => match result.msg_type.as_str() {
-                            "Results" => {
-                                // Only emit final results to avoid duplicates.
-                                if result.is_final {
-                                    let transcript = result
-                                        .channel
-                                        .and_then(|ch| ch.alternatives.into_iter().next())
-                                        .map(|alt| alt.transcript.trim().to_string())
-                                        .unwrap_or_default();
-
-                                    if !transcript.is_empty() {
-                                        debug!("deepgram final: {transcript}");
-                                        text_tx.send(transcript).await.ok();
-                                    }
-                                }
-                            }
-                            "Metadata" => {
-                                debug!("deepgram metadata received");
-                            }
-                            "SpeechStarted" => {
-                                debug!("deepgram speech started");
-                            }
-                            "UtteranceEnd" => {
-                                debug!("deepgram utterance end");
-                            }
-                            other => {
-                                debug!("unhandled Deepgram message type: {other}");
-                            }
-                        },
-                        Err(e) => {
-                            debug!("failed to parse Deepgram message: {e}");
-                            debug!("raw message: {text}");
-                        }
-                    }
-                }
-                Ok(tungstenite::Message::Close(_)) => {
-                    info!("Deepgram WebSocket closed by server");
-                    break;
-                }
-                Err(e) => {
-                    error!("Deepgram WebSocket receive error: {e}");
-                    break;
-                }
-                _ => {}
-            }
-        }
-
-        send_task.await.ok();
-        info!("Deepgram stream finished");
-
-        Ok(())
+        self.stream(audio_rx, StreamOutput::Text(text_tx), config)
+            .await
     }
 
     fn supports_streaming(&self) -> bool {
@@ -963,15 +902,149 @@ impl TranscriptionBackend for DeepgramStreamingBackend {
     }
 }
 
+impl DeepgramStreamingBackend {
+    fn streaming_url(&self, config: &TranscriptionConfig, drafts: bool) -> String {
+        let params = build_query_params(
+            config,
+            &self.format,
+            &[
+                ("encoding", "linear16"),
+                ("sample_rate", "16000"),
+                ("channels", "1"),
+                ("interim_results", if drafts { "true" } else { "false" }),
+            ],
+        );
+
+        format!("{}?{}", self.url, build_query_string(&params))
+    }
+
+    async fn stream(
+        &self,
+        mut audio_rx: mpsc::Receiver<AudioChunk>,
+        output: StreamOutput,
+        config: &TranscriptionConfig,
+    ) -> anyhow::Result<()> {
+        let api_key = resolve_api_key(&self.api_key)?;
+        let drafts = matches!(output, StreamOutput::Drafts(_));
+        let url = self.streaming_url(config, drafts);
+        info!("connecting to Deepgram streaming API");
+
+        let request = tungstenite::http::Request::builder()
+            .uri(&url)
+            .header("Authorization", format!("Token {api_key}"))
+            .header(
+                "Sec-WebSocket-Key",
+                tungstenite::handshake::client::generate_key(),
+            )
+            .header("Sec-WebSocket-Version", "13")
+            .header("Host", "api.deepgram.com")
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .body(())?;
+
+        let (ws_stream, _response) = tokio_tungstenite::connect_async(request).await?;
+        let (mut ws_sink, mut ws_source) = ws_stream.split();
+
+        info!("connected to Deepgram streaming API");
+
+        // Drop the sender with the receiver on draft failure. Waiting for the
+        // mic to close would leave a stale preview on screen until stop.
+        let send_audio = async move {
+            while let Some(chunk) = audio_rx.recv().await {
+                let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+                ws_sink
+                    .send(tungstenite::Message::Binary(bytes.into()))
+                    .await?;
+            }
+            debug!("sending CloseStream to Deepgram");
+            let close_msg = r#"{"type":"CloseStream"}"#;
+            ws_sink
+                .send(tungstenite::Message::Text(close_msg.into()))
+                .await
+        };
+        tokio::pin!(send_audio);
+        let mut sent = false;
+        let mut final_end = 0;
+        let timeout_duration = std::time::Duration::from_secs(15);
+        loop {
+            let msg_result = tokio::select! {
+                result = &mut send_audio, if !sent => {
+                    sent = true;
+                    if let Err(err) = result {
+                        if drafts {
+                            return Err(err.into());
+                        }
+                        error!("Deepgram WebSocket send failed: {err}");
+                    }
+                    continue;
+                }
+                msg = tokio::time::timeout(timeout_duration, ws_source.next()) => match msg {
+                    Ok(Some(message)) => message,
+                    Err(_) if drafts => anyhow::bail!("timed out waiting for Deepgram streaming results"),
+                    _ => break,
+                },
+            };
+            match msg_result {
+                Ok(tungstenite::Message::Text(text)) => {
+                    match serde_json::from_str::<StreamingResult>(&text) {
+                        Ok(result) => match result.msg_type.as_str() {
+                            "Results" => {
+                                if let Some(event) = result.event(drafts, &mut final_end) {
+                                    output.send(event).await;
+                                }
+                            }
+                            "Metadata" => {
+                                debug!("deepgram metadata received");
+                            }
+                            "SpeechStarted" => {
+                                debug!("deepgram speech started");
+                            }
+                            "UtteranceEnd" => {
+                                debug!("deepgram utterance end");
+                            }
+                            other => {
+                                debug!("unhandled Deepgram message type: {other}");
+                            }
+                        },
+                        Err(e) => {
+                            debug!("failed to parse Deepgram message: {e}");
+                            debug!("raw message: {text}");
+                        }
+                    }
+                }
+                Ok(tungstenite::Message::Close(_)) => {
+                    info!("Deepgram WebSocket closed by server");
+                    break;
+                }
+                Err(e) => {
+                    if drafts {
+                        return Err(e.into());
+                    }
+                    error!("Deepgram WebSocket receive error: {e}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        if !sent {
+            if drafts {
+                anyhow::bail!("Deepgram closed while audio was still streaming");
+            }
+            let _ = send_audio.await;
+        }
+        info!("Deepgram stream finished");
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transcription::retry::{retry_transient, RATE_LIMIT_BUDGET};
     use crate::transcription::test_server::{serve_once, serve_responses};
 
-    /// The shape of Deepgram's WebSocket messages, a third-party wire format
-    /// no local-server test reaches: the `type`, `is_final` (absent on a
-    /// metadata message), and the transcript under `channel`.
+    /// The type, finality (absent on metadata) and transcript under `channel`.
     #[test]
     fn streaming_messages_read_type_finality_and_transcript() {
         for (name, body, want_type, want_final, want_transcript) in [
@@ -1036,6 +1109,126 @@ mod tests {
         let parsed: DeepgramErrorResponse = serde_json::from_str(body).unwrap();
         assert_eq!(parsed.err_msg, "Invalid credentials");
         assert_eq!(parsed.err_code, "INVALID_AUTH");
+    }
+
+    #[tokio::test]
+    async fn streaming_revises_only_the_uncommitted_audio() {
+        use tokio::time::{timeout, Duration};
+        use tungstenite::Message;
+        use StreamEvent::{Draft, Final};
+
+        let mut backend = DeepgramStreamingBackend::new("dummy".into(), DeepgramFormat::default());
+        for (name, drafts, disconnect) in [
+            ("drafts", true, false),
+            ("disconnect during a draft", true, true),
+            ("batch via ordinary stream", false, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            backend.url = format!(
+                "ws://{}/v1/listen",
+                listener
+                    .local_addr()
+                    .unwrap_or_else(|e| panic!("{name}: {e}"))
+            );
+            let (audio, audio_rx) = mpsc::channel(1);
+            let mut audio = Some(audio);
+            let (events, mut event_rx) = mpsc::channel(16);
+            let config = query_config("nova-3", &[]);
+            assert!(
+                backend
+                    .streaming_url(&config, drafts)
+                    .contains(&format!("interim_results={drafts}")),
+                "{name}: interim results"
+            );
+            let client = async {
+                if drafts {
+                    backend
+                        .draft_stream()
+                        .unwrap_or_else(|| panic!("{name}: missing drafts"))
+                        .transcribe_drafts(audio_rx, events, &config)
+                        .await?;
+                    Ok(String::new())
+                } else {
+                    backend.transcribe(&tone_wav().1, &config).await
+                }
+            };
+            let server = async {
+                let (stream, _) = listener.accept().await?;
+                let mut ws = tokio_tungstenite::accept_async(stream).await?;
+                let result = |start: u32, is_final: bool, transcript: &str| {
+                    let json = serde_json::json!({
+                        "type": "Results", "start": start, "duration": 1, "is_final": is_final,
+                        "speech_final": false, "channel": {"alternatives": [{"transcript": transcript}]}
+                    });
+                    Message::Text(json.to_string().into())
+                };
+                ws.send(result(0, false, "one")).await?;
+                if !disconnect {
+                    for msg in [
+                        result(0, false, "two"),
+                        result(0, false, ""),
+                        result(0, true, "yes"),
+                        result(1, false, "y"),
+                    ] {
+                        ws.send(msg).await?;
+                    }
+                    if drafts {
+                        ws.send(result(0, true, "yes")).await?;
+                        ws.send(Message::Text(
+                            r#"{"type":"Results","is_final":true,"channel":{"alternatives":[]}}"#
+                                .into(),
+                        ))
+                        .await?;
+                    } else {
+                        assert!(
+                            matches!(ws.next().await.transpose()?, Some(Message::Binary(_))),
+                            "{name}: missing audio"
+                        );
+                    }
+                    drop(audio.take());
+                    assert_eq!(
+                        ws.next().await.transpose()?,
+                        Some(Message::Text(r#"{"type":"CloseStream"}"#.into())),
+                        "{name}"
+                    );
+                    ws.send(result(1, true, "yes")).await?;
+                }
+                ws.send(Message::Close(None)).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, served) = timeout(Duration::from_secs(3), async {
+                tokio::join!(client, server)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{name}: hung"));
+            served.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(result.is_err(), disconnect, "{name}: {result:?}");
+            if drafts {
+                let mut expected = vec![Draft("one".into())];
+                if !disconnect {
+                    expected.extend([
+                        Draft("two".into()),
+                        Draft(String::new()),
+                        Final("yes".into()),
+                        Draft("y".into()),
+                        Draft(String::new()),
+                        Final("yes".into()),
+                    ]);
+                }
+                for event in expected {
+                    assert_eq!(event_rx.recv().await, Some(event), "{name}");
+                }
+                assert_eq!(event_rx.recv().await, None, "{name}");
+            } else {
+                assert_eq!(
+                    result.unwrap_or_else(|e| panic!("{name}: {e}")),
+                    "yes yes",
+                    "{name}"
+                );
+            }
+        }
     }
 
     /// A [`TranscriptionConfig`] with just the fields the query builder reads.

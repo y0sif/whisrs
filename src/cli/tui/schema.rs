@@ -878,6 +878,13 @@ const TYPING: &[Field] = &[
         "Only copy the text to the clipboard, never type it.",
     ),
     field(
+        "input.ibus_drafts",
+        "IBus drafts",
+        Kind::Bool,
+        "Show a draft popup with the Whisrs IBus input source for Lemonade or deepgram-streaming. \
+         Ignored with paste or clipboard_only.",
+    ),
+    field(
         "input.xtest_spare_keycodes",
         "xtest spare keycodes",
         Kind::Bool,
@@ -1638,6 +1645,7 @@ mod tests {
                 paste: true,
                 clipboard_fallback: true,
                 clipboard_only: true,
+                ibus_drafts: true,
                 xtest_spare_keycodes: true,
                 terminal_classes: vec!["kitty".into()],
             },

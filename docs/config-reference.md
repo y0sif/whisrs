@@ -126,6 +126,7 @@ Guide: [Terminal detection](configuration.md#terminal-detection).
 | `paste` | bool | `false` | `true`, `false` | Paste dictation and command results with Ctrl+V. Streaming dictation pastes once when you stop. |
 | `clipboard_fallback` | bool | `false` | `true`, `false` | Also leave the text in the clipboard, to paste if typing went wrong. |
 | `clipboard_only` | bool | `false` | `true`, `false` | Only copy the text to the clipboard, never type it. |
+| `ibus_drafts` | bool | `false` | `true`, `false` | Show a draft popup with the Whisrs IBus input source for Lemonade or deepgram-streaming. Ignored with paste or clipboard_only. |
 | `xtest_spare_keycodes` | bool | `false` | `true`, `false` | With the xtest backend, type characters the active layout lacks on a spare key instead of pasting them. |
 | `terminal_classes` | list | none | strings | Window classes to treat as terminals, beside the built-in list. Matched whole, any case. |
 

@@ -490,6 +490,47 @@ pub fn needs_space_between(before: &str, next: &str) -> bool {
         || leads_with_punct(next))
 }
 
+/// In order, each draft replaces the previous draft. An empty draft or
+/// closing the stream discards it. A final replaces it with stable text.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamEvent {
+    Draft(String),
+    Final(String),
+}
+
+// Both modes share one socket. Only the revisable path can receive a
+// preview, and events stay ordered relative to the finals that replace them.
+enum StreamOutput {
+    Text(mpsc::Sender<String>),
+    Drafts(mpsc::Sender<StreamEvent>),
+}
+
+impl StreamOutput {
+    async fn send(&self, event: StreamEvent) {
+        match (self, event) {
+            (Self::Text(tx), StreamEvent::Final(text)) => {
+                let _ = tx.send(text).await;
+            }
+            (Self::Text(_), StreamEvent::Draft(_)) => {}
+            (Self::Drafts(tx), event) => {
+                let _ = tx.send(event).await;
+            }
+        }
+    }
+}
+
+/// Opt-in alternative to [`TranscriptionBackend::transcribe_stream`] for
+/// live dictation with a destination that can revise uncommitted text.
+#[async_trait]
+pub trait DraftStream: Send + Sync {
+    async fn transcribe_drafts(
+        &self,
+        audio_rx: mpsc::Receiver<AudioChunk>,
+        events: mpsc::Sender<StreamEvent>,
+        config: &TranscriptionConfig,
+    ) -> anyhow::Result<()>;
+}
+
 /// Trait for transcription backends.
 ///
 /// Each backend takes WAV-encoded audio bytes and returns the transcribed text.
@@ -542,6 +583,11 @@ pub trait TranscriptionBackend: Send + Sync {
     /// rather than waiting for recording to finish.
     fn supports_streaming(&self) -> bool {
         false
+    }
+
+    /// Available only for providers that expose replaceable interim results.
+    fn draft_stream(&self) -> Option<&dyn DraftStream> {
+        None
     }
 
     /// Whether this backend actually transmits [`TranscriptionConfig::prompt`]
