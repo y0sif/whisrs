@@ -27,6 +27,9 @@ pub fn check_at(path: &Path) -> Uinput {
     match std::fs::OpenOptions::new().write(true).open(path) {
         Ok(_) => Uinput::Ok,
         Err(e) if e.kind() == ErrorKind::PermissionDenied => Uinput::Denied,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Uinput::Other(format!("missing {}", path.display()))
+        }
         Err(e) => Uinput::Other(format!("cannot open {}: {e}", path.display())),
     }
 }
@@ -42,15 +45,14 @@ pub fn is_nixos_at(marker: &Path) -> bool {
 }
 
 /// Declarative repair shown for both missing and inaccessible devices on NixOS.
-pub const NIXOS_FIX: &str = "In your NixOS configuration, set hardware.uinput.enable = true; \
-    and users.users.<name>.extraGroups = [ \"uinput\" ]; (replace <name> with your user). \
+pub const NIXOS_FIX: &str = "On NixOS, set hardware.uinput.enable = true; \
+    and users.users.<name>.extraGroups = [ \"uinput\" ]; (use your login for <name>). \
     Run sudo nixos-rebuild switch, then log out and back in.";
 
 /// Guix System manages udev rules and user groups together.
-pub const GUIX_FIX: &str = "On Guix System, use udev-rules-service to give the uinput group \
-    access to /dev/uinput (see docs/troubleshooting.md). Add \"uinput\" to your user's \
-    supplementary-groups. Run sudo guix system reconfigure with your configuration file, \
-    then log out and back in.";
+pub const GUIX_FIX: &str = "On Guix, use udev-rules-service. Add \"uinput\" to \
+    supplementary-groups. Run sudo guix system reconfigure FILE, then log out and back in. \
+    https://github.com/y0sif/whisrs/blob/main/docs/troubleshooting.md";
 
 /// Instructions for systems that manage udev rules declaratively.
 pub fn declarative_fix() -> Option<&'static str> {

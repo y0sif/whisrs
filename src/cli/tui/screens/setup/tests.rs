@@ -2101,13 +2101,15 @@ fn setup_names_what_the_active_profile_overrides() {
 fn declarative_uinput_checks_offer_advice_without_a_sudo_action() {
     let mut fixture = setup_on(Some("[general]\n"), &[("HOME", "/home/ada")]);
     press(&mut fixture.app, "j\n");
-    for state in [
-        Uinput::Denied,
-        Uinput::Other("missing device".into()),
-        Uinput::Ok,
+    let missing = whisrs::config::setup::uinput::check_at(&fixture.dir.path().join("uinput"));
+    for (state, cause) in [
+        (Uinput::Denied, "permission denied"),
+        (missing, "missing"),
+        (Uinput::Ok, ""),
     ] {
         let mut result = checks();
         result.uinput = state.clone();
+        result.gnome = Some(false);
         fixture.app.update(Msg::Checked(Box::new(result)));
         for (advice, rule, groups, apply) in [
             (
@@ -2130,8 +2132,26 @@ fn declarative_uinput_checks_offer_advice_without_a_sudo_action() {
             if state == Uinput::Ok {
                 assert_eq!(row.mark, Mark::Done, "{apply}");
             } else {
-                for part in [rule, groups, apply, "log out and back in"] {
-                    assert!(row.text.contains(part), "{state:?}: missing {part}");
+                let frame = drawn(&fixture, 60, 18);
+                let screen = frame
+                    .join("")
+                    .replace('│', "")
+                    .split_whitespace()
+                    .collect::<String>();
+                assert!(!screen.contains("spacedoit"), "{state:?}: {frame:#?}");
+                for part in [cause, rule, groups, apply, "log out and back in"] {
+                    assert!(
+                        screen.contains(&part.replace(' ', "")),
+                        "{state:?}: missing {part}\n{frame:#?}"
+                    );
+                }
+                if advice == GUIX_FIX {
+                    assert!(
+                        screen.contains(
+                            "https://github.com/y0sif/whisrs/blob/main/docs/troubleshooting.md"
+                        ),
+                        "{state:?}: {frame:#?}"
+                    );
                 }
             }
             assert!(

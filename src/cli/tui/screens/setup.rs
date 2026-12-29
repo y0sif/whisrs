@@ -2227,6 +2227,14 @@ impl Setup {
         Reply::default()
     }
 
+    fn focused_uinput_advice(&self) -> Option<&'static str> {
+        if self.cursor == 0 && self.checks.as_ref()?.uinput != Uinput::Ok {
+            self.uinput_advice
+        } else {
+            None
+        }
+    }
+
     /// The last step's rows; `daemon_up` notes a daemon started by hand.
     pub fn check_rows(&self, daemon_up: bool) -> Vec<CheckRow> {
         let Some(checks) = &self.checks else {
@@ -2242,10 +2250,13 @@ impl Setup {
                 text: "/dev/uinput can be written: whisrs can type".into(),
                 fix: None,
             },
-            (_, Some(advice)) => CheckRow {
+            (state, Some(advice)) => CheckRow {
                 label: "uinput",
                 mark: Mark::ToDo,
-                text: advice.into(),
+                text: match state {
+                    Uinput::Other(why) => format!("{why}. {advice}"),
+                    _ => format!("permission denied. {advice}"),
+                },
                 fix: None,
             },
             (Uinput::Denied, None) if self.fixed => CheckRow {
@@ -2557,6 +2568,10 @@ impl Setup {
                     "Enter writes {} (0600). Backspace goes back to change an answer.",
                     self.shown_path()
                 ),
+            ),
+            Step::Checks if self.focused_uinput_advice().is_some() => (
+                "System checks".to_string(),
+                "Edit your system configuration for uinput.".to_string(),
             ),
             Step::Checks => (
                 "System checks".to_string(),
@@ -2914,13 +2929,18 @@ pub fn view(app: &App, f: &mut Frame, ui: &Ui) {
     let help = if editor_rows > 0 && setup.mode() == Mode::Browse {
         wrap(&setup.help(), help_room)
     } else if setup.step == Step::Checks {
-        // The focused check in full: its row is one line.
-        setup
-            .check_rows(app.daemon_up() == Some(true))
-            .into_iter()
-            .nth(setup.cursor)
-            .map(|check| wrap(&check.text, help_room))
-            .unwrap_or_default()
+        // The row shows the cause. Leave all five lines for the manual fix
+        // at minimum size, even when the GNOME extension has its own row.
+        if let Some(advice) = setup.focused_uinput_advice() {
+            wrap(advice, help_room)
+        } else {
+            setup
+                .check_rows(app.daemon_up() == Some(true))
+                .into_iter()
+                .nth(setup.cursor)
+                .map(|check| wrap(&check.text, help_room))
+                .unwrap_or_default()
+        }
     } else {
         Vec::new()
     };
@@ -3470,11 +3490,17 @@ impl Setup {
                     hints.extend([pair("j/k", "move"), pair("enter", "choose")]);
                 }
                 Step::Review => hints.push(pair("enter", "write")),
-                Step::Checks => hints.extend([
-                    pair("j/k", "move"),
-                    pair("space", "do it"),
-                    pair("enter", "finish"),
-                ]),
+                Step::Checks => {
+                    hints.push(pair("j/k", "move"));
+                    if self
+                        .check_rows(false)
+                        .get(self.cursor)
+                        .is_some_and(|row| row.fix.is_some())
+                    {
+                        hints.push(pair("space", "do it"));
+                    }
+                    hints.push(pair("enter", "finish"));
+                }
                 _ if self.model_step() => {
                     hints.extend([pair("h/l", "change"), pair("space", "pick")]);
                     if self.has_model(self.whisper_model().name) {
