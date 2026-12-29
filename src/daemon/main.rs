@@ -7,6 +7,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info};
 
+use whisrs::config::DraftProvider;
 use whisrs::history;
 use whisrs::window::{self, WindowTracker};
 use whisrs::{encode_message, read_message, socket_path, Command, DaemonInfo, Response};
@@ -15,6 +16,7 @@ mod agent;
 mod command_mode;
 mod context;
 mod dictation;
+mod drafts;
 mod factory;
 #[cfg(feature = "hooks")]
 mod hooks;
@@ -63,6 +65,17 @@ fn log_directives(rust_log: Option<&str>) -> String {
         None => DEFAULT_LOG_DIRECTIVES.to_string(),
         Some(v) if v.contains("pulseaudio") => v.to_string(),
         Some(v) => format!("{v},pulseaudio=off"),
+    }
+}
+
+fn draft_provider(
+    input: &whisrs::InputConfig,
+    backend: &dyn whisrs::transcription::TranscriptionBackend,
+) -> DraftProvider {
+    if input.paste || input.clipboard_only || backend.draft_stream().is_none() {
+        DraftProvider::Off
+    } else {
+        input.drafts()
     }
 }
 
@@ -181,7 +194,15 @@ async fn main() -> Result<()> {
         profile: crate::profile::ProfileRuntime::new(profile, profile_error),
     });
 
-    let daemon_state = Arc::new(Mutex::new(DaemonState::new()));
+    let mut state = DaemonState::new();
+    let provider = draft_provider(
+        &context.config.input,
+        context.transcription_backend.as_ref(),
+    );
+    if provider != DraftProvider::Off {
+        state.drafts = Some(drafts::Engine::start(provider));
+    }
+    let daemon_state = Arc::new(Mutex::new(state));
 
     // Shared command channel for in-process command sources (hotkeys, tray
     // menu). One dispatch loop drains it and routes every command through
@@ -689,6 +710,32 @@ const RECORDING_MISSING: &str = "this whisrsd was built without the recording fe
 mod tests {
     use super::*;
     use clap::{error::ErrorKind, CommandFactory};
+
+    #[test]
+    fn drafts_require_opted_in_live_typing_and_a_revisable_backend() {
+        use whisrs::transcription::deepgram::{DeepgramRestBackend, DeepgramStreamingBackend};
+        use whisrs::transcription::TranscriptionBackend;
+        use DraftProvider::{Fcitx5, Ibus, Off};
+        let stream = DeepgramStreamingBackend::new(String::new(), Default::default());
+        let rest = DeepgramRestBackend::new(String::new(), Default::default());
+        let live: &dyn TranscriptionBackend = &stream;
+        for (name, backend, drafts, paste, clipboard_only, expected) in [
+            ("off", live, None, false, false, Off),
+            ("ibus", live, Some(Ibus), false, false, Ibus),
+            ("fcitx5", live, Some(Fcitx5), false, false, Fcitx5),
+            ("paste", live, Some(Ibus), true, false, Off),
+            ("clipboard only", live, Some(Fcitx5), false, true, Off),
+            ("unsupported", &rest, Some(Fcitx5), false, false, Off),
+        ] {
+            let input = whisrs::InputConfig {
+                drafts,
+                paste,
+                clipboard_only,
+                ..Default::default()
+            };
+            assert_eq!(draft_provider(&input, backend), expected, "{name}");
+        }
+    }
 
     /// Catches a malformed arg definition — duplicate names, conflicting
     /// shorts — the moment `Args` grows a real flag.

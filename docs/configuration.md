@@ -89,41 +89,41 @@ it with no tap or shortcut cancel, and a pause stops it as it stops a toggle; `c
 
 ## Typing
 
-whisrs types through a virtual keyboard. `[input] backend = "auto"` uses the Wayland
-virtual keyboard when the compositor has it, else uinput (`/dev/uinput`).
+The default `[input] backend = "auto"` uses the Wayland virtual keyboard or falls back to uinput.
 
-- `xtest` (X11 only, never picked by `auto`) types through the X server: no `/dev/uinput`
-  access needed. It reads the X server's keymap and
-  the layout active at that moment, so with two layouts (`us,il`) the text comes out right
-  whichever one is active; a character the active layout lacks is pasted. A locked
-  Caps Lock is turned off while it types and back on after, so its light may blink. It
-  refuses to start on Xwayland and when an XKB option moves Ctrl or Shift.
-- `xtest_spare_keycodes = true` (with `xtest`) types those characters instead of pasting
-  them: each is bound, for the length of the text, to a keycode your keymap leaves empty,
-  so the clipboard is never touched and the active layout never switched. Every binding is
-  a keymap change all X clients see; whisrs makes one per stretch of text and undoes them
-  after. A text that needs more distinct characters than there are empty keycodes pauses
-  about 150 ms per extra stretch.
-- On X11, `backend = "xtest"` with `key_delay_ms = 0` is the fast choice: uinput waits at
-  least 1 ms after every key event, so a long dictation takes seconds to type. With IBus
-  1.5.29 (Ubuntu 24.04, Mint 22), XTEST puts spaces and punctuation late when a text mixes
-  them with characters outside ASCII; 1.5.35 does not. A key delay is no fix: stop IBus,
-  set `GTK_IM_MODULE=gtk-im-context-simple`, or set `paste = true`.
-- `key_delay_ms` (default 2) is the pause after each key press and release. If an app
-  drops characters, try 4 to 10 ms. This can help in browser editors and Ink-based
-  terminal apps such as Claude Code. The uinput backend treats 0 as 1.
+- `backend = "xtest"` (X11 only, never picked by `auto`) needs no `/dev/uinput` access.
+  It supports `key_delay_ms = 0`, temporarily turns off Caps Lock and pastes characters
+  missing from the active layout. It refuses Xwayland and XKB options that move Ctrl or Shift.
+- `xtest_spare_keycodes = true` lets XTEST type missing characters on unused keycodes,
+  preserving the clipboard and layout. All X clients see the temporary keymap changes.
+  If the text needs more spare keys than available, each extra group takes about 150 ms.
+- IBus 1.5.29 (Ubuntu 24.04, Mint 22) can reorder XTEST punctuation and spaces in non-ASCII text even with a delay.
+  Use IBus 1.5.35, stop IBus, set `GTK_IM_MODULE=gtk-im-context-simple` or set `paste = true`.
+- `key_delay_ms` sets the pause after each key press and release (default 2 ms).
+  Try 4 to 10 ms if an app drops characters. uinput waits at least 1 ms.
 - `paste = true` pastes once at stop to avoid garbled text with input methods and [non-US layouts](troubleshooting.md#garbled-output--wrong-characters-on-non-us-layouts).
-  With notifications on, whisrs warns when a backend reports an error during recording.
-  Stop to paste any partial text or run `whisrs cancel` to discard it. whisrs restores the clipboard
-  after Ctrl+V (Ctrl+Shift+V in recognized terminals) and types if it cannot read it as text.
-- `clipboard_fallback = true` also leaves the text in the clipboard (only the untyped rest
-  when a held modifier stopped the typing). `clipboard_only = true` copies and never types
-  or pastes, whatever the two keys above say. `whisrs cancel` never copies anything.
+  On a backend error, whisrs warns if notifications are on. Stop to paste partial text or run `whisrs cancel` to discard it.
+  whisrs restores the clipboard after Ctrl+V (Ctrl+Shift+V in recognized terminals) and types if it cannot read it as text.
+- `clipboard_fallback = true` also copies the text (only the remainder if a held modifier stopped typing).
+- `clipboard_only = true` always copies instead of typing or pasting. `whisrs cancel` never copies.
+
+**Drafts.** In `whisrs config`, choose **Typing > drafts** for Lemonade or `deepgram-streaming`.
+Leave `paste` and `clipboard_only` off. The input method shows the latest words in a popup.
+Only final phrases enter the field, and cancelling or leaving the field dismisses the draft.
+
+- `drafts = "ibus"` uses the IBus panel. Install [whisrs.xml](../contrib/ibus/whisrs.xml) in `/usr/share/ibus/component/`
+  and log out and back in. On GNOME add **English > English (Whisrs)** in Settings > Keyboard > Input Sources.
+  Select Whisrs before focusing a text field.
+- `drafts = "fcitx5"` uses the [addon](../contrib/fcitx5) with your current input method. Build from the whisrs
+  source with CMake, C++20 and Fcitx 5.1.22 or newer development headers (Core and D-Bus).
+  Run `cmake -S contrib/fcitx5 -B target/fcitx5 -DFCITX_INSTALL_USE_FCITX_SYS_PATHS=ON`,
+  `cmake --build target/fcitx5` and `sudo cmake --install target/fcitx5`. Restart Fcitx 5.
+
+Run `whisrs restart` after setup. If drafts are unavailable at the start, whisrs types as usual.
 
 ## Terminal detection
 
-whisrs treats a focused terminal differently, so that a line break never runs a command
-and copy and paste use the terminal's own shortcuts. In a terminal:
+In a recognized terminal, whisrs prevents line breaks from running commands and uses terminal shortcuts.
 
 - command mode clears the prompt line with Ctrl+A then Ctrl+K before typing (wrong inside a
   TUI, and GNU screen takes Ctrl+A as its prefix);

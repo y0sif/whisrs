@@ -11,7 +11,9 @@ use crate::audio::AudioChunk;
 use super::openai_realtime_protocol::{
     OpenAiRealtimeProfile, OpenAiRealtimeProtocolEngine, RealtimeEngineConfig, TurnDetectionMode,
 };
-use super::{StreamText, TranscriptionBackend, TranscriptionConfig};
+use super::{
+    DraftStream, StreamEvent, StreamOutput, StreamText, TranscriptionBackend, TranscriptionConfig,
+};
 
 /// External OpenAI-compatible realtime backend.
 #[derive(Debug)]
@@ -121,6 +123,21 @@ fn sanitize_endpoint_display(url: &reqwest::Url) -> String {
 }
 
 #[async_trait]
+impl DraftStream for OpenAiCompatibleRealtimeBackend {
+    async fn transcribe_drafts(
+        &self,
+        audio_rx: mpsc::Receiver<AudioChunk>,
+        events: mpsc::Sender<StreamEvent>,
+        config: &TranscriptionConfig,
+    ) -> anyhow::Result<()> {
+        let request = self.request_for_call(config);
+        self.engine()
+            .stream(audio_rx, StreamOutput::Drafts(events), &request)
+            .await
+    }
+}
+
+#[async_trait]
 impl TranscriptionBackend for OpenAiCompatibleRealtimeBackend {
     async fn transcribe(
         &self,
@@ -145,6 +162,10 @@ impl TranscriptionBackend for OpenAiCompatibleRealtimeBackend {
 
     fn supports_streaming(&self) -> bool {
         true
+    }
+
+    fn draft_stream(&self) -> Option<&dyn DraftStream> {
+        (self.profile == OpenAiRealtimeProfile::Lemonade).then_some(self)
     }
 
     // Statically false for both profiles this backend accepts, exactly like
@@ -280,6 +301,11 @@ mod tests {
             .unwrap_or_else(|e| panic!("{profile}: {e}"));
 
             assert_eq!(backend.profile, expected, "{profile}: profile");
+            assert_eq!(
+                backend.draft_stream().is_some(),
+                profile == "lemonade",
+                "{profile}: drafts"
+            );
             assert_eq!(backend.stream_text(), stream_text, "{profile}: stream text");
             assert!(
                 !backend.sends_prompt(&test_request()),
@@ -355,12 +381,17 @@ mod tests {
         serde_json::from_str(&text).unwrap()
     }
 
-    fn delta(item_id: &str, delta: &str) -> Value {
+    fn untagged_delta(delta: &str) -> Value {
         serde_json::json!({
             "type": "conversation.item.input_audio_transcription.delta",
-            "item_id": item_id,
             "delta": delta
         })
+    }
+
+    fn delta(item_id: &str, delta: &str) -> Value {
+        let mut event = untagged_delta(delta);
+        event["item_id"] = item_id.into();
+        event
     }
 
     fn untagged(transcript: &str) -> Value {
@@ -380,6 +411,11 @@ mod tests {
         serde_json::json!({ "type": format!("input_audio_buffer.{event}") })
     }
 
+    enum CloseAt {
+        WhileStreaming,
+        AfterCommit,
+    }
+
     #[derive(Default)]
     struct StreamCase {
         name: &'static str,
@@ -387,12 +423,13 @@ mod tests {
         /// Server events sent while the audio is still streaming.
         live: Vec<Value>,
         typed_live: &'static [&'static str],
+        drafts: Option<Vec<StreamEvent>>,
+        draft_tail: Vec<StreamEvent>,
         /// Server events sent in reply to the end-of-stream commit.
         after_commit: Vec<Value>,
         /// How long the server stays quiet after the first of those events.
         quiet_after_first: Duration,
-        /// The server closes the socket after those events, as llama.cpp does.
-        closes: bool,
+        close: Option<CloseAt>,
         typed_tail: &'static [&'static str],
         session_rate: Option<u32>,
         error: Option<&'static str>,
@@ -400,11 +437,147 @@ mod tests {
 
     #[tokio::test]
     async fn mock_ws_types_live_text_and_waits_for_pending_finals_after_commit() {
+        use StreamEvent::{Draft, Final};
         let lemonade = || StreamCase {
             profile: "lemonade",
             ..Default::default()
         };
         let cases = [
+            StreamCase {
+                name: "server closes during a draft after a final",
+                live: vec![completed("a", "first"), delta("b", "unfinished")],
+                drafts: Some(vec![Final("first".into()), Draft("unfinished".into())]),
+                close: Some(CloseAt::WhileStreaming),
+                error: Some("closed while audio was still streaming"),
+                ..lemonade()
+            },
+            StreamCase {
+                name: "server closes after stop with no pending draft",
+                live: vec![completed("a", "first")],
+                drafts: Some(vec![Final("first".into())]),
+                close: Some(CloseAt::AfterCommit),
+                ..lemonade()
+            },
+            StreamCase {
+                name: "draft starts after commit acknowledgement",
+                drafts: Some(vec![]),
+                after_commit: vec![buffer("committed"), untagged_delta("tai"), untagged("tail")],
+                draft_tail: vec![Draft("tai".into()), Final("tail".into())],
+                ..lemonade()
+            },
+            StreamCase {
+                name: "tail revised after commit with a pending earlier turn",
+                live: vec![buffer("speech_stopped"), untagged_delta("t")],
+                drafts: Some(vec![Draft("t".into())]),
+                after_commit: vec![
+                    buffer("committed"),
+                    untagged_delta("tai"),
+                    untagged("first"),
+                    untagged("tail"),
+                ],
+                draft_tail: vec![
+                    Draft("tai".into()),
+                    Final("first".into()),
+                    Draft("tai".into()),
+                    Final("tail".into()),
+                ],
+                ..lemonade()
+            },
+            StreamCase {
+                name: "committed draft after a previous final gets the full wait",
+                live: vec![completed("a", "first"), delta("b", "tai")],
+                drafts: Some(vec![Final("first".into()), Draft("tai".into())]),
+                after_commit: vec![buffer("committed"), completed("b", "tail")],
+                quiet_after_first: Duration::from_millis(2500),
+                draft_tail: vec![Final("tail".into())],
+                ..lemonade()
+            },
+            StreamCase {
+                name: "prior completion before commit acknowledgement preserves the draft",
+                live: vec![delta("b", "tai")],
+                drafts: Some(vec![Draft("tai".into())]),
+                after_commit: vec![
+                    completed("a", "first"),
+                    buffer("committed"),
+                    completed("b", "tail"),
+                ],
+                draft_tail: vec![
+                    Final("first".into()),
+                    Draft("tai".into()),
+                    Final("tail".into()),
+                ],
+                ..lemonade()
+            },
+            StreamCase {
+                name: "a cleared tail drops its draft and waits for the earlier final",
+                live: vec![buffer("speech_stopped"), delta("b", "tai")],
+                drafts: Some(vec![Draft("tai".into())]),
+                after_commit: vec![buffer("cleared"), completed("a", "first")],
+                draft_tail: vec![Draft(String::new()), Final("first".into())],
+                ..lemonade()
+            },
+            StreamCase {
+                name: "drafts revise, replay ignores the new draft, distinct items may repeat",
+                live: vec![
+                    delta("a", "one"),
+                    delta("a", "two"),
+                    completed("a", "yes"),
+                    delta("b", "y"),
+                    completed("a", "yes"),
+                    delta("a", "late"),
+                    completed("b", "yes"),
+                    delta("c", "never"),
+                    completed("c", ""),
+                ],
+                drafts: Some(vec![
+                    Draft("one".into()),
+                    Draft("two".into()),
+                    Final("yes".into()),
+                    Draft("y".into()),
+                    Final("yes".into()),
+                    Draft("never".into()),
+                    Draft(String::new()),
+                ]),
+                after_commit: vec![buffer("cleared")],
+                ..lemonade()
+            },
+            StreamCase {
+                name: "untagged overlapping turns and a replay",
+                live: vec![
+                    untagged_delta("ok"),
+                    buffer("speech_stopped"),
+                    untagged_delta("again"),
+                    untagged("ok"),
+                    untagged("ok"),
+                    buffer("speech_stopped"),
+                    untagged("ok"),
+                    untagged("ok"),
+                    buffer("speech_stopped"),
+                    untagged("next"),
+                    untagged("ok"),
+                ],
+                drafts: Some(vec![
+                    Draft("ok".into()),
+                    Draft("again".into()),
+                    Final("ok".into()),
+                    Draft("again".into()),
+                    Final("ok".into()),
+                    Final("next".into()),
+                ]),
+                after_commit: vec![buffer("cleared")],
+                ..lemonade()
+            },
+            StreamCase {
+                name: "only a draft before timeout",
+                live: vec![delta("a", "temp"), delta("a", ""), delta("a", "unfinished")],
+                drafts: Some(vec![
+                    Draft("temp".into()),
+                    Draft(String::new()),
+                    Draft("unfinished".into()),
+                ]),
+                error: Some("timed out waiting for final transcription completion"),
+                ..lemonade()
+            },
             // Interim deltas are never typed, completed phrases are.
             StreamCase {
                 name: "completed only",
@@ -479,7 +652,7 @@ mod tests {
                 live: vec![untagged("first"), buffer("speech_stopped")],
                 typed_live: &["first"],
                 after_commit: vec![buffer("cleared")],
-                closes: true,
+                close: Some(CloseAt::AfterCommit),
                 error: Some("closed before final completion"),
                 ..lemonade()
             },
@@ -502,9 +675,11 @@ mod tests {
                     completed("item_1", " Hello there friend"),
                 ],
                 quiet_after_first: Duration::from_millis(2500),
-                closes: true,
+                close: Some(CloseAt::AfterCommit),
                 typed_tail: &[" friend"],
                 session_rate: Some(16_000),
+                drafts: None,
+                draft_tail: vec![],
                 error: None,
             },
         ];
@@ -517,11 +692,12 @@ mod tests {
             let addr = listener
                 .local_addr()
                 .unwrap_or_else(|e| panic!("{name}: address: {e}"));
+            let early_close = matches!(case.close, Some(CloseAt::WhileStreaming));
             let (live, after_commit, quiet, closes) = (
                 case.live,
                 case.after_commit,
                 case.quiet_after_first,
-                case.closes,
+                case.close.is_some(),
             );
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -536,7 +712,14 @@ mod tests {
                         .unwrap();
                 }
 
-                let commit = recv_json(&mut ws).await;
+                if !early_close {
+                    assert_eq!(
+                        recv_json(&mut ws).await,
+                        serde_json::json!({ "type": "input_audio_buffer.commit" }),
+                        "{name}: the end-of-stream commit"
+                    );
+                }
+                let close_is_only_reply = closes && after_commit.is_empty();
                 for (i, event) in after_commit.into_iter().enumerate() {
                     ws.send(Message::Text(event.to_string().into()))
                         .await
@@ -551,10 +734,10 @@ mod tests {
                 match ws.next().await {
                     Some(Ok(Message::Close(_))) | None => {}
                     Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)))
-                        if closes && case.error.is_some() => {}
+                        if close_is_only_reply || (closes && case.error.is_some()) => {}
                     other => panic!("{name}: expected the client's close, got {other:?}"),
                 }
-                (session, commit)
+                session
             });
 
             let mut backend = OpenAiCompatibleRealtimeBackend::new(
@@ -570,7 +753,16 @@ mod tests {
             }
             let (audio_tx, audio_rx) = mpsc::channel::<AudioChunk>(8);
             let (text_tx, mut text_rx) = mpsc::channel::<String>(8);
+            let (events, mut event_rx) = mpsc::channel(8);
+            let drafts = case.drafts.is_some();
             let backend_task = tokio::spawn(async move {
+                if drafts {
+                    return backend
+                        .draft_stream()
+                        .unwrap_or_else(|| panic!("{name}: drafts unavailable"))
+                        .transcribe_drafts(audio_rx, events, &test_request())
+                        .await;
+                }
                 backend
                     .transcribe_stream(audio_rx, text_tx, &test_request())
                     .await
@@ -586,8 +778,17 @@ mod tests {
                     .unwrap_or_else(|_| panic!("{name}: {expected:?} not typed while streaming"));
                 assert_eq!(typed.as_deref(), Some(*expected), "{name}: while streaming");
             }
+            for expected in case.drafts.into_iter().flatten() {
+                let event = timeout(Duration::from_secs(1), event_rx.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("{name}: missing {expected:?}"));
+                assert_eq!(event, Some(expected), "{name}: while streaming");
+            }
 
-            drop(audio_tx);
+            // Keep the microphone open until the client observes the early close.
+            if !early_close {
+                drop(audio_tx);
+            }
             let mut tail = Vec::new();
             while let Some(text) = timeout(Duration::from_secs(5), text_rx.recv())
                 .await
@@ -596,6 +797,14 @@ mod tests {
                 tail.push(text);
             }
             assert_eq!(tail, case.typed_tail, "{name}: typed after the stop");
+            for expected in case.draft_tail {
+                assert_eq!(event_rx.recv().await, Some(expected), "{name}: after stop");
+            }
+            assert_eq!(
+                event_rx.recv().await,
+                None,
+                "{name}: unexpected draft event"
+            );
             let result = backend_task
                 .await
                 .unwrap_or_else(|e| panic!("{name}: backend: {e}"));
@@ -607,7 +816,7 @@ mod tests {
                 (expected, _) => panic!("{name}: expected error {expected:?}, got {result:?}"),
             }
 
-            let (session, commit) = server
+            let session = server
                 .await
                 .unwrap_or_else(|e| panic!("{name}: server: {e}"));
             assert_eq!(session["type"], "session.update", "{name}");
@@ -620,11 +829,6 @@ mod tests {
                 session["session"]["audio"]["input"]["format"].get("rate"),
                 case.session_rate.map(Value::from).as_ref(),
                 "{name}: session input rate"
-            );
-            assert_eq!(
-                commit,
-                serde_json::json!({ "type": "input_audio_buffer.commit" }),
-                "{name}: the end-of-stream commit"
             );
         }
     }

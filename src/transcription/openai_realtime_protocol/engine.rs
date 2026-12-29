@@ -1,11 +1,13 @@
 use futures_util::{SinkExt, StreamExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite;
 use tracing::{debug, error, info, warn};
 
 use crate::audio::AudioChunk;
-use crate::transcription::{needs_space_between, StreamText, TranscriptionConfig};
+use crate::transcription::{
+    needs_space_between, StreamEvent, StreamOutput, StreamText, TranscriptionConfig,
+};
 
 use super::profile::{
     encode_pcm_base64, resample_16k_to_24k, DeltaMode, OpenAiRealtimeProfile, TurnDetectionMode,
@@ -37,6 +39,15 @@ pub struct OpenAiRealtimeProtocolEngine {
     config: RealtimeEngineConfig,
 }
 
+#[derive(Debug)]
+struct Interim {
+    item_id: Option<String>,
+    text: String,
+    // Untagged finals arrive in speech-stop order. A previous phrase can
+    // finish after the next draft is already visible.
+    older_finals: usize,
+}
+
 #[derive(Debug, Default)]
 struct StreamState {
     // Set once the producer side has finished sending audio chunks.
@@ -46,13 +57,13 @@ struct StreamState {
     // Set after we observe the completion event that corresponds to the
     // committed tail of the stream.
     final_completion_seen: bool,
-    // Lemonade queues one final per speech stop and one more for a nonempty
-    // commit. Finals have no item IDs and can race the commit acknowledgement.
-    pending_lemonade_finals: usize,
+    // A draft arriving after the commit still belongs to the tail. Only
+    // finals queued by earlier speech stops can precede that draft.
+    pending_stopped_finals: usize,
+    lemonade_tail_pending: bool,
     lemonade_needs_commit_ack: bool,
-    // For providers that send replaceable interim text, keep only the latest
-    // interim string per item so later events can supersede earlier ones.
-    latest_interim_by_item: HashMap<String, String>,
+    drafts: bool,
+    interim: Option<Interim>,
     // Completed events can occasionally be replayed by the provider. Prefer
     // item IDs when present because they are the most stable duplicate key.
     emitted_completed_item_ids: HashSet<String>,
@@ -85,23 +96,21 @@ struct CompletedAction {
 }
 
 impl StreamState {
-    // Normalize transcript text for duplicate suppression without mutating the
-    // user-visible output we forward downstream.
-    fn normalized_transcript_key(text: &str) -> Option<String> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    }
-
     fn awaiting_post_commit_completion(&self) -> bool {
         self.input_closed && self.commit_sent && !self.final_completion_seen
     }
 
     fn lemonade_pending(&self) -> bool {
-        self.pending_lemonade_finals > 0 || self.lemonade_needs_commit_ack
+        // A server can send a draft without speech_stopped. An earlier
+        // completion must neither end the stream nor shorten the tail wait.
+        self.pending_stopped_finals > 0
+            || self.lemonade_tail_pending
+            || self.lemonade_needs_commit_ack
+            || (self.drafts
+                && self
+                    .interim
+                    .as_ref()
+                    .is_some_and(|draft| !draft.text.trim().is_empty()))
     }
 
     // Server VAD may leave the trailing commit empty. Keep the typed text
@@ -153,13 +162,11 @@ impl StreamState {
                 }
             }
             DeltaMode::ReplaceableInterim => {
-                // Lemonade-style deltas are replaceable previews, not stable
-                // transcript segments. We keep the latest value in memory and
-                // wait for the completed event before emitting text downstream.
-                if let Some(item_id) = item_id {
-                    self.latest_interim_by_item
-                        .insert(item_id.to_string(), delta);
-                }
+                self.interim = Some(Interim {
+                    item_id: item_id.map(str::to_owned),
+                    text: delta,
+                    older_finals: self.pending_stopped_finals,
+                });
                 DeltaAction { emit_text: None }
             }
         }
@@ -171,62 +178,68 @@ impl StreamState {
         item_id: Option<&str>,
         transcript: Option<String>,
     ) -> CompletedAction {
-        // A completed event supersedes any tracked interim text for the same item.
-        if let Some(item_id) = item_id {
-            self.latest_interim_by_item.remove(item_id);
-        }
-
-        // v1 Lemonade behavior is "completed-utterance realtime": we receive
-        // interim previews, but only stable completed text reaches the daemon's
-        // append-only String channel.
-        let emit_text = match profile.delta_mode() {
-            // For append-only providers, the transcript has already been emitted
-            // incrementally via delta messages, so re-emitting here would duplicate text.
-            DeltaMode::AppendOnly => None,
-            // For replaceable-interim providers, completed is the first stable
-            // transcript we should pass to the daemon pipeline.
-            DeltaMode::ReplaceableInterim => transcript
-                .and_then(|text| Self::normalized_transcript_key(&text).map(|_| text))
-                .filter(|text| {
-                    if let Some(item_id) = item_id {
-                        if self.emitted_completed_item_ids.contains(item_id) {
-                            return false;
-                        }
-                    }
-
-                    let normalized = match Self::normalized_transcript_key(text) {
-                        Some(normalized) => normalized,
-                        None => return false,
+        let mut emit_text = None;
+        if profile.delta_mode() == DeltaMode::ReplaceableInterim {
+            let normalized = transcript.as_deref().unwrap_or_default().trim();
+            let replayed_id =
+                item_id.is_some_and(|id| self.emitted_completed_item_ids.contains(id));
+            let replayed_text = self.emitted_completed_text.contains(normalized);
+            if self.drafts {
+                // A replay must not clear a later draft or consume its queued
+                // completion. An untagged turn can repeat the same words.
+                // Servers with speech_stopped queue a final for every turn.
+                // The next preview can arrive before its own stop, so only
+                // use it as evidence of a new turn on servers without stops.
+                let new_turn = item_id.is_some()
+                    || self.pending_stopped_finals > 0
+                    || self.lemonade_tail_pending
+                    || (!self.lemonade_needs_commit_ack
+                        && self
+                            .interim
+                            .as_ref()
+                            .is_some_and(|draft| draft.item_id.is_none()));
+                if replayed_id || (!new_turn && replayed_text) {
+                    return CompletedAction {
+                        emit_text: None,
+                        finalizes_stream: false,
                     };
-
-                    // When a provider offers both append-only deltas and a later
-                    // completed transcript for the same item, skip the completed
-                    // event if the stable text is already fully present.
-                    if self.emitted_append_text.contains(&normalized) {
-                        return false;
-                    }
-
-                    !self.emitted_completed_text.contains(&normalized)
-                }),
-        };
-
-        if let Some(item_id) = item_id {
-            if emit_text.is_some() {
-                self.emitted_completed_item_ids.insert(item_id.to_string());
+                }
             }
-        }
-        if let Some(text) = &emit_text {
-            if let Some(normalized) = Self::normalized_transcript_key(text) {
-                self.emitted_completed_text.insert(normalized);
+
+            if let Some(draft) = &mut self.interim {
+                let finishes_draft = match (draft.item_id.as_deref(), item_id) {
+                    (Some(draft_id), Some(id)) => draft_id == id,
+                    _ => draft.older_finals == 0,
+                };
+                if finishes_draft {
+                    self.interim = None;
+                } else {
+                    draft.older_finals = draft.older_finals.saturating_sub(1);
+                }
             }
-            // Only record that we forwarded text when a non-empty, non-duplicate
-            // completed transcript actually reaches the typing channel.
-            self.emitted_any_text = true;
+            if !replayed_id
+                && !normalized.is_empty()
+                && !self.emitted_append_text.contains(normalized)
+                && (self.drafts || !replayed_text)
+            {
+                self.emitted_completed_text.insert(normalized.to_owned());
+                self.emitted_any_text = true;
+                emit_text = transcript;
+            }
+            if self.drafts || emit_text.is_some() {
+                if let Some(id) = item_id {
+                    self.emitted_completed_item_ids.insert(id.to_owned());
+                }
+            }
         }
 
         // Even a blank final consumes one queued turn. Servers that send only
         // completed events still finish on the first one after the commit.
-        self.pending_lemonade_finals = self.pending_lemonade_finals.saturating_sub(1);
+        if self.pending_stopped_finals > 0 {
+            self.pending_stopped_finals -= 1;
+        } else {
+            self.lemonade_tail_pending = false;
+        }
         let finalizes_stream = self.awaiting_post_commit_completion() && !self.lemonade_pending();
         if finalizes_stream {
             self.final_completion_seen = true;
@@ -338,8 +351,18 @@ impl OpenAiRealtimeProtocolEngine {
 
     pub async fn transcribe_stream(
         &self,
-        mut audio_rx: mpsc::Receiver<AudioChunk>,
+        audio_rx: mpsc::Receiver<AudioChunk>,
         text_tx: mpsc::Sender<String>,
+        request: &TranscriptionConfig,
+    ) -> anyhow::Result<()> {
+        self.stream(audio_rx, StreamOutput::Text(text_tx), request)
+            .await
+    }
+
+    pub(in crate::transcription) async fn stream(
+        &self,
+        mut audio_rx: mpsc::Receiver<AudioChunk>,
+        text_tx: StreamOutput,
         request: &TranscriptionConfig,
     ) -> anyhow::Result<()> {
         let ws_stream = self.connect().await?;
@@ -368,7 +391,10 @@ impl OpenAiRealtimeProtocolEngine {
         // explicit commit and a post-commit completion before the stream can end.
         let profile = self.config.profile;
         let turn_detection = self.config.turn_detection;
-        let mut state = StreamState::default();
+        let mut state = StreamState {
+            drafts: matches!(text_tx, StreamOutput::Drafts(_)),
+            ..StreamState::default()
+        };
         let stream_result: anyhow::Result<()> = async {
             loop {
                 if state.awaiting_post_commit_completion() {
@@ -489,6 +515,7 @@ impl OpenAiRealtimeProtocolEngine {
         }
         .await;
 
+        drop(text_tx);
         ws_sink.send(tungstenite::Message::Close(None)).await.ok();
         if stream_result.is_ok() {
             info!("realtime transcription stream finished");
@@ -535,7 +562,7 @@ impl OpenAiRealtimeProtocolEngine {
     async fn handle_server_message(
         &self,
         msg_result: Result<tungstenite::Message, tungstenite::Error>,
-        text_tx: &mpsc::Sender<String>,
+        text_tx: &StreamOutput,
         profile: OpenAiRealtimeProfile,
         state: &mut StreamState,
     ) -> anyhow::Result<bool> {
@@ -545,28 +572,22 @@ impl OpenAiRealtimeProtocolEngine {
                     Ok(server_msg) => match server_msg.msg_type.as_str() {
                         "conversation.item.input_audio_transcription.delta" => {
                             if let Some(delta) = server_msg.delta {
-                                if delta.is_empty() {
+                                let id = server_msg.item_id.as_deref();
+                                if delta.is_empty() && !state.drafts
+                                    || id.is_some_and(|id| {
+                                        state.emitted_completed_item_ids.contains(id)
+                                    })
+                                {
                                     return Ok(false);
                                 }
-                                let delta_preview = delta.clone();
-                                // Provider profiles decide whether a delta is a stable
-                                // append-only token stream or a replaceable interim preview.
-                                let action =
-                                    state.on_delta(profile, server_msg.item_id.as_deref(), delta);
+                                let action = state.on_delta(profile, id, delta);
                                 if let Some(text) = action.emit_text {
                                     debug!("realtime delta: {text}");
-                                    if let Err(e) = text_tx.send(text).await {
-                                        debug!(
-                                            "dropping append-only realtime delta because text channel is unavailable: {e}"
-                                        );
+                                    text_tx.send(StreamEvent::Final(text)).await;
+                                } else if state.drafts {
+                                    if let Some(draft) = &state.interim {
+                                        text_tx.send(StreamEvent::Draft(draft.text.clone())).await;
                                     }
-                                } else if server_msg.item_id.is_none() {
-                                    debug!(
-                                        "replaceable realtime delta buffered without item_id: {}",
-                                        delta_preview
-                                    );
-                                } else {
-                                    debug!("replaceable realtime delta buffered");
                                 }
                             }
                         }
@@ -574,17 +595,21 @@ impl OpenAiRealtimeProtocolEngine {
                             if let Some(transcript) = &server_msg.transcript {
                                 debug!("realtime completed: {transcript}");
                             }
+                            let had_draft = state.drafts && state.interim.is_some();
                             let action = state.on_completed(
                                 profile,
                                 server_msg.item_id.as_deref(),
                                 server_msg.transcript,
                             );
                             if let Some(text) = action.emit_text {
-                                if let Err(e) = text_tx.send(text).await {
-                                    warn!(
-                                        "dropping completed realtime transcript because text channel is unavailable: {e}"
-                                    );
+                                text_tx.send(StreamEvent::Final(text)).await;
+                                if state.drafts {
+                                    if let Some(draft) = &state.interim {
+                                        text_tx.send(StreamEvent::Draft(draft.text.clone())).await;
+                                    }
                                 }
+                            } else if had_draft && state.interim.is_none() {
+                                text_tx.send(StreamEvent::Draft(String::new())).await;
                             }
                             if action.finalizes_stream {
                                 debug!("final post-commit completion observed");
@@ -622,7 +647,7 @@ impl OpenAiRealtimeProtocolEngine {
                         "input_audio_buffer.speech_stopped"
                             if profile == OpenAiRealtimeProfile::Lemonade =>
                         {
-                            state.pending_lemonade_finals += 1;
+                            state.pending_stopped_finals += 1;
                             state.lemonade_needs_commit_ack = true;
                         }
                         "input_audio_buffer.committed" | "input_audio_buffer.cleared"
@@ -636,12 +661,19 @@ impl OpenAiRealtimeProtocolEngine {
                                 state.lemonade_needs_commit_ack || !state.emitted_any_text;
                             state.lemonade_needs_commit_ack = false;
                             if server_msg.msg_type == "input_audio_buffer.committed" {
-                                if expects_final {
-                                    state.pending_lemonade_finals += 1;
-                                }
-                            } else if state.pending_lemonade_finals == 0 {
+                                state.lemonade_tail_pending = expects_final;
+                            } else if state.pending_stopped_finals == 0 {
                                 state.final_completion_seen = true;
                                 return Ok(true);
+                            } else if state.drafts
+                                && state.interim.as_ref().is_some_and(|draft| {
+                                    draft.older_finals >= state.pending_stopped_finals
+                                })
+                            {
+                                // Cleared cancels the open tail, leaving only
+                                // earlier turns with queued completions.
+                                state.interim = None;
+                                text_tx.send(StreamEvent::Draft(String::new())).await;
                             }
                         }
                         "input_audio_buffer.committed"
@@ -663,6 +695,13 @@ impl OpenAiRealtimeProtocolEngine {
                 }
             }
             Ok(tungstenite::Message::Close(_)) => {
+                if state.drafts && !state.input_closed && profile == OpenAiRealtimeProfile::Lemonade
+                {
+                    anyhow::bail!(
+                        "realtime transcription endpoint {} closed while audio was still streaming",
+                        self.config.endpoint_display
+                    );
+                }
                 if state.awaiting_post_commit_completion() {
                     if state.can_finalize_without_post_commit_completion() {
                         warn!(
@@ -677,7 +716,7 @@ impl OpenAiRealtimeProtocolEngine {
                         self.config.endpoint_display
                     );
                 }
-                if state.pending_lemonade_finals > 0 {
+                if state.pending_stopped_finals > 0 {
                     anyhow::bail!(
                         "realtime transcription endpoint {} closed with pending transcriptions",
                         self.config.endpoint_display
@@ -768,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn replaceable_delta_updates_latest_interim_by_item() {
+    fn replaceable_delta_updates_latest_interim() {
         let mut state = StreamState::default();
 
         let action = state.on_delta(
@@ -779,10 +818,7 @@ mod tests {
 
         assert!(action.emit_text.is_none());
         assert_eq!(
-            state
-                .latest_interim_by_item
-                .get("item-1")
-                .map(String::as_str),
+            state.interim.as_ref().map(|draft| draft.text.as_str()),
             Some("hello wor")
         );
     }
@@ -829,7 +865,7 @@ mod tests {
         );
 
         assert_eq!(action.emit_text.as_deref(), Some("hello world"));
-        assert!(!state.latest_interim_by_item.contains_key("item-1"));
+        assert!(state.interim.is_none());
     }
 
     #[test]
@@ -1071,7 +1107,7 @@ mod tests {
                 Ok(tungstenite::Message::Text(
                     r#"{"type":"input_audio_buffer.cleared"}"#.to_string().into(),
                 )),
-                &text_tx,
+                &StreamOutput::Text(text_tx),
                 OpenAiRealtimeProfile::Lemonade,
                 &mut state,
             )

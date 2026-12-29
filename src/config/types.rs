@@ -821,6 +821,33 @@ pub enum InjectorBackend {
     Xtest,
 }
 
+/// Input method that displays revisable dictation drafts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DraftProvider {
+    #[default]
+    Off,
+    Ibus,
+    Fcitx5,
+}
+
+// The original ibus_drafts switch also appears in profiles.
+fn draft_provider<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<DraftProvider>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "a draft provider: off, ibus or fcitx5")]
+    enum Setting {
+        Provider(DraftProvider),
+        Ibus(bool),
+    }
+    Ok(Some(match Setting::deserialize(d)? {
+        Setting::Provider(provider) => provider,
+        Setting::Ibus(true) => DraftProvider::Ibus,
+        Setting::Ibus(false) => DraftProvider::Off,
+    }))
+}
+
 /// Keyboard injection tuning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InputConfig {
@@ -931,6 +958,9 @@ pub struct InputConfig {
     /// become no-ops), so `whisrsd` never injects while this is set.
     #[serde(default)]
     pub clipboard_only: bool,
+    /// Show revisable drafts in the selected input method's popup.
+    #[serde(default, alias = "ibus_drafts", deserialize_with = "draft_provider")]
+    pub drafts: Option<DraftProvider>,
     /// With `backend = "xtest"`, type a character the active XKB group
     /// lacks (Latin while a Hebrew layout is active, or an emoji) on a
     /// keycode the keymap leaves empty, bound to that character for the
@@ -967,6 +997,12 @@ pub struct InputConfig {
     pub terminal_classes: Vec<String>,
 }
 
+impl InputConfig {
+    pub fn drafts(&self) -> DraftProvider {
+        self.drafts.unwrap_or_default()
+    }
+}
+
 impl Default for InputConfig {
     fn default() -> Self {
         Self {
@@ -976,6 +1012,7 @@ impl Default for InputConfig {
             paste: false,
             clipboard_fallback: false,
             clipboard_only: false,
+            drafts: None,
             xtest_spare_keycodes: false,
             terminal_classes: Vec::new(),
         }
@@ -4427,6 +4464,7 @@ mod tests {
             found.keys().cloned().collect::<Vec<_>>(),
             vec![
                 "asr".to_string(),
+                "ibus_drafts".to_string(),
                 "local".to_string(),
                 "read".to_string(),
                 "vibevoice".to_string()
@@ -4449,8 +4487,8 @@ mod tests {
             );
         }
 
-        // The section aliases (`read` is a key alias, covered by the hotkey
-        // alias rows of `the_preserve_matrix_holds_and_every_rewrite_still_loads`)
+        // The section aliases (key aliases are covered by
+        // `the_preserve_matrix_holds_and_every_rewrite_still_loads`)
         // are the ones the guard has to drop whole. The serde default on
         // `LocalWhisperConfig::model_path` lets `[local] bogus = 1` deserialize,
         // so `[local]` can be wholly unknown exactly like `[asr]`.

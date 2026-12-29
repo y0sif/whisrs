@@ -45,8 +45,8 @@ use whisrs::transcription::retry::{
     is_transport_error, retry_rate_limits_only, DICTATION_RATE_LIMIT_BUDGET,
 };
 use whisrs::transcription::{
-    http_status, needs_space_between, transcription_prompt, StreamText, TranscriptionBackend,
-    TranscriptionConfig,
+    http_status, needs_space_between, transcription_prompt, StreamEvent, StreamText,
+    TranscriptionBackend, TranscriptionConfig,
 };
 use whisrs::window::WindowTracker;
 use whisrs::{Config, State};
@@ -82,6 +82,7 @@ pub(crate) struct StreamingPipelineParams {
     pub(crate) window_tracker: Arc<dyn WindowTracker>,
     pub(crate) state_tx: StateBus,
     pub(crate) cancel_flag: Arc<AtomicBool>,
+    pub(crate) drafts: Option<crate::drafts::Session>,
 
     // Per-session values captured when recording started.
     pub(crate) config: TranscriptionConfig,
@@ -161,6 +162,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         window_tracker,
         state_tx,
         cancel_flag,
+        drafts,
         config,
         window_id,
         language,
@@ -208,10 +210,24 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     // the last sender closing triggers delivery, so keep one until stop.
     let paste = paste && !clipboard_only;
     let until_stop = paste.then(|| text_tx.clone());
+    let composing = drafts.is_some();
+    let (events, composition) = drafts
+        .map(|session| {
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            (tx, (session, rx))
+        })
+        .unzip();
 
     // Spawn the transcription backend.
     let config_clone = config.clone();
     let mut backend_task = tokio::spawn(async move {
+        if let Some(events) = events {
+            return backend
+                .draft_stream()
+                .context("backend cannot revise dictation")?
+                .transcribe_drafts(backend_rx, events, &config_clone)
+                .await;
+        }
         backend
             .transcribe_stream(backend_rx, text_tx, &config_clone)
             .await
@@ -231,9 +247,41 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     // The drain timeout measures inactivity, excluding modifier waits.
     let progress = Arc::new(TypingProgress::default());
     let sink_progress = Arc::clone(&progress);
-    let paste_failed = Arc::new(AtomicBool::new(false));
-    let sink_failed = Arc::clone(&paste_failed);
+    let delivery_failed = Arc::new(AtomicBool::new(false));
+    let sink_failed = Arc::clone(&delivery_failed);
     let typing_task = tokio::spawn(async move {
+        if let Some((session, events)) = composition {
+            let mut text = String::new();
+            let result = compose_drafts(
+                session,
+                events,
+                &typing_cancel,
+                filler_filter.as_ref(),
+                replacer.as_ref(),
+                || {
+                    is_terminal_window(
+                        window_tracker.get_focused_window_class().as_deref(),
+                        &terminal_classes,
+                    )
+                },
+                &mut text,
+            )
+            .await;
+            if let Err(e) = result {
+                if !typing_cancel.load(Ordering::SeqCst) {
+                    sink_failed.store(true, Ordering::SeqCst);
+                    warn!("Dictation interrupted: {e:#}");
+                    if notify_error {
+                        send_notification(
+                            "whisrs",
+                            "Dictation interrupted. Check the focused field.",
+                        );
+                    }
+                }
+            }
+            return text;
+        }
+
         // Focus the original window before the first batch (only once).
         // Sequenced by the batcher awaiting each sink call, so a plain
         // atomic is enough to carry the flag into the 'static sink futures.
@@ -372,14 +420,15 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
 
     let mut cue =
         (audio_feedback && audio_feedback_volume > 0.0).then(feedback::StartCueFilter::new);
-    // In paste mode only delivery waits for stop. Report a failed backend
-    // even if no more audio arrives, and keep listening for auto-stop.
+    // In paste and draft mode, report a failed backend even if no more
+    // audio arrives, and keep listening for auto-stop.
+    let wait_for_stop = paste || composing;
     let mut finished_early = false;
     let mut stream_error = None;
     loop {
         let chunk = tokio::select! {
             biased;
-            result = &mut backend_task, if paste && !finished_early => {
+            result = &mut backend_task, if wait_for_stop && !finished_early => {
                 finished_early = true;
                 stream_error = streaming_backend_error(result);
                 if let Some(msg) = &stream_error {
@@ -427,7 +476,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
             break;
         }
 
-        if !finished_early && audio_tx.send(chunk).await.is_err() && !paste {
+        if !finished_early && audio_tx.send(chunk).await.is_err() && !wait_for_stop {
             break;
         }
     }
@@ -526,6 +575,19 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         full_text
     };
 
+    // The field can disappear before capture stops. Only copy committed
+    // text, after the cancellation window has closed.
+    if composing && clipboard_fallback && !cancelled {
+        write_streaming_clipboard(
+            &full_text,
+            clipboard_fallback,
+            clipboard_only,
+            cancelled,
+            Arc::from(xkb_type::default_clipboard()),
+        )
+        .await;
+    }
+
     // Report late errors after delivery so we can mention partial text.
     if let Some(err_msg) = &stream_error {
         if notify_error && !cancelled && !finished_early {
@@ -544,7 +606,8 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     // was, as a batch skip does (a voice the level floors rejected is "too
     // quiet", with its level). Audio the detector accepted speech in is not
     // why, so that stays a log line.
-    if full_text.is_empty() && stream_error.is_none() && !cancelled {
+    let failed = delivery_failed.load(Ordering::SeqCst);
+    if full_text.is_empty() && stream_error.is_none() && !cancelled && !failed {
         let skip = match too_quiet {
             Some(levels) => Some((GateReason::TooQuiet, levels)),
             None => quality::stream_skip_reason(config.vad, &stream_levels, heard_speech)
@@ -580,14 +643,13 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         // session language so it can't leak into the next recording.
         ds.session_language = None;
         state_tx.publish(&ds);
-        let failed = paste_failed.load(Ordering::SeqCst);
         let failed_early = finished_early && stream_error.is_some();
         if audio_feedback && !cancelled && !failed && !failed_early {
             feedback::play_done(audio_feedback_volume);
         }
-        if failed && notify_error && !cancelled {
+        if paste && failed && notify_error && !cancelled {
             send_notification("whisrs", "Could not paste dictation");
-        } else if notify_state && !cancelled && !failed_early {
+        } else if notify_state && !cancelled && !failed_early && !failed {
             let preview = truncate_preview(&full_text, 77);
             if !preview.is_empty() {
                 send_notification("whisrs", &format!("Done: {preview}"));
@@ -598,9 +660,65 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     Ok(full_text)
 }
 
+/// Drafts update the input method popup. Only final phrases enter the transcript.
+/// Keep finals in order with their drafts instead of delaying them in the
+/// typing batcher. A failed commit must not be retried as keystrokes.
+async fn compose_drafts(
+    mut session: crate::drafts::Session,
+    mut events: tokio::sync::mpsc::Receiver<StreamEvent>,
+    cancel: &AtomicBool,
+    filler_filter: Option<&FillerFilter>,
+    replacer: Option<&Replacer>,
+    is_terminal: impl Fn() -> bool,
+    full_text: &mut String,
+) -> Result<()> {
+    let terminal = StreamingTerminal::default();
+    while let Some(event) = events.recv().await {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        anyhow::ensure!(session.is_valid(), "input context changed");
+        let is_final = matches!(event, StreamEvent::Final(_));
+        let mut text = match event {
+            StreamEvent::Draft(text) => clean_streaming_text(text, None, None),
+            StreamEvent::Final(text) => clean_streaming_text(text, filler_filter, replacer),
+        };
+        if text.is_empty() {
+            session.clear().await?;
+            continue;
+        }
+        if needs_space_between(full_text, &text) {
+            text.insert(0, ' ');
+        }
+        let text = fold_line_breaks_at_terminal(&text, || terminal.for_fold(&is_terminal));
+        if is_final {
+            session.commit(&text).await?;
+            full_text.push_str(&text);
+        } else {
+            session.draft(&text).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Only finals get filler removal and replacements. Keep controls out of
+/// the clipboard and history as well as the focused field.
+fn clean_streaming_text(
+    mut text: String,
+    filler_filter: Option<&FillerFilter>,
+    replacer: Option<&Replacer>,
+) -> String {
+    if let Some(filter) = filler_filter {
+        text = filter.apply(&text);
+    }
+    if let Some(replacer) = replacer {
+        text = replacer.apply(&text);
+    }
+    owned(sanitize_for_injection(&text)).unwrap_or(text)
+}
+
 /// Batches streaming text deltas and hands them to `sink` (the key injector
-/// in production). This is the single choke point through which all streamed
-/// text reaches the cursor. In paste mode only the final transcript goes
+/// in production). In paste mode only the final transcript goes
 /// to the sink, once the sender closes, unless the session was cancelled.
 ///
 /// Deltas arriving within 150ms of each other are coalesced into one batch so
@@ -677,30 +795,9 @@ where
             || batch.starts_with(char::is_whitespace);
         raw_ended_in_space = batch.ends_with(char::is_whitespace);
 
-        // Apply filler word removal if enabled.
-        if let Some(filter) = filler_filter.as_ref() {
-            batch = filter.apply(&batch);
-            if batch.is_empty() {
-                continue;
-            }
-        }
-
-        // Apply `[replacements]`. Per batch, so a phrase split across two
-        // batches is not matched.
-        if let Some(replacer) = replacer.as_ref() {
-            batch = replacer.apply(&batch);
-            if batch.is_empty() {
-                continue;
-            }
-        }
-
-        // Strip control characters here, not only at the keyboard, so the
-        // clipboard copy and history built from `full_text` get none either.
-        if let Some(sanitized) = owned(sanitize_for_injection(&batch)) {
-            batch = sanitized;
-            if batch.is_empty() {
-                continue;
-            }
+        batch = clean_streaming_text(batch, filler_filter.as_ref(), replacer.as_ref());
+        if batch.is_empty() {
+            continue;
         }
 
         // Space the batch from the text already typed, unless either side has
@@ -2451,14 +2548,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// A streaming backend that sends no text.
-    enum SilentStream {
+    enum TestStream {
         Drain,
         Refuse,
+        Drafts,
     }
 
     #[async_trait::async_trait]
-    impl TranscriptionBackend for SilentStream {
+    impl TranscriptionBackend for TestStream {
+        fn draft_stream(&self) -> Option<&dyn whisrs::transcription::DraftStream> {
+            matches!(self, Self::Drafts).then_some(self)
+        }
+
         async fn transcribe(&self, _audio: &[u8], _config: &TranscriptionConfig) -> Result<String> {
             unreachable!("a streaming session never sends a file")
         }
@@ -2493,6 +2594,30 @@ pub(crate) mod tests {
                 anyhow::bail!("connection refused");
             }
             while audio_rx.recv().await.is_some() {}
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl whisrs::transcription::DraftStream for TestStream {
+        async fn transcribe_drafts(
+            &self,
+            mut audio_rx: tokio::sync::mpsc::Receiver<whisrs::audio::AudioChunk>,
+            events: tokio::sync::mpsc::Sender<StreamEvent>,
+            _config: &TranscriptionConfig,
+        ) -> Result<()> {
+            use StreamEvent::{Draft, Final};
+            for event in [
+                Draft("Anna".into()),
+                Draft("Han\0nah".into()),
+                Final("um Hannah".into()),
+                Draft("again".into()),
+                Final("um".into()),
+            ] {
+                let _ = events.send(event).await;
+            }
+            while audio_rx.recv().await.is_some() {}
+            let _ = events.send(Final("wins".into())).await;
             Ok(())
         }
     }
@@ -2533,11 +2658,12 @@ pub(crate) mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut params = StreamingPipelineParams {
             audio_rx: rx,
-            backend: Arc::new(SilentStream::Drain),
+            backend: Arc::new(TestStream::Drain),
             daemon_state: Arc::clone(&daemon_state),
             window_tracker: Arc::new(whisrs::window::NoopTracker),
             state_tx: StateBus::new(),
             cancel_flag: Arc::clone(&cancel_flag),
+            drafts: None,
             config: build_transcription_config(&config, "en"),
             window_id: None,
             language: "en".into(),
@@ -2617,7 +2743,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn streaming_paste_reports_backend_failure_once_before_stop() {
         let run = streaming_run(&[], |params| {
-            params.backend = Arc::new(SilentStream::Refuse);
+            params.backend = Arc::new(TestStream::Refuse);
             params.paste = true;
             params.clipboard_only = false;
             params.silence_timeout_ms = 0;
@@ -2631,6 +2757,54 @@ pub(crate) mod tests {
         assert!(run.toasts.is_empty() && run.history.is_empty(), "{run:?}");
         assert!(!run.cancelled && run.released, "{run:?}");
         assert_eq!((run.state, run.text.as_str()), (State::Idle, ""));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drafts_are_replaced_and_only_commits_reach_history() {
+        for (case, lost) in [("focused", false), ("lost field", true)] {
+            let (engine, mut output) = crate::drafts::test_engine();
+            let run = streaming_run(&[], |params| {
+                params.backend = Arc::new(TestStream::Drafts);
+                params.clipboard_only = false;
+                params.drafts = engine.begin();
+                params.filler_enabled = true;
+                params.replacements.insert("Hannah".into(), "Hana".into());
+                if lost {
+                    engine.cancel();
+                }
+            })
+            .await;
+            drop(engine);
+            let mut sent = Vec::new();
+            while let Some(event) = output.recv().await {
+                sent.push(event);
+            }
+            if lost {
+                assert_eq!(sent, [(false, String::new())], "{case}");
+                assert!(
+                    run.history.is_empty() && run.text.is_empty(),
+                    "{case}: {run:?}"
+                );
+                assert_eq!(run.before_stop.len(), 1, "{case}: {run:?}");
+                assert!(run.toasts.is_empty(), "{case}: {run:?}");
+            } else {
+                assert_eq!(
+                    sent,
+                    [
+                        (false, "Anna".into()),
+                        (false, "Hannah".into()),
+                        (true, "Hana".into()),
+                        (false, " again".into()),
+                        (false, String::new()),
+                        (true, " wins".into()),
+                        (false, String::new()),
+                    ],
+                    "{case}"
+                );
+                assert_eq!(run.history, ["Hana wins"], "{case}: {run:?}");
+                assert_eq!(run.text, "Hana wins", "{case}");
+            }
+        }
     }
 
     /// The end of the levels line names the first and latest heard frames.

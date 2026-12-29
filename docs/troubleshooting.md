@@ -114,19 +114,16 @@ On GNOME and KDE whisrs cannot focus the window you started in again ([Terminal 
 
 ## An app drops characters while whisrs types
 
-If the transcript in `whisrs log` is complete but letters go missing in a browser editor or
-terminal UI, try `key_delay_ms = 8` under `[input]`. Run `whisrs restart` and try the same
-field again. The delay applies to every app, so use the lowest value that works.
-See [Typing](configuration.md#typing) for the separate IBus issue with misplaced punctuation.
+If `whisrs log` shows the full text but a browser editor or terminal drops letters, try
+`key_delay_ms = 8` under `[input]`. Run `whisrs restart` and retry in the same field.
+The delay affects all apps, so use the lowest reliable value. For misplaced punctuation
+with IBus, see [Typing](configuration.md#typing).
 
 ## Typing is slow on X11
 
-If a long dictation appears one character at a time instead of all at once: on X11, `auto`
-types through uinput, which waits at least 1 ms after every key event, so the text takes
-seconds to type out. XTEST types the whole block almost at once. Set `[input] backend =
-"xtest"` and `key_delay_ms = 0` as [Typing](configuration.md#typing) shows, then run
-`whisrs restart`. `paste = true` is also instant, but it borrows the clipboard. With IBus
-running, see the IBus note in [Typing](configuration.md#typing).
+On X11, `auto` uses uinput. For faster typing, set `backend = "xtest"` and
+`key_delay_ms = 0` under `[input]`, then run `whisrs restart`. Alternatively,
+`paste = true` inserts the text at once but borrows the clipboard.
 
 ## Daemon not running
 
