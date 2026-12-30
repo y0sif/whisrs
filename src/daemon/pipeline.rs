@@ -60,6 +60,10 @@ use crate::injection::{
     StreamingDelivery, StreamingPaste, TypingProgress,
 };
 use crate::notify::{send_notification, truncate_preview};
+use crate::ratspace::Target;
+
+const RATSPACE_DELIVERY_ERROR: &str =
+    "Dictation delivery stopped. Check the original Ratspace pane or app.";
 
 /// Minimum recording duration accepted by the gate. Anything shorter is almost
 /// certainly an accidental hotkey tap.
@@ -87,6 +91,7 @@ pub(crate) struct StreamingPipelineParams {
     // Per-session values captured when recording started.
     pub(crate) config: TranscriptionConfig,
     pub(crate) window_id: Option<String>,
+    pub(crate) ratspace_target: Option<Target>,
     pub(crate) language: String,
 
     // Config snapshot taken at spawn time.
@@ -101,7 +106,7 @@ pub(crate) struct StreamingPipelineParams {
     pub(crate) audio_feedback_volume: f32,
     pub(crate) backend_name: String,
     /// `[input]` key delay, backend and modifier wait.
-    pub(crate) keys: KeystrokeSettings,
+    pub(crate) keys: KeystrokeSettings<'static>,
     /// `[input] paste`: deliver one transcript at stop.
     pub(crate) paste: bool,
     /// `[input] clipboard_fallback`: leave the final transcript in the
@@ -165,6 +170,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         drafts,
         config,
         window_id,
+        ratspace_target,
         language,
         notify,
         overlay_enabled,
@@ -249,6 +255,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     let sink_progress = Arc::clone(&progress);
     let delivery_failed = Arc::new(AtomicBool::new(false));
     let sink_failed = Arc::clone(&delivery_failed);
+    let on_ratspace = ratspace_target.is_some();
     let typing_task = tokio::spawn(async move {
         if let Some((session, events)) = composition {
             let mut text = String::new();
@@ -289,6 +296,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         // Whether the target is a terminal, for the fold and for the typing's
         // paste keys (see `StreamingTerminal`).
         let at_terminal = Arc::new(StreamingTerminal::default());
+        let ratspace_target = ratspace_target.map(Arc::new);
         let terminal_classes = Arc::new(terminal_classes);
         let full_text = run_typing_batcher(
             text_rx,
@@ -299,6 +307,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
             paste,
             move |text_to_type| {
                 let wid = wid.clone();
+                let target = ratspace_target.clone();
                 let tracker = Arc::clone(&window_tracker);
                 let focused = Arc::clone(&focused);
                 let at_terminal = Arc::clone(&at_terminal);
@@ -312,8 +321,8 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                     // folded, as on the batch path.
                     let mut text_to_type = text_to_type;
                     if !clipboard_only {
-                        // Focus the original window (only once, or re-focus if needed).
-                        if !focused.swap(true, Ordering::SeqCst) {
+                        let first = !focused.swap(true, Ordering::SeqCst);
+                        if first {
                             if let Some(wid) = &wid {
                                 if let Err(e) = tracker.focus_window(wid) {
                                     warn!("failed to refocus window {wid} before typing: {e}");
@@ -326,11 +335,18 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                         // Asked by the fold for a delta with a line break, and
                         // by the typing at its first paste of a character the
                         // layout lacks, so a delta with neither reads nothing.
+                        let terminal = prepare_ratspace_text(
+                            &mut text_to_type,
+                            target.as_deref(),
+                            &terminal_classes,
+                        );
                         let read_class = move || {
-                            is_terminal_window(
-                                tracker.get_focused_window_class().as_deref(),
-                                &terminal_classes,
-                            )
+                            terminal.unwrap_or_else(|| {
+                                is_terminal_window(
+                                    tracker.get_focused_window_class().as_deref(),
+                                    &terminal_classes,
+                                )
+                            })
                         };
                         let fold_read = read_class.clone();
                         let fold_terminal = Arc::clone(&at_terminal);
@@ -345,8 +361,46 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                             text_to_type = folded;
                         }
 
+                        // Keep collecting the transcript for history after a lost
+                        // target. Even if focus comes back, never resume typing.
+                        if failed.load(Ordering::SeqCst) {
+                            return text_to_type;
+                        }
                         let delta = text_to_type.clone();
+                        let notification_cancel = Arc::clone(&cancel);
                         match tokio::task::spawn_blocking(move || {
+                            if let Some(target) = &target {
+                                // Direct input and fallback copies commit a
+                                // paste without using the keyboard lock.
+                                let commit = || {
+                                    if let Some(state) = &paste_state {
+                                        state.blocking_lock().release_streaming_cancel(&cancel);
+                                    }
+                                    !cancel.load(Ordering::SeqCst)
+                                };
+                                if target.is_pane() {
+                                    let verified = target.verify_pane();
+                                    if !commit() {
+                                        return Ok((
+                                            StreamingDelivery::Cancelled { typed: 0 },
+                                            delta,
+                                        ));
+                                    }
+                                    let sent = verified.and_then(|()| target.send(&delta, paste));
+                                    if paste && clipboard_fallback {
+                                        ratspace_fallback(&delta, paste);
+                                    }
+                                    sent?;
+                                    return Ok((StreamingDelivery::Typed, delta));
+                                }
+                                if first && !cancel.load(Ordering::SeqCst) {
+                                    target.focus_app().inspect_err(|_| {
+                                        if paste && clipboard_fallback && commit() {
+                                            ratspace_fallback(&delta, paste);
+                                        }
+                                    })?;
+                                }
+                            }
                             // Never block on daemon state while holding the keyboard.
                             // Once the combo starts, a cancel cannot retract it.
                             let try_release_cancel = || {
@@ -362,7 +416,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                             deliver_streaming_delta(
                                 &delta,
                                 move || at_terminal.for_paste(read_class),
-                                keys,
+                                keys.with_target(target.as_deref()),
                                 &cancel,
                                 &progress,
                                 paste.then(|| StreamingPaste {
@@ -374,20 +428,26 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                             .map(|delivery| (delivery, delta))
                         })
                         .await
+                        .unwrap_or_else(|e| Err(e.into()))
                         {
-                            Ok(Ok((StreamingDelivery::Typed, text))) => {
+                            Ok((StreamingDelivery::Typed, text)) => {
                                 debug!("typed: {text:?}");
                             }
-                            Ok(Ok((StreamingDelivery::Cancelled { typed }, _))) => {
+                            Ok((StreamingDelivery::Cancelled { typed }, _)) => {
                                 info!("cancelled delivery after {typed} bytes, discarded the rest");
                             }
-                            Ok(Err(e)) => {
-                                if paste {
+                            Err(e) => {
+                                if paste || on_ratspace {
                                     failed.store(true, Ordering::SeqCst);
                                 }
                                 warn!("failed to deliver text: {e:#}");
+                                if on_ratspace
+                                    && notify_error
+                                    && !notification_cancel.load(Ordering::SeqCst)
+                                {
+                                    send_notification("whisrs", RATSPACE_DELIVERY_ERROR);
+                                }
                             }
-                            Err(e) => warn!("failed to join typing task: {e}"),
                         }
                     }
                     text_to_type
@@ -647,7 +707,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         if audio_feedback && !cancelled && !failed && !failed_early {
             feedback::play_done(audio_feedback_volume);
         }
-        if paste && failed && notify_error && !cancelled {
+        if paste && !on_ratspace && failed && notify_error && !cancelled {
             send_notification("whisrs", "Could not paste dictation");
         } else if notify_state && !cancelled && !failed_early && !failed {
             let preview = truncate_preview(&full_text, 77);
@@ -1394,7 +1454,7 @@ fn llm_post_process_instruction(config: &Config) -> Option<&str> {
     (!instruction.is_empty()).then_some(instruction)
 }
 
-/// What a finished dictation produced: the text that reached the cursor, and
+/// What a finished dictation produced: the text intended for the cursor, and
 /// whether `[general] llm_post_process` is what produced it.
 ///
 /// The flag is carried out of the pipeline purely so `whisrs log` can tell a
@@ -1407,6 +1467,8 @@ fn llm_post_process_instruction(config: &Config) -> Option<&str> {
 pub(crate) struct DictationOutcome {
     pub(crate) text: String,
     pub(crate) post_processed: bool,
+    /// Preserve history without announcing success after target loss.
+    pub(crate) delivery_failed: bool,
 }
 
 impl DictationOutcome {
@@ -1415,6 +1477,7 @@ impl DictationOutcome {
         Self {
             text,
             post_processed: false,
+            delivery_failed: false,
         }
     }
 }
@@ -1461,6 +1524,7 @@ fn post_processed_or_raw(original: String, rewritten: Option<String>) -> Dictati
         Some(text) if !text.is_empty() => DictationOutcome {
             text,
             post_processed: true,
+            delivery_failed: false,
         },
         _ => DictationOutcome::raw(original),
     }
@@ -1545,6 +1609,7 @@ pub(crate) async fn apply_llm_post_process(
 pub(crate) async fn process_recording_batch(
     capture: Option<AudioCaptureHandle>,
     window_id: Option<&str>,
+    ratspace_target: Option<Target>,
     context: &DaemonContext,
     language: &str,
 ) -> Result<DictationOutcome> {
@@ -1578,7 +1643,7 @@ pub(crate) async fn process_recording_batch(
     // `Config::validate` warns for streaming backends. The rewritten
     // text is what this function returns, so history records what was actually
     // typed, tagged by `history_backend_tag` with whether the LLM produced it.
-    let outcome = apply_llm_post_process(text, context).await;
+    let mut outcome = apply_llm_post_process(text, context).await;
 
     let keys = KeystrokeSettings::from_config(&context.config.input);
     let paste = context.config.input.paste;
@@ -1604,10 +1669,20 @@ pub(crate) async fn process_recording_batch(
     // Whether the target is a terminal, read at most once and only when
     // asked: by `paste = true`, by the fold below, or at the typing's first
     // paste of a character the layout lacks.
+    if let Some(sanitized) = owned(sanitize_for_injection(&outcome.text)) {
+        outcome.text = sanitized;
+    }
     let at_terminal = {
         let terminal = Arc::new(std::sync::OnceLock::new());
         let tracker = Arc::clone(&context.window_tracker);
         let terminal_classes = context.config.input.terminal_classes.clone();
+        if let Some(value) = prepare_ratspace_text(
+            &mut outcome.text,
+            ratspace_target.as_ref(),
+            &terminal_classes,
+        ) {
+            let _ = terminal.set(value);
+        }
         move || {
             *terminal.get_or_init(|| {
                 is_terminal_window(
@@ -1626,10 +1701,6 @@ pub(crate) async fn process_recording_batch(
     // injection needs it). Under `clipboard_only` nothing is typed, so
     // nothing is folded. `outcome.text` takes the sanitized, folded form so
     // history records what was typed.
-    let mut outcome = outcome;
-    if let Some(sanitized) = owned(sanitize_for_injection(&outcome.text)) {
-        outcome.text = sanitized;
-    }
     if !clipboard_only {
         if let Some(folded) = owned(fold_line_breaks_at_terminal(
             &outcome.text,
@@ -1644,29 +1715,83 @@ pub(crate) async fn process_recording_batch(
         }
     }
     let text_clone = outcome.text.clone();
+    let on_ratspace = ratspace_target.is_some();
     match tokio::task::spawn_blocking(move || {
+        if let Some(target) = &ratspace_target {
+            if target.is_pane() {
+                let result = target
+                    .verify_pane()
+                    .and_then(|()| target.send(&text_clone, paste));
+                if clipboard_fallback {
+                    ratspace_fallback(&text_clone, paste);
+                }
+                return result.map(|()| Injection::Delivered);
+            }
+            target.focus_app().inspect_err(|_| {
+                if clipboard_fallback {
+                    ratspace_fallback(&text_clone, paste);
+                }
+            })?;
+        }
         inject_text(
             &text_clone,
             at_terminal,
-            keys,
+            keys.with_target(ratspace_target.as_ref()),
             paste,
             clipboard_fallback,
             clipboard_only,
         )
     })
     .await
+    .unwrap_or_else(|e| Err(e.into()))
     {
-        Ok(Ok(Injection::Delivered)) => {}
-        Ok(Ok(Injection::CopiedForHeldModifier(copied))) => {
+        Ok(Injection::Delivered) => {}
+        Ok(Injection::CopiedForHeldModifier(copied)) => {
             if context.notify_error() {
                 notify_copied_for_held_modifier(&copied);
             }
         }
-        Ok(Err(e)) => warn!("failed to inject text: {e:#}"),
-        Err(e) => warn!("failed to join injection task: {e}"),
+        Err(e) => {
+            warn!("failed to inject text: {e:#}");
+            if on_ratspace {
+                outcome.delivery_failed = true;
+                if context.notify_error() {
+                    send_notification("whisrs", RATSPACE_DELIVERY_ERROR);
+                }
+            }
+        }
     }
 
     Ok(outcome)
+}
+
+/// Delivery that never reaches the keyboard still owes an explicit fallback
+/// copy. Preserve non-text clipboard contents in paste mode, as usual.
+fn ratspace_fallback(text: &str, paste: bool) {
+    let clipboard = xkb_type::default_clipboard();
+    if !paste || clipboard.get_text().is_ok() {
+        if let Err(e) = clipboard.set_text(text) {
+            warn!("failed to set clipboard fallback: {e:#}");
+        }
+    }
+}
+
+/// Only Ratspace's built-in terminal receives text through pane.send. That
+/// method rejects tabs even in paste mode. External terminals still use keys.
+fn prepare_ratspace_text(
+    text: &mut String,
+    target: Option<&Target>,
+    terminal_classes: &[String],
+) -> Option<bool> {
+    let target = target?;
+    if target.is_pane() {
+        if text.contains('\t') {
+            *text = text.replace('\t', " ");
+        }
+        Some(true)
+    } else {
+        Some(is_terminal_window(target.app_id(), terminal_classes))
+    }
 }
 
 /// Whether a streaming session's target is a terminal. The line-break fold
@@ -2552,6 +2677,7 @@ pub(crate) mod tests {
         Drain,
         Refuse,
         Drafts,
+        TwoPhrases,
     }
 
     #[async_trait::async_trait]
@@ -2587,11 +2713,16 @@ pub(crate) mod tests {
         async fn transcribe_stream(
             &self,
             mut audio_rx: tokio::sync::mpsc::Receiver<whisrs::audio::AudioChunk>,
-            _text_tx: tokio::sync::mpsc::Sender<String>,
+            text_tx: tokio::sync::mpsc::Sender<String>,
             _config: &TranscriptionConfig,
         ) -> Result<()> {
             if matches!(self, Self::Refuse) {
                 anyhow::bail!("connection refused");
+            }
+            if matches!(self, Self::TwoPhrases) {
+                text_tx.send("one\ttwo\nthree".into()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                text_tx.send("four".into()).await.unwrap();
             }
             while audio_rx.recv().await.is_some() {}
             Ok(())
@@ -2666,6 +2797,7 @@ pub(crate) mod tests {
             drafts: None,
             config: build_transcription_config(&config, "en"),
             window_id: None,
+            ratspace_target: None,
             language: "en".into(),
             notify: true,
             overlay_enabled: false,
@@ -2757,6 +2889,63 @@ pub(crate) mod tests {
         assert!(run.toasts.is_empty() && run.history.is_empty(), "{run:?}");
         assert!(!run.cancelled && run.released, "{run:?}");
         assert_eq!((run.state, run.text.as_str()), (State::Idle, ""));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ratspace_paste_is_one_send_and_live_typing_stops_on_pane_loss() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for (case, paste, attached, expected) in [
+            ("paste at stop", true, true, Some("one two three four")),
+            ("pane closed", false, true, Some("one two three")),
+            ("session detached", false, false, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("api");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let run = streaming_run(&[], |params| {
+                params.backend = Arc::new(TestStream::TwoPhrases);
+                params.clipboard_only = false;
+                params.paste = paste;
+                params.ratspace_target = Some(crate::ratspace::test_pane(&path));
+            });
+            tokio::pin!(run);
+            let mut sent = Vec::new();
+            let result = loop {
+                tokio::select! {
+                    done = &mut run => break done,
+                    peer = listener.accept() => {
+                        let mut socket = BufReader::new(peer.unwrap().0);
+                        let mut line = String::new();
+                        socket.read_line(&mut line).await.unwrap();
+                        let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        assert_eq!(msg["params"]["id"], "pane-1", "{case}");
+                        if msg["method"] == "workspace.snapshot" {
+                            let reply = serde_json::json!({"jsonrpc":"2.0","id":1,"result":{
+                                "output":{"attached":attached},
+                                "panes":[{"id":"pane-1","focused":false,"open":true,"component":null}],
+                                "apps":[]
+                            }});
+                            socket.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                            continue;
+                        }
+                        assert_eq!(msg["method"], "pane.send", "{case}");
+                        assert_eq!(msg["params"]["paste"], paste, "{case}");
+                        sent.push(msg["params"]["text"].as_str().unwrap().to_owned());
+                        if paste {
+                            socket.get_mut().write_all(
+                                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"id\":\"pane-1\",\"sent\":true}}\n"
+                            ).await.unwrap();
+                        }
+                    }
+                }
+            };
+            assert_eq!(sent, expected.as_slice(), "{case}");
+            assert_eq!(result.history, ["one two three four"], "{case}");
+            assert!(result.released && !result.cancelled, "{case}");
+            if !paste {
+                assert_eq!(result.toasts, [RATSPACE_DELIVERY_ERROR], "{case}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

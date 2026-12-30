@@ -135,19 +135,19 @@ In a recognized terminal, whisrs prevents line breaks from running commands and 
   and typing's paste of a character the keyboard layout lacks (Ctrl+V if Ctrl+Shift switches
   your layout, so the terminal misses that character).
 
-With `clipboard_only = true`, only the copy shortcut applies. whisrs spots a terminal by the
-focused window's class, and focuses the window you started in again before typing. Both need the
-compositor to report the focused window, as Hyprland, Niri, Sway, Umbriel and X11 do; on GNOME
-and KDE every window is an ordinary one, and text goes to the window focused when it is typed.
+With `clipboard_only = true`, only the copy shortcut applies. Hyprland, Niri, Sway, Umbriel and X11
+support focus restoration and terminal detection. On GNOME and KDE, whisrs treats every window
+as an ordinary app and types into the window focused at delivery.
 
-`[input] terminal_classes` adds classes to the built-in list, such as an `st` build with
-its own `termname` or a dropdown window like `kitty-dropdown`. An entry matches the whole
-class in any case, so `st` does not match `steam`. List only terminals: elsewhere command
-mode's Ctrl+A, Ctrl+K empties the text field, and Ctrl+Shift+C opens a browser's DevTools.
-Read the class with `hyprctl activewindow`, `niri msg focused-window`, `swaymsg -t get_tree`
-(`app_id`, or `window_properties.class`), `umbriel focused-window` (`app_id`) or
-`xprop WM_CLASS` (the second string); for one that does not match, `RUST_LOG=debug whisrsd`
-logs an `is_terminal_class(...)` line with the verdict.
+For dictation on Ratspace 0.5, keep `ratspace` on the daemon's PATH. If you switch tabs or splits,
+the original built-in terminal pane receives the text without taking focus back. Graphical apps
+regain focus before delivery. If whisrs loses track of the target, it stops sending text.
+
+`[input] terminal_classes` adds whole window classes, ignoring case. List only terminals such as
+`kitty-dropdown`. In other apps Ctrl+A, Ctrl+K can empty the field and Ctrl+Shift+C can open DevTools.
+Read the class with `hyprctl activewindow`, `niri msg focused-window`, `swaymsg -t get_tree` (`app_id`
+or `window_properties.class`), `umbriel focused-window` (`app_id`) or `xprop WM_CLASS` (second string).
+`RUST_LOG=debug whisrsd` logs the match in `is_terminal_class(...)`.
 
 ## LLM commands
 

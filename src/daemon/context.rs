@@ -63,6 +63,8 @@ pub(crate) struct DaemonState {
     pub(crate) audio_capture: Option<AudioCaptureHandle>,
     /// The window that was focused when recording started.
     pub(crate) recording_window_id: Option<String>,
+    /// Batch dictation in Ratspace has a pane or app instead of a desktop window.
+    pub(crate) ratspace_target: Option<crate::ratspace::Target>,
     /// Handle to the background streaming pipeline (if active).
     pub(crate) streaming_task: Option<tokio::task::JoinHandle<Result<String>>>,
     /// Cancel flag for the active streaming pipeline.
@@ -126,6 +128,7 @@ impl DaemonState {
             state_machine: StateMachine::new(),
             audio_capture: None,
             recording_window_id: None,
+            ratspace_target: None,
             streaming_task: None,
             streaming_cancel: None,
             drafts: None,

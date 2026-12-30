@@ -199,8 +199,10 @@ pub(crate) fn fold_line_breaks_at_terminal(
 
 /// The `[input]` settings every synthetic keystroke needs, bundled because
 /// they always travel together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct KeystrokeSettings {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeystrokeSettings<'a> {
+    /// Only Ratspace apps receive synthetic keys with a pinned target.
+    target: Option<&'a crate::ratspace::Target>,
     /// `[input] key_delay_ms`.
     pub(crate) key_delay: std::time::Duration,
     /// `[input] backend`.
@@ -216,7 +218,14 @@ pub(crate) struct KeystrokeSettings {
     pub(crate) modifier_wait: std::time::Duration,
 }
 
-impl KeystrokeSettings {
+impl KeystrokeSettings<'static> {
+    pub(crate) fn with_target(
+        self,
+        target: Option<&crate::ratspace::Target>,
+    ) -> KeystrokeSettings<'_> {
+        KeystrokeSettings { target, ..self }
+    }
+
     /// A dead key and its base letter share one progress check. Each tap
     /// can sleep six times (Shift, AltGr and the key, down and up). Allow
     /// a second for overhead and bound hand-edited delays by the TUI limit.
@@ -228,6 +237,7 @@ impl KeystrokeSettings {
 
     pub(crate) fn from_config(input: &whisrs::InputConfig) -> Self {
         Self {
+            target: None,
             key_delay: std::time::Duration::from_millis(input.key_delay_ms),
             backend: input.backend,
             spare_keycodes: input.xtest_spare_keycodes,
@@ -406,21 +416,26 @@ pub(crate) fn deliver_streaming_delta(
                 // can change during a modifier wait. Require a matching
                 // read followed by a check that did not have to wait.
                 let mut probe = modifier_probe();
+                let mut focus_error = None;
                 let ready = loop {
                     if cancel.load(Ordering::SeqCst)
                         || !paste.clipboard.get_text().is_ok_and(|text| text == delta)
                     {
                         break false;
                     }
-                    match policy.wait(&mut probe) {
-                        ModifierWait::NotHeld => {
+                    match policy.wait_at_target(&mut probe, keys.target) {
+                        Ok(ModifierWait::NotHeld) => {
                             if (paste.try_release_cancel)() {
                                 break true;
                             }
                             std::thread::sleep(MODIFIER_RELEASE_POLL);
                         }
-                        ModifierWait::Released(_) => continue,
-                        ModifierWait::Cancelled | ModifierWait::TimedOut => break false,
+                        Ok(ModifierWait::Released(_)) => continue,
+                        Ok(ModifierWait::Cancelled | ModifierWait::TimedOut) => break false,
+                        Err(e) => {
+                            focus_error = Some(e);
+                            break false;
+                        }
                     }
                 };
                 let cancelled = cancel.load(Ordering::SeqCst);
@@ -435,6 +450,9 @@ pub(crate) fn deliver_streaming_delta(
                     }
                     if cancelled {
                         return Ok(Typed::StoppedAt(0));
+                    }
+                    if let Some(e) = focus_error {
+                        return Err(e);
                     }
                     anyhow::bail!("clipboard changed or became unreadable before paste");
                 }
@@ -677,7 +695,10 @@ fn with_persistent_keyboard<T>(
 
     // Built here, inside the lock, once for the whole request.
     let mut probe = modifier_probe();
-    if !policy.wait(&mut probe).lets_keys_through() {
+    if !policy
+        .wait_at_target(&mut probe, keys.target)?
+        .lets_keys_through()
+    {
         return Ok(None);
     }
 
@@ -686,14 +707,21 @@ fn with_persistent_keyboard<T>(
         .expect("keyboard exists after initialization");
     keyboard.set_key_delay(key_delay);
 
-    let mut gate = |_next: usize| {
-        if policy.wait(&mut probe).lets_keys_through() {
-            ControlFlow::Continue(())
-        } else {
+    // The keyboard gate can only signal a stop. Keep a target error distinct
+    // from cancellation or a held modifier, which would copy the remainder.
+    let mut focus_error = None;
+    let mut gate = |_next: usize| match policy.wait_at_target(&mut probe, keys.target) {
+        Ok(wait) if wait.lets_keys_through() => ControlFlow::Continue(()),
+        Ok(_) => ControlFlow::Break(()),
+        Err(e) => {
+            focus_error = Some(e);
             ControlFlow::Break(())
         }
     };
     let result = send(keyboard.as_mut(), &mut gate);
+    if let Some(e) = focus_error {
+        return Err(e);
+    }
     if result.is_err() {
         *keyboard_guard = None;
     }
@@ -716,6 +744,26 @@ enum ModifierPolicy<'a> {
 }
 
 impl ModifierPolicy<'_> {
+    /// Focus can change while waiting for a modifier, and the socket call
+    /// can in turn outlast a new press or a cancellation.
+    fn wait_at_target(
+        self,
+        probe: &mut impl FnMut() -> bool,
+        target: Option<&crate::ratspace::Target>,
+    ) -> Result<ModifierWait> {
+        let mut wait = self.wait(probe);
+        if let Some(target) = target {
+            while wait.lets_keys_through() {
+                target.verify_app()?;
+                match self.wait(probe) {
+                    ModifierWait::NotHeld => break,
+                    next => wait = next,
+                }
+            }
+        }
+        Ok(wait)
+    }
+
     /// One wait under this policy, reading `probe`. With nothing held it
     /// returns [`ModifierWait::NotHeld`] after that one reading.
     fn wait(self, probe: &mut impl FnMut() -> bool) -> ModifierWait {
@@ -2135,12 +2183,13 @@ mod tests {
     /// Keystroke settings for tests: a 1 ms key delay and a 200 ms modifier
     /// cap, so a "held forever" probe times out quickly while a probe held
     /// for a few 15 ms polls still releases well inside it.
-    fn test_keys() -> KeystrokeSettings {
+    fn test_keys() -> KeystrokeSettings<'static> {
         test_keys_waiting(std::time::Duration::from_millis(200))
     }
 
-    fn test_keys_waiting(modifier_wait: std::time::Duration) -> KeystrokeSettings {
+    fn test_keys_waiting(modifier_wait: std::time::Duration) -> KeystrokeSettings<'static> {
         KeystrokeSettings {
+            target: None,
             key_delay: std::time::Duration::from_millis(1),
             backend: InjectorBackend::Uinput,
             spare_keycodes: false,
@@ -2534,6 +2583,74 @@ mod tests {
                 "no keystroke, so no wait (paste = {})",
                 mode.paste
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn losing_app_focus_mid_text_stops_without_copying_the_rest() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for (case, detached) in [("app lost focus", false), ("desktop detached", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("ratspace");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let target = crate::ratspace::test_app(&socket);
+            let keyboard = MockKeyboard::default();
+            let events = keyboard.events.clone();
+            let typed = keyboard.typed.clone();
+            let server = tokio::spawn(async move {
+                let mut first = true;
+                loop {
+                    let (mut client, _) = listener.accept().await.unwrap();
+                    let mut request = String::new();
+                    BufReader::new(&mut client)
+                        .read_line(&mut request)
+                        .await
+                        .unwrap();
+                    let msg: serde_json::Value = serde_json::from_str(&request).unwrap();
+                    if first {
+                        first = false;
+                        assert_eq!(msg["method"], "app.focus", "{case}");
+                        assert_eq!(msg["params"]["id"], "app-2", "{case}");
+                        client
+                            .write_all(
+                                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"focused\":true}}\n",
+                            )
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    assert_eq!(msg["method"], "workspace.snapshot");
+                    assert_eq!(msg["params"]["id"], "pane-1");
+                    let changed = !events.lock().unwrap().is_empty();
+                    let reply = serde_json::json!({"jsonrpc":"2.0","id":1,"result":{
+                        "output":{"attached":!(changed && detached)},
+                        "panes":[{"id":"pane-1","focused":false}],
+                        "apps":[{"id":"app-2","pane":"pane-1","app_id":"firefox","focused":!changed || detached}]
+                    }});
+                    client
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    if changed {
+                        break;
+                    }
+                }
+            });
+            tokio::task::spawn_blocking(move || {
+                let clipboard = Arc::new(ScriptedClipboard::new(&[]));
+                target.focus_app().unwrap();
+                let keys = test_keys().with_target(Some(&target));
+                assert!(
+                    inject_with_keys(keys, keyboard, &clipboard, "abc", TYPING).is_err(),
+                    "{case}"
+                );
+                assert_eq!(*typed.lock().unwrap(), ["a"], "{case}");
+                assert!(clipboard.writes().is_empty(), "{case}");
+            })
+            .await
+            .unwrap();
+            server.await.unwrap();
         }
     }
 

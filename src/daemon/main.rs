@@ -24,6 +24,7 @@ mod injection;
 mod notify;
 mod pipeline;
 mod profile;
+mod ratspace;
 #[cfg(feature = "recording")]
 mod recording;
 mod retry;
@@ -145,11 +146,14 @@ async fn main() -> Result<()> {
         check_session_bus().await;
     }
 
-    let window_tracker: Arc<dyn WindowTracker> = Arc::from(window::detect_tracker());
-    info!(
-        "window tracker: {}",
-        std::any::type_name_of_val(&*window_tracker)
-    );
+    let window_tracker: Arc<dyn WindowTracker> = if ratspace::is_ratspace() {
+        // Ratspace's pane and app IDs are scoped to a session. Dictation
+        // captures that session together with the target at recording start.
+        info!("detected Ratspace for dictation target tracking");
+        Arc::new(window::NoopTracker)
+    } else {
+        Arc::from(window::detect_tracker())
+    };
 
     // State broadcast: hooks and the agent reply queue read the state as it
     // is; the tray and the pill overlay read it without agent mode, which

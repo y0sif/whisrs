@@ -142,16 +142,36 @@ async fn toggle(
             // it loses focus we must never refocus or type into a new field.
             let drafts = ds.drafts.as_ref().and_then(crate::drafts::Engine::begin);
 
-            // Capture focused window before recording.
-            let window_id = match context.window_tracker.get_focused_window() {
-                Ok(id) => {
-                    info!("captured source window: {id}");
-                    Some(id)
+            // Capture the destination before recording. A Ratspace session
+            // with no verified target must never fall back to global typing.
+            let needs_target = drafts.is_none() && !context.config.input.clipboard_only;
+            let mut ratspace_target = if needs_target {
+                match crate::ratspace::capture().await {
+                    Ok(target) => target,
+                    Err(e) => {
+                        warn!("failed to capture Ratspace target: {e:#}");
+                        let message =
+                            "Cannot start dictation. Check the focused Ratspace pane or app.";
+                        if context.notify_error() {
+                            send_notification("whisrs", message);
+                        }
+                        return Response::Error {
+                            message: message.into(),
+                        };
+                    }
                 }
-                Err(e) => {
-                    warn!("failed to capture focused window: {e}");
-                    None
-                }
+            } else {
+                None
+            };
+            let window_id = if needs_target && ratspace_target.is_none() {
+                context
+                    .window_tracker
+                    .get_focused_window()
+                    .inspect(|id| info!("captured source window: {id}"))
+                    .inspect_err(|e| warn!("failed to capture focused window: {e}"))
+                    .ok()
+            } else {
+                None
             };
 
             // Start recording.
@@ -185,9 +205,6 @@ async fn toggle(
 
                 let config = build_transcription_config(&context.config, &session_language);
 
-                // Restore focus before starting the pipeline.
-                let wid_for_focus = window_id.as_ref().filter(|_| drafts.is_none());
-
                 // Per-recording cancel flag: lets `handle_cancel` stop the
                 // typing loop, which keeps running detached when the outer
                 // pipeline future is aborted.
@@ -207,6 +224,7 @@ async fn toggle(
                     drafts,
                     config,
                     window_id: window_id.clone(),
+                    ratspace_target: ratspace_target.take(),
                     language: session_language.clone(),
                     notify: context.notify,
                     overlay_enabled: context.overlay_enabled,
@@ -234,7 +252,7 @@ async fn toggle(
                 ds.streaming_cancel = Some(cancel_flag);
 
                 // Focus the window now (so text goes to the right place from the start).
-                if let Some(wid) = wid_for_focus {
+                if let Some(wid) = &window_id {
                     if let Err(e) = context.window_tracker.focus_window(wid) {
                         warn!("failed to pre-focus window: {e}");
                     }
@@ -243,6 +261,7 @@ async fn toggle(
 
             ds.audio_capture = Some(capture);
             ds.recording_window_id = window_id;
+            ds.ratspace_target = ratspace_target;
             ds.recording_started_at = Some(std::time::Instant::now());
             ds.session_language = Some(session_language);
 
@@ -265,6 +284,7 @@ async fn toggle(
                 Err(e) => {
                     ds.audio_capture = None;
                     ds.recording_window_id = None;
+                    ds.ratspace_target = None;
                     ds.streaming_task = None;
                     ds.streaming_cancel = None;
                     ds.session_language = None;
@@ -307,6 +327,7 @@ async fn toggle(
 
                     let capture = ds.audio_capture.take();
                     let window_id = ds.recording_window_id.take();
+                    let ratspace_target = ds.ratspace_target.take();
                     let streaming_task = ds.streaming_task.take();
                     // Kept to release the slot once the pipeline task is
                     // awaited, in case it never reached its own tail.
@@ -358,6 +379,7 @@ async fn toggle(
                         process_recording_batch(
                             capture,
                             window_id.as_deref(),
+                            ratspace_target,
                             &context,
                             &session_language,
                         )
@@ -397,6 +419,9 @@ async fn toggle(
                                             &session_language,
                                             duration_secs,
                                         );
+                                    }
+                                    if dictation.delivery_failed {
+                                        return Response::Ok { state: new_state };
                                     }
                                     if context.config.general.audio_feedback {
                                         feedback::play_done(
@@ -565,6 +590,7 @@ fn discard_recording_session(ds: &mut DaemonState) {
     }
     discard_command_sessions(ds, "cancel");
     ds.recording_window_id = None;
+    ds.ratspace_target = None;
     ds.recording_started_at = None;
     ds.session_language = None;
 }
