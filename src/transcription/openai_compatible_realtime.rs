@@ -459,10 +459,14 @@ mod tests {
                 ..lemonade()
             },
             StreamCase {
-                name: "draft starts after commit acknowledgement",
+                name: "draft and final after commit stay on one line",
                 drafts: Some(vec![]),
-                after_commit: vec![buffer("committed"), untagged_delta("tai"), untagged("tail")],
-                draft_tail: vec![Draft("tai".into()), Final("tail".into())],
+                after_commit: vec![
+                    buffer("committed"),
+                    untagged_delta("team\r\n mee"),
+                    untagged("team\n meeting.\n"),
+                ],
+                draft_tail: vec![Draft("team mee".into()), Final("team meeting.".into())],
                 ..lemonade()
             },
             StreamCase {
@@ -580,16 +584,16 @@ mod tests {
             },
             // Interim deltas are never typed, completed phrases are.
             StreamCase {
-                name: "completed only",
+                name: "only completed phrases, with line breaks folded",
                 live: vec![
                     delta("item-1", "hel"),
-                    completed("item-1", "hello world"),
+                    completed("item-1", "hello \n\nworld\r!\n"),
                     delta("item-2", "good"),
-                    completed("item-2", "good morning"),
+                    completed("item-2", "good  morning"),
                 ],
-                typed_live: &["hello world", "good morning"],
-                after_commit: vec![completed("item-3", "tail flush")],
-                typed_tail: &["tail flush"],
+                typed_live: &["hello world!", "good  morning"],
+                after_commit: vec![completed("item-3", "to the team\n meeting.\n")],
+                typed_tail: &["to the team meeting."],
                 ..lemonade()
             },
             StreamCase {

@@ -95,6 +95,22 @@ struct CompletedAction {
     finalizes_stream: bool,
 }
 
+// Lemonade can wrap a single phrase across lines. Join them like successive
+// phrases, keeping the spacing within each line.
+fn lemonade_phrase(text: String) -> String {
+    if !text.contains(['\r', '\n']) {
+        return text;
+    }
+    let mut phrase = String::with_capacity(text.len());
+    for line in text.split(['\r', '\n']).map(str::trim) {
+        if needs_space_between(&phrase, line) {
+            phrase.push(' ');
+        }
+        phrase.push_str(line);
+    }
+    phrase
+}
+
 impl StreamState {
     fn awaiting_post_commit_completion(&self) -> bool {
         self.input_closed && self.commit_sent && !self.final_completion_seen
@@ -164,7 +180,7 @@ impl StreamState {
             DeltaMode::ReplaceableInterim => {
                 self.interim = Some(Interim {
                     item_id: item_id.map(str::to_owned),
-                    text: delta,
+                    text: lemonade_phrase(delta),
                     older_finals: self.pending_stopped_finals,
                 });
                 DeltaAction { emit_text: None }
@@ -224,7 +240,7 @@ impl StreamState {
             {
                 self.emitted_completed_text.insert(normalized.to_owned());
                 self.emitted_any_text = true;
-                emit_text = transcript;
+                emit_text = transcript.map(lemonade_phrase);
             }
             if self.drafts || emit_text.is_some() {
                 if let Some(id) = item_id {

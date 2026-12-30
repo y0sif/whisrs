@@ -299,11 +299,11 @@ api_key = "sk-or-..."   # tts-sidecar sends no other key
 
 ### Realtime servers
 
-`openai-compatible-realtime` streams to a server that speaks the OpenAI Realtime
-transcription events over a WebSocket. Its `profile` names the server's dialect: `lemonade`
-sends completed phrases, and `llamacpp` sends words as they arrive. A llama.cpp server
-running Voxtral Realtime listens on `ws://localhost:<port>/v1/realtime`. On a server slower
-than real time, typing lags behind your speech and the last words arrive after you stop.
+`openai-compatible-realtime` uses OpenAI Realtime transcription events over a WebSocket.
+With `profile = "lemonade"`, whisrs removes line breaks from drafts and completed phrases,
+while `"llamacpp"` streams words as they arrive. A llama.cpp server running Voxtral Realtime
+listens on `ws://localhost:<port>/v1/realtime`. On a server slower than real time,
+typing lags behind your speech and the last words arrive after you stop.
 
 Lemonade finalizes each phrase at a pause with `turn_detection = "server-vad"`, while
 `"manual-commit"` waits until you stop or [auto-stop](#batch-and-streaming-backends) fires.
