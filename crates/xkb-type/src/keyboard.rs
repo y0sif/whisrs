@@ -55,7 +55,7 @@ const UINPUT_MIN_DELAY: Duration = Duration::from_millis(1);
 /// read its first paste of a text 300 to 400 ms late, and LibreOffice Writer
 /// some later ones, and a shorter wait pasted the user's clipboard or a
 /// neighbouring run's text there. Each pasted run costs this much.
-const PASTE_READ_WAIT: Duration = Duration::from_millis(400);
+const PASTE_READ_WAIT: Duration = Duration::from_millis(1000);
 
 /// Where a [`Keyboard`]'s key events go.
 enum Sink {
