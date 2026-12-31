@@ -275,6 +275,14 @@ Guide: [Profiles](configuration.md#profiles).
 |---|---|---|---|---|
 | `"profile"` | string | none | service | Assign a dedicated user service to a profile or base. Use its exact name, e.g. llama-server.service on systemd or llama-server on OpenRC. On startup whisrsd starts the loaded profile's service and stops the others listed here. |
 
+## [asr-sidecar.extra_fields]
+
+Guide: [Provider options](../contrib/asr-sidecars/README.md#provider-options).
+
+| Key | Type | Default | Values | Description |
+|---|---|---|---|---|
+| `"field name"` | string | none | field value | Extra multipart text fields for ASR sidecar requests. Values are strings: quote booleans and JSON. |
+
 ## [local-vosk]
 
 | Key | Type | Default | Values | Description |

@@ -379,9 +379,8 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The sections a profile does not set from here: the replacements, a map
-/// of their own. `e` sets them in the profile's file.
-const BASE_SECTIONS: [&str; 1] = ["Replacements"];
+/// The sections a profile does not set from here. `e` sets them in the profile's file.
+const BASE_SECTIONS: [&str; 2] = ["Replacements", "ASR sidecar fields"];
 
 /// The key a profile does not set from here: the TUI writes the vocabulary
 /// to `vocabulary.txt`, which every profile shares. `e` sets a profile's
@@ -4335,6 +4334,30 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_fields_save_and_can_be_removed() {
+        let mut fixture = app("[general]\nbackend = 'asr-sidecar'\n[asr-sidecar]\n");
+        let paths = paths(fixture.dir.path());
+        let value = r#"{"options":{}}"#;
+        open(&mut fixture, "ASR sidecar fields");
+        press(&mut fixture.app, "a");
+        type_text(&mut fixture.app, "provider");
+        press(&mut fixture.app, "\n");
+        type_text(&mut fixture.app, value);
+        press(&mut fixture.app, "\n");
+
+        let saved = save(&fixture.app.config, &paths, false).expect("save fields");
+        let sidecar = saved.loaded.form.config().asr_sidecar.as_ref().unwrap();
+        assert_eq!(sidecar.extra_fields["provider"], value);
+        fixture.app.update(crate::tui::app::Msg::Saved(Ok(saved)));
+
+        open(&mut fixture, "ASR sidecar fields");
+        press(&mut fixture.app, "d");
+        let saved = save(&fixture.app.config, &paths, false).expect("save removal");
+        let sidecar = saved.loaded.form.config().asr_sidecar.as_ref().unwrap();
+        assert!(sidecar.extra_fields.is_empty());
+    }
+
+    #[test]
     fn saving_checks_service_assignments_only_when_edited() {
         let mut fixture = app("[profile_services]\noffline = \"*.service\"\n");
         let paths = paths(fixture.dir.path());
@@ -6122,8 +6145,8 @@ mod profile_tests {
         assert_eq!(tag_of(on(&fixture), "hotkeys.toggle"), Some(base_only()));
     }
 
-    /// Base-only rows, the vocabulary list and the Replacements section
-    /// refuse every edit, saying why; nothing is edited.
+    /// Base-only rows, the vocabulary list, Replacements and ASR sidecar
+    /// fields refuse every edit, saying why; nothing is edited.
     #[test]
     fn base_only_rows_refuse_edits() {
         let mut fixture = profile_mode("offline", None);
@@ -6166,12 +6189,14 @@ mod profile_tests {
             assert_eq!(said(&fixture).text, vocabulary, "{key:?}");
         }
         press(&mut fixture.app, "\x1b");
-        section(&mut fixture, "Replacements");
-        press(&mut fixture.app, "a");
-        assert_eq!(
-            said(&fixture).text,
-            "Replacements is edited on base: e sets it in profiles/offline.toml"
-        );
+        for title in ["Replacements", "ASR sidecar fields"] {
+            section(&mut fixture, title);
+            press(&mut fixture.app, "a");
+            assert_eq!(
+                said(&fixture).text,
+                format!("{title} is edited on base: e sets it in profiles/offline.toml")
+            );
+        }
         for title in ["Agents", "Profile services"] {
             section(&mut fixture, title);
             press(&mut fixture.app, "a");

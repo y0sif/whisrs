@@ -634,10 +634,13 @@ impl Place {
     }
 }
 
-/// A replacement and a service assignment can have the same key.
+/// A replacement, a service assignment and an ASR field can have the same key.
 pub fn pair_space(screen: &ConfigScreen) -> IdSpace {
     match SECTIONS[screen.section()].body {
         schema::Body::Map(map) if map.path == "profile_services" => IdSpace::new("service"),
+        schema::Body::Map(map) if map.path == "asr-sidecar.extra_fields" => {
+            IdSpace::new("asr-field")
+        }
         _ => IdSpace::new("pair"),
     }
 }

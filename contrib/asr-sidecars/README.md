@@ -29,8 +29,34 @@ Response:
 This is the OpenAI `/v1/audio/transcriptions` shape, so an OpenAI-compatible
 transcription server needs no wrapper: point `[asr-sidecar] url` at its full
 URL. The path is whatever you configure, `/transcribe` is only the default.
-The one divergence is the prompt, which whisrs sends as `hotwords` rather than
-`prompt`, so a strict OpenAI-compatible server ignores `[general] prompt`.
+whisrs sends the built-in prompt as `hotwords` rather than `prompt`, so a strict
+OpenAI-compatible server ignores `[general] prompt`.
+
+### Provider options
+
+`[asr-sidecar.extra_fields]` adds one text part per entry to every transcription
+request, including recording retries. Edit it under **ASR sidecar fields** in
+`whisrs config` or set the values as TOML strings. Multipart fields are text:
+write `no_verbatim = "true"` for a boolean, and a quoted JSON string when the
+endpoint expects JSON in that field. Don't repeat a field whisrs already sends
+(`model`, `language`, `hotwords`, `response_format`, `timestamp_granularities[]`):
+it would be sent twice.
+
+For example, select Azure's `clean` transcription style for MAI-Transcribe 2.5
+through OpenRouter's `provider` field:
+
+```toml
+[general]
+backend = "asr-sidecar"
+
+[asr-sidecar]
+url = "https://openrouter.ai/api/v1/audio/transcriptions"
+model = "microsoft/mai-transcribe-2.5"
+api_key = "sk-or-..."   # or leave it out and set WHISRS_ASR_SIDECAR_API_KEY
+
+[asr-sidecar.extra_fields]
+provider = '{"options":{"azure":{"enhancedMode":{"modelOptions":{"transcribeStyle":"clean"}}}}}'
+```
 
 ### Recordings
 

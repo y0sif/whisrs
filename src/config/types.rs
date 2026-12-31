@@ -1407,6 +1407,9 @@ pub struct AsrSidecarConfig {
     pub model: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Additional text parts sent with each transcription request.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_fields: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6345,6 +6348,7 @@ mod tests {
                 url: "http://127.0.0.1:8765/transcribe".into(),
                 model: default_asr_sidecar_model(),
                 api_key: None,
+                extra_fields: Default::default(),
             });
             assert!(recording_warnings(&config)
                 .iter()

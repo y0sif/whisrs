@@ -253,7 +253,7 @@ The `asr-sidecar` backend posts to any server that speaks OpenAI's
 `/v1/audio/transcriptions`, on your machine or hosted: LiteLLM, Speaches, or one you wrote.
 What it sends is in the [sidecar contract](../contrib/asr-sidecars/README.md), beside local
 recipes for Nemotron, Parakeet, Moonshine and VibeVoice. `api_key` is sent as a bearer
-token, for a gateway that needs one.
+token, for a gateway that needs one. See [provider options](../contrib/asr-sidecars/README.md#provider-options).
 
 ### OpenRouter
 
