@@ -3,9 +3,9 @@
 //! Creates a virtual keyboard device via `/dev/uinput` (or, with the `xtest`
 //! feature, an X server connection) and injects key events using the reverse
 //! XKB keymap to produce the correct characters regardless of the user's
-//! keyboard layout. On GNOME, a keyboard from [`Keyboard::new`] or
+//! keyboard layout. On GNOME and KDE, a keyboard from [`Keyboard::new`] or
 //! [`Keyboard::new_prewarm`] types through `layout_control`, which picks the
-//! GNOME input source each run of the text needs and falls back to the
+//! input source or layout each run of the text needs and falls back to the
 //! detected keymap when it is unavailable. Explicit keymaps always type with
 //! their own keymap; XTEST types with the X server's keymap in its active
 //! group (see the `xtest` module).
