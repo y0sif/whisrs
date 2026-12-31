@@ -165,6 +165,27 @@ pub(crate) fn plan_steps(
     steps
 }
 
+/// Join everything from the first [`Step::Paste`] to the last into one paste,
+/// mapped characters between them included. Each paste costs
+/// [`PASTE_READ_WAIT`], and the keymap has the spaces between words, so text
+/// in a script the layout lacks (Hebrew on `us`) would be pasted word by word,
+/// slower than speech.
+fn join_pastes(mut steps: Vec<(usize, Step)>) -> Vec<(usize, Step)> {
+    let is_paste = |(_, step): &(usize, Step)| matches!(step, Step::Paste(_));
+    let (Some(first), Some(last)) = (
+        steps.iter().position(is_paste),
+        steps.iter().rposition(is_paste),
+    ) else {
+        return steps;
+    };
+    let start = steps[first].0;
+    let Step::Paste(Range { end, .. }) = steps[last].1 else {
+        return steps;
+    };
+    steps.splice(first..=last, [(start, Step::Paste(start..end))]);
+    steps
+}
+
 /// Virtual keyboard that injects keystrokes via uinput, or via XTEST on X11
 /// (see [`Keyboard::new_xtest`]).
 pub struct Keyboard {
@@ -372,10 +393,10 @@ impl Keyboard {
     ///
     /// Characters found in the keymap are typed via direct key events
     /// (with Shift/AltGr modifiers as needed, including dead-key sequences).
-    /// Characters *not* found in the keymap are accumulated and pasted as
-    /// a batch via the clipboard (Ctrl+V, or the keys from
-    /// [`Keyboard::set_paste_keys`]), with clipboard save/restore
-    /// so the user's clipboard is not permanently overwritten.
+    /// Characters *not* found in the keymap are pasted via the clipboard
+    /// (Ctrl+V, or the keys from [`Keyboard::set_paste_keys`]), everything
+    /// from the first to the last of them in one paste, with clipboard
+    /// save/restore so the user's clipboard is not permanently overwritten.
     ///
     /// Types everything; [`Keyboard::type_text_gated`] (and
     /// [`crate::KeyInjector::type_text`]) can pause or stop between keys.
@@ -412,7 +433,9 @@ impl Keyboard {
             }
         }
         let keymap = &self.keymap;
-        let steps = plan_steps(text, 0..text.len(), |ch| keymap.lookup(ch).copied());
+        let steps = join_pastes(plan_steps(text, 0..text.len(), |ch| {
+            keymap.lookup(ch).copied()
+        }));
         let level3 = self.keymap.level3_keycode();
         self.send_steps(text, steps, level3, gate)
     }
@@ -843,6 +866,23 @@ mod tests {
     }
 
     #[test]
+    fn pastes_are_joined_with_the_mapped_text_between_them() {
+        let joined = |text: &str| -> Vec<String> {
+            join_pastes(plan_steps(text, 0..text.len(), lookup))
+                .into_iter()
+                .map(|(at, step)| match step {
+                    Step::Key(_) => format!("{at}:key"),
+                    Step::Paste(range) => format!("{at}:{}", &text[range]),
+                })
+                .collect()
+        };
+        assert_eq!(joined("ab"), ["0:key", "1:key"]);
+        assert_eq!(joined("a😀 b 😀c"), ["0:key", "1:😀 b 😀", "12:key"]);
+        assert_eq!(joined("😀"), ["0:😀"]);
+        assert!(joined("").is_empty());
+    }
+
+    #[test]
     fn the_steps_cover_the_text_in_order() {
         let text = "grüße ã 😀 x€y";
         let mut covered = String::new();
@@ -938,10 +978,10 @@ mod tests {
         type Row<'a> = (&'a str, bool, bool, Option<usize>, &'a [&'a [Key]], usize);
         let rows: [Row; 5] = [
             ("a✓", false, false, None, &[CTRL_V], 0),
-            ("✓a✓", true, false, None, &[CTRL_SHIFT_V, CTRL_SHIFT_V], 1),
+            ("✓a✓", true, false, None, &[CTRL_SHIFT_V], 1),
             ("ab", true, false, None, &[], 0),
             ("a✓", true, false, Some(1), &[], 0),
-            ("✓a✓", true, true, None, &[CTRL_V, CTRL_V], 1),
+            ("✓a✓", true, true, None, &[CTRL_V], 1),
         ];
         for (text, set, switches, stop_at, want, want_asked) in rows {
             let case = format!("{text:?} set = {set}, switches = {switches}, stop at {stop_at:?}");
