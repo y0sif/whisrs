@@ -1107,6 +1107,8 @@ pub struct OpenAiConfig {
 }
 
 /// Optional speech for read-aloud and agent replies.
+///
+/// Use `..TtsConfig::default()` in struct literals to keep normal speed and full volume.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TtsConfig {
     /// Whether read-selection-aloud is enabled.
@@ -1125,6 +1127,12 @@ pub struct TtsConfig {
     /// voice is used.
     #[serde(default)]
     pub voice: Option<String>,
+    /// Local playback speed for read-aloud and agent replies (0.5 to 2.0).
+    #[serde(default = "normal_playback", serialize_with = "serialize_f32_shortest")]
+    pub speed: f32,
+    /// Speech volume (0.0 to 1.0), independent of the feedback tones.
+    #[serde(default = "normal_playback", serialize_with = "serialize_f32_shortest")]
+    pub volume: f32,
     /// Audio response format requested from the API: `"wav"` (default), or
     /// `"pcm"` (raw 16-bit samples, which get a WAV header before playback).
     /// On OpenRouter, which refuses `"wav"`, the `tts-sidecar` backend asks
@@ -1141,6 +1149,24 @@ pub struct TtsConfig {
 }
 
 impl TtsConfig {
+    /// The speed to play at, using normal speed for an invalid setting.
+    pub fn playback_speed(&self) -> f32 {
+        if (0.5..=2.0).contains(&self.speed) {
+            self.speed
+        } else {
+            normal_playback()
+        }
+    }
+
+    /// The gain to apply, leaving speech unchanged for an invalid setting.
+    pub fn playback_volume(&self) -> f32 {
+        if (0.0..=1.0).contains(&self.volume) {
+            self.volume
+        } else {
+            normal_playback()
+        }
+    }
+
     /// Warn when loading a legacy profile, and refuse only the speech request.
     /// Name the settings the next provider would otherwise inherit.
     pub(crate) fn openai_retirement_message(&self) -> String {
@@ -1175,6 +1201,8 @@ impl Default for TtsConfig {
             backend: default_tts_backend(),
             model: None,
             voice: None,
+            speed: normal_playback(),
+            volume: normal_playback(),
             response_format: default_tts_response_format(),
             api_key: None,
             url: None,
@@ -1504,6 +1532,9 @@ fn default_device() -> String {
 }
 fn default_audio_feedback_volume() -> f32 {
     0.5
+}
+fn normal_playback() -> f32 {
+    1.0
 }
 
 /// An `f32` as the shortest decimal that reads back as it. TOML floats are
@@ -2100,9 +2131,8 @@ fn key_is_ignored(document: &toml::Table, known: &toml::Value, path: &[Seg]) -> 
         return false;
     };
     // Compare rendered forms rather than `==`: `toml::Value` equality is float
-    // equality, so a single `nan` in the document (`audio_feedback_volume` is
-    // the one float) would make every comparison false and silence every
-    // warning for the whole file.
+    // equality, so a single `nan` in the document would make every comparison
+    // false and silence every warning for the whole file.
     format!("{reserialized:?}") == format!("{known:?}")
 }
 
@@ -2913,14 +2943,24 @@ impl Config {
                 });
             }
         }
-        if let Some(tts) = self
-            .tts
-            .as_ref()
-            .filter(|t| t.enabled && t.backend == "openai")
-        {
-            warnings.push(ConfigWarning {
-                message: tts.openai_retirement_message(),
-            });
+        if let Some(tts) = &self.tts {
+            if tts.enabled && tts.backend == "openai" {
+                warnings.push(ConfigWarning {
+                    message: tts.openai_retirement_message(),
+                });
+            }
+            for (key, value, effective, range) in [
+                ("speed", tts.speed, tts.playback_speed(), "0.5 to 2.0"),
+                ("volume", tts.volume, tts.playback_volume(), "0.0 to 1.0"),
+            ] {
+                if value != effective {
+                    warnings.push(ConfigWarning {
+                        message: format!(
+                            "[tts] {key} = {value} is outside {range}. Using {effective:.1}."
+                        ),
+                    });
+                }
+            }
         }
 
         // Duplicate-binding detection across [hotkeys], llm_commands and
@@ -4196,17 +4236,22 @@ mod tests {
     /// `0.3` written by hand stays `0.3` through a save, not the `f32`
     /// widened to `f64`.
     #[test]
-    fn an_f32_volume_round_trips_as_written() {
+    fn f32_settings_round_trip_as_written() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let toml = "[general]\naudio_feedback_volume = 0.3\n";
+        let toml = "[general]\naudio_feedback_volume = 0.3\n[tts]\nspeed = 1.2\nvolume = 0.7\n";
         std::fs::write(&path, toml).unwrap();
         let config: Config = toml::from_str(toml).unwrap();
         crate::config::write::write_config_to(&config, &path).unwrap();
         let out = std::fs::read_to_string(&path).unwrap();
-        assert!(out.contains("audio_feedback_volume = 0.3\n"), "{out}");
         let fresh = toml::to_string(&config).unwrap();
-        assert!(fresh.contains("audio_feedback_volume = 0.3\n"), "{fresh}");
+        for line in ["audio_feedback_volume = 0.3", "speed = 1.2", "volume = 0.7"] {
+            assert!(out.lines().any(|s| s == line), "{line} missing in {out}");
+            assert!(
+                fresh.lines().any(|s| s == line),
+                "{line} missing in {fresh}"
+            );
+        }
         let back: Config = toml::from_str(&fresh).unwrap();
         assert_eq!(back.general.audio_feedback_volume, 0.3);
     }
@@ -5691,6 +5736,42 @@ mod tests {
             .map(|w| w.message)
             .filter(|m| m.contains("[tts] backend = \"openai\" is no longer available"))
             .collect()
+    }
+
+    #[test]
+    fn invalid_speech_settings_warn_and_fall_back_independently() {
+        let mut config = keyed_groq_config();
+        for (speed, volume, expected, warning) in [
+            (0.5, 0.0, (0.5, 0.0), None),
+            (2.0, 1.0, (2.0, 1.0), None),
+            (0.0, 0.6, (1.0, 0.6), Some("speed")),
+            (2.1, 0.6, (1.0, 0.6), Some("speed")),
+            (f32::NAN, 0.6, (1.0, 0.6), Some("speed")),
+            (1.5, -0.1, (1.5, 1.0), Some("volume")),
+            (1.5, 1.1, (1.5, 1.0), Some("volume")),
+            (1.5, f32::NAN, (1.5, 1.0), Some("volume")),
+        ] {
+            let case = format!("speed={speed}, volume={volume}");
+            let tts = config.tts.insert(TtsConfig {
+                enabled: true,
+                speed,
+                volume,
+                ..Default::default()
+            });
+            assert_eq!(
+                (tts.playback_speed(), tts.playback_volume()),
+                expected,
+                "{case}"
+            );
+            let warnings = config.validate().expect(&case);
+            assert_eq!(warnings.len(), usize::from(warning.is_some()), "{case}");
+            if let Some(key) = warning {
+                assert!(
+                    warnings[0].message.contains(&format!("[tts] {key}")),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[test]

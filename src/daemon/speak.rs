@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
-use whisrs::audio::playback::{play_wav_stream, StreamChunk};
+use whisrs::audio::playback::{play_wav_stream_with_settings, StreamChunk};
 use whisrs::state::Action;
 use whisrs::tts::TtsAudioStream;
 use whisrs::{Response, State};
@@ -335,8 +335,18 @@ async fn play(
     let (first_audio_tx, first_audio_rx) = tokio::sync::oneshot::channel();
     let level_tx = context.overlay_level_tx.clone();
     let playback_stop = Arc::clone(&stop);
+    let (speed, volume) = context.config.tts.as_ref().map_or((1.0, 1.0), |tts| {
+        (tts.playback_speed(), tts.playback_volume())
+    });
     let playback = tokio::task::spawn_blocking(move || {
-        play_wav_stream(chunk_rx, playback_stop, level_tx, first_audio_tx)
+        play_wav_stream_with_settings(
+            chunk_rx,
+            playback_stop,
+            level_tx,
+            first_audio_tx,
+            speed,
+            volume,
+        )
     });
 
     // (h) Stay in Synthesizing until the first samples are queued. The player

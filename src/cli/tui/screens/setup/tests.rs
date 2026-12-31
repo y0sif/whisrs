@@ -1252,6 +1252,8 @@ fn mode_rows(step: Step) -> Vec<&'static str> {
             "tts.backend",
             "tts.model",
             "tts.voice",
+            "tts.speed",
+            "tts.volume",
             "tts.api_key",
             "hotkeys.speak",
         ],
@@ -1362,16 +1364,13 @@ fn skip_midway_puts_the_answers_back() {
     // Read aloud counts on dictation's own key: asked once, not twice.
     let asked = setup(&fixture).asked();
     assert_eq!(asked.iter().filter(|k| *k == "groq.api_key").count(), 1);
-    // A voice picked, then skipped midway.
+    // Pick a voice, speed it up and turn it down, then skip midway.
     press(&mut fixture.app, "jjl");
     assert_eq!(focused(&fixture).as_deref(), Some("tts.voice"));
-    assert!(setup(&fixture)
-        .editor
-        .form
-        .config()
-        .tts
-        .as_ref()
-        .is_some_and(|t| t.voice.is_some()));
+    press(&mut fixture.app, "jljh");
+    let tts = setup(&fixture).editor.form.config().tts.as_ref().unwrap();
+    assert!(tts.voice.is_some());
+    assert_eq!((tts.speed, tts.volume), (1.05, 0.95));
     press(&mut fixture.app, "s");
     assert_eq!(setup(&fixture).step, Step::Jarvis);
     assert!(setup(&fixture).editor.form.config().tts.is_none());
@@ -1696,6 +1695,17 @@ fn t_says_a_sample_and_any_key_stops_it() {
     assert_eq!(setup(&fixture).sample, None);
     assert!(press(&mut fixture.app, "t").is_empty());
     assert!(status(&fixture).starts_with("read aloud needs a key for deepgram"));
+
+    // A key carried over from config.toml may preview only on its server.
+    let file = "[tts]\nbackend = 'tts-sidecar'\napi_key = 'saved'\n";
+    let mut fixture = on_openrouter_modes_over(Some(file), &[], Some(OR_KEY));
+    skip_to(&mut fixture, Step::ReadAloud);
+    press(&mut fixture.app, "\n");
+    answer(&mut fixture, "tts.url", "https://other.example/speech");
+    assert!(press(&mut fixture.app, "t").is_empty());
+    assert!(status(&fixture).contains("api_key"));
+    answer(&mut fixture, "tts.api_key", "new-key");
+    assert_eq!(press(&mut fixture.app, "t"), [Effect::Speak { id: 1 }]);
 }
 
 /// Leaving setup while the sample plays stops it.

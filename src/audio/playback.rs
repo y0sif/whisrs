@@ -4,6 +4,8 @@
 //! sample rate / channel count. Unlike [`crate::audio::feedback`] (mono /
 //! 44.1 kHz / 2-second timeout), this plays the clip to completion and can be
 //! stopped early via a shared [`AtomicBool`].
+//! Speech tempo and gain are applied on the feeding thread, before samples
+//! reach either the device or the level meter.
 
 use std::collections::VecDeque;
 use std::io::Cursor;
@@ -211,7 +213,24 @@ pub fn play_wav_stream(
     level_tx: Option<tokio::sync::watch::Sender<f32>>,
     first_audio: tokio::sync::oneshot::Sender<()>,
 ) -> Result<(), WhisrsError> {
+    play_wav_stream_with_settings(chunks, stop, level_tx, first_audio, 1.0, 1.0)
+}
+
+/// Like [`play_wav_stream`], with pitch-preserving speed (0.5 to 2.0)
+/// and linear volume (0.0 to 1.0). Both default to 1.0.
+pub fn play_wav_stream_with_settings(
+    chunks: std::sync::mpsc::Receiver<StreamChunk>,
+    stop: Arc<AtomicBool>,
+    level_tx: Option<tokio::sync::watch::Sender<f32>>,
+    first_audio: tokio::sync::oneshot::Sender<()>,
+    speed: f32,
+    volume: f32,
+) -> Result<(), WhisrsError> {
     use std::sync::mpsc::RecvTimeoutError;
+
+    if !(0.5..=2.0).contains(&speed) || !(0.0..=1.0).contains(&volume) {
+        return Err(WhisrsError::Audio("invalid speech speed or volume".into()));
+    }
 
     enum Outcome {
         Ended,
@@ -266,7 +285,14 @@ pub fn play_wav_stream(
                                 if format.float { "float" } else { "int" },
                             ),
                         }
-                        pipeline = Some(StreamPipeline::start(format, &stop, level_tx.clone())?);
+                        pipeline = Some(StreamPipeline::start(
+                            format.sample_rate,
+                            format.channels,
+                            &stop,
+                            level_tx.clone(),
+                            speed,
+                            volume,
+                        )?);
                     }
                     PushEvent::Fallback(reason) => {
                         debug!("TTS stream not playable incrementally ({reason}); buffering whole body");
@@ -329,7 +355,16 @@ pub fn play_wav_stream(
             match decoder.finish() {
                 Some(buffered) => {
                     drop(pipeline);
-                    play_buffered_fallback(&buffered, stop, level_tx, first_audio)
+                    let result = play_buffered_fallback(
+                        &buffered,
+                        stop,
+                        level_tx.clone(),
+                        first_audio,
+                        speed,
+                        volume,
+                    );
+                    reset_level(&level_tx);
+                    result
                 }
                 None => {
                     let mut result = Ok(());
@@ -356,7 +391,9 @@ fn play_buffered_fallback(
     buffered: &[u8],
     stop: Arc<AtomicBool>,
     level_tx: Option<tokio::sync::watch::Sender<f32>>,
-    first_audio: Option<tokio::sync::oneshot::Sender<()>>,
+    mut first_audio: Option<tokio::sync::oneshot::Sender<()>>,
+    speed: f32,
+    volume: f32,
 ) -> Result<(), WhisrsError> {
     let decoded = decode_wav(buffered);
     if stop.load(Ordering::Acquire) {
@@ -366,7 +403,25 @@ fn play_buffered_fallback(
         }
         return Ok(());
     }
-    play_decoded(decoded?, stop, level_tx, first_audio)
+    let decoded = decoded?;
+    if speed == 1.0 && volume == 1.0 {
+        return play_decoded(decoded, stop, level_tx, first_audio);
+    }
+    if decoded.samples.is_empty() {
+        return Ok(());
+    }
+    let mut player = StreamPipeline::start(
+        decoded.sample_rate,
+        decoded.channels,
+        &stop,
+        level_tx,
+        speed,
+        volume,
+    )?;
+    player.feed(&decoded.samples, &mut first_audio)?;
+    player.finish(&mut first_audio)?;
+    player.drain(&stop);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -854,6 +909,133 @@ impl StreamResampler {
 }
 
 // ---------------------------------------------------------------------------
+// Speech speed and gain
+// ---------------------------------------------------------------------------
+
+/// One stretcher per utterance. Mix down at the native rate so we only
+/// resample once, when converting to the device format.
+struct Tempo {
+    channels: usize,
+    mono: Vec<f32>,
+    stretch: wsola::TimeStretch,
+    hop: Vec<f32>,
+}
+
+impl Tempo {
+    fn new(rate: u32, channels: u16, speed: f32) -> Result<Self, WhisrsError> {
+        // The WAV header determines the overlap buffer allocation.
+        if !(1_000..=384_000).contains(&rate) {
+            return Err(WhisrsError::Audio(format!(
+                "unsupported speech rate: {rate} Hz"
+            )));
+        }
+        // Bound the search to the default number of candidates at 24 kHz.
+        // Otherwise the work per output second grows quadratically with rate.
+        let mut config = wsola::Config::default();
+        config.search_ms *= (24_000.0 / rate as f32).min(1.0);
+        let mut stretch = wsola::TimeStretch::with_config(
+            std::num::NonZeroU32::new(rate).expect("checked rate"),
+            std::num::NonZeroU16::MIN,
+            config,
+        )
+        .map_err(Self::error)?;
+        stretch.set_tempo(speed);
+        Ok(Self {
+            channels: channels as usize,
+            mono: Vec::new(),
+            hop: vec![0.0; stretch.min_output_buff_size()],
+            stretch,
+        })
+    }
+
+    fn error(err: wsola::Error) -> WhisrsError {
+        WhisrsError::Audio(format!("could not change speech speed: {err}"))
+    }
+
+    /// Only a clean end (`None`) releases the overlap held for the next block.
+    fn process(
+        &mut self,
+        block: Option<&[f32]>,
+        device: &mut StreamResampler,
+        out: &mut Vec<f32>,
+    ) -> Result<(), WhisrsError> {
+        if let Some(data) = block {
+            self.mono.extend(
+                data.chunks_exact(self.channels)
+                    .map(|frame| frame.iter().sum::<f32>() / self.channels as f32),
+            );
+        }
+        // WSOLA needs two hops to start. Keep the first samples until then
+        // so even a whole clip shorter than one frame is heard, at 1x.
+        if self.stretch.buffered() == 0 && self.mono.len() < 2 * self.hop.len() {
+            if block.is_none() {
+                device.push(&self.mono, out);
+            }
+            return Ok(());
+        }
+        self.stretch.push(&self.mono);
+        self.mono.clear();
+        if block.is_none() {
+            self.stretch.set_draining();
+        }
+        loop {
+            match self.stretch.pull(&mut self.hop) {
+                Ok(n) => device.push(&self.hop[..n], out),
+                Err(wsola::Error::NotEnoughInput) => return Ok(()),
+                Err(e) => return Err(Self::error(e)),
+            }
+        }
+    }
+}
+
+struct Speech {
+    tempo: Option<Tempo>,
+    volume: f32,
+    device: StreamResampler,
+    block_samples: usize,
+}
+
+impl Speech {
+    fn new(
+        rate: u32,
+        channels: u16,
+        output: &StreamConfig,
+        speed: f32,
+        volume: f32,
+    ) -> Result<Self, WhisrsError> {
+        let tempo = (speed != 1.0)
+            .then(|| Tempo::new(rate, channels, speed))
+            .transpose()?;
+        let sc = if tempo.is_some() { 1 } else { channels };
+        Ok(Self {
+            tempo,
+            volume,
+            device: StreamResampler::new(sc, rate, output.channels, output.sample_rate),
+            // Bound the work between stop checks even for a whole-file response.
+            block_samples: (rate.div_ceil(100).clamp(1, 3840) as usize) * channels as usize,
+        })
+    }
+
+    fn process(&mut self, block: Option<&[f32]>, out: &mut Vec<f32>) -> Result<(), WhisrsError> {
+        out.clear();
+        if let Some(tempo) = &mut self.tempo {
+            tempo.process(block, &mut self.device, out)?;
+        } else if let Some(data) = block {
+            self.device.push(data, out);
+        }
+        if block.is_none() {
+            self.device.finish(out);
+        }
+        if self.volume != 1.0 {
+            for sample in out {
+                *sample *= self.volume;
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Device output
 // ---------------------------------------------------------------------------
 
@@ -897,7 +1079,7 @@ const ENQUEUE_BATCH_SECONDS: f64 = 0.005;
 
 /// Resampler plus a cpal stream fed from a shared sample queue.
 struct StreamPipeline {
-    resampler: StreamResampler,
+    speech: Speech,
     queue: Arc<Mutex<VecDeque<f32>>>,
     /// Samples copied into `queue` per lock acquisition.
     batch: usize,
@@ -913,14 +1095,20 @@ struct StreamPipeline {
 impl StreamPipeline {
     /// Open the device and start a stream that plays silence until fed.
     fn start(
-        format: WavFormat,
+        rate: u32,
+        channels: u16,
         stop: &Arc<AtomicBool>,
         level_tx: Option<tokio::sync::watch::Sender<f32>>,
+        speed: f32,
+        volume: f32,
     ) -> Result<Self, WhisrsError> {
-        let (device, config) = open_output(format.sample_rate, format.channels)?;
+        let (device, config) = open_output(rate, channels)?;
+        let speech = Speech::new(rate, channels, &config, speed, volume)?;
         let samples_per_sec = config.sample_rate as f64 * config.channels as f64;
         let queue: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(
-            (samples_per_sec * QUEUE_SECONDS) as usize,
+            // A missing default device format leaves the WAV header in
+            // control of this allocation. Cap the queue at 64 MiB.
+            ((samples_per_sec * QUEUE_SECONDS) as usize).min(16 * 1024 * 1024),
         )));
 
         let queue_cb = Arc::clone(&queue);
@@ -962,12 +1150,7 @@ impl StreamPipeline {
             .map_err(|e| WhisrsError::Audio(format!("failed to start playback: {e}")))?;
 
         Ok(Self {
-            resampler: StreamResampler::new(
-                format.channels,
-                format.sample_rate,
-                config.channels,
-                config.sample_rate,
-            ),
+            speech,
             queue,
             batch: ((samples_per_sec * ENQUEUE_BATCH_SECONDS) as usize).max(1),
             stop: Arc::clone(stop),
@@ -983,18 +1166,25 @@ impl StreamPipeline {
         decoded: &[f32],
         first_audio: &mut Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<(), WhisrsError> {
-        self.scratch.clear();
-        self.resampler.push(decoded, &mut self.scratch);
-        self.enqueue(first_audio)
+        for block in decoded.chunks(self.speech.block_samples) {
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            self.speech.process(Some(block), &mut self.scratch)?;
+            self.enqueue(first_audio)?;
+        }
+        Ok(())
     }
 
-    /// Flush the resampler tail at end of stream.
+    /// Flush the stretch and resampler tails at end of stream.
     fn finish(
         &mut self,
         first_audio: &mut Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<(), WhisrsError> {
-        self.scratch.clear();
-        self.resampler.finish(&mut self.scratch);
+        if self.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.speech.process(None, &mut self.scratch)?;
         self.enqueue(first_audio)
     }
 
@@ -1809,6 +1999,50 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    #[test]
+    fn speech_controls_preserve_pitch_across_chunk_boundaries() {
+        let device = StreamConfig {
+            channels: 1,
+            sample_rate: 8_000,
+            buffer_size: cpal::BufferSize::Default,
+        };
+        let input = tone(8_000, 1);
+        for (speed, volume, frames) in [
+            (1.0, 1.0, 8_000),
+            (1.0, 0.0, 8_000),
+            (0.5, 1.0, 8_000),
+            (2.0, 0.5, 8_000),
+            (1.5, 0.5, 80),
+        ] {
+            let row = format!("{speed}x, volume {volume}, {frames} frames");
+            let mut speech = Speech::new(8_000, 1, &device, speed, volume)
+                .unwrap_or_else(|e| panic!("{row}: {e}"));
+            let mut out = Vec::new();
+            let mut block = Vec::new();
+            for samples in input[..frames].chunks(71).map(Some).chain([None]) {
+                speech
+                    .process(samples, &mut block)
+                    .unwrap_or_else(|e| panic!("{row}: {e}"));
+                out.extend_from_slice(&block);
+            }
+            if speed == 1.0 || frames == 80 {
+                let expected: Vec<_> = input[..frames].iter().map(|s| s * volume).collect();
+                assert_eq!(out, expected, "{row}");
+            } else {
+                let length = out.len() as f32;
+                assert!(
+                    (length - frames as f32 / speed).abs() < 300.0,
+                    "{row}: {length}"
+                );
+                let peak = out.iter().copied().fold(0.0, f32::max);
+                assert!((peak - 0.8 * volume).abs() < 0.01, "{row}: {peak}");
+                let cycles = out.windows(2).filter(|p| p[0] < 0.0 && p[1] >= 0.0).count();
+                let hz = cycles as f32 * 8_000.0 / length;
+                assert!((hz - 63.66).abs() < 4.0, "{row}: {hz} Hz");
+            }
+        }
+    }
+
     // --- bounded enqueue --------------------------------------------------
 
     /// Stall timeout for tests that must never hit it.
@@ -1989,6 +2223,8 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
             Some(level_tx),
             Some(first_tx),
+            1.5,
+            0.6,
         );
         let fired = first_rx.try_recv().is_ok();
         let level = *level_rx.borrow();
@@ -2023,6 +2259,8 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             None,
             Some(first_tx),
+            1.5,
+            0.6,
         );
         assert!(matches!(result, Err(WhisrsError::Audio(_))), "{result:?}");
         assert!(first_rx.try_recv().is_err());

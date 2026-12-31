@@ -315,9 +315,12 @@ The `lemonade` profile also works with NVIDIA's Nemotron 3.5 ASR Streaming in
 
 ## Read aloud
 
-`[tts] enabled = true` enables spoken agent replies and `whisrs speak` (alias `read`).
-Press once to read the selection and again to stop. `whisrs speak --text "..."` reads the
-given text, and `--text -` reads stdin.
+`[tts] enabled = true` turns on spoken agent replies and `whisrs speak` (alias `read`).
+Press once to read the selection and again to stop. Use `--text "..."` for text or `--text -` for stdin.
+
+Open **Read aloud** in `whisrs setup` or `whisrs config`. Press `t` on model, voice, speed or
+volume to hear a sample before saving. Try `speed = 1.25` for 25% faster speech or `volume = 0.7`
+for quieter speech in `[tts]`. Both apply to agent replies and leave audio cues unchanged.
 
 | `backend` | Default model and voice | Key |
 |---|---|---|
@@ -325,18 +328,15 @@ given text, and `--text -` reads stdin.
 | `deepgram` | `aura-2-thalia-en` (the voice is in the model) | `[deepgram]` |
 | `tts-sidecar` | `kokoro`, `af_heart` (a local server); on [OpenRouter](#openrouter), `hexgrad/kokoro-82m` | `[tts] api_key` only |
 
-Before switching from `openai`, clear `model`, `voice` and `api_key` in `[tts]`.
-`[tts] api_key` overrides the backend's transcription key. `tts-sidecar` uses an OpenAI-compatible
-server, by default `http://127.0.0.1:8880/v1/audio/speech` (Kokoro-FastAPI).
-Audio cues and read-aloud play on the default output device.
+`[tts] api_key` overrides the provider key. Clear it, `model` and `voice` before switching from `openai`.
+`tts-sidecar` uses an OpenAI-compatible server, by default Kokoro-FastAPI at
+`http://127.0.0.1:8880/v1/audio/speech`. Speech and cues use the default output device.
 
 ### Read-aloud in Arabic
 
-Groq's `model = "canopylabs/orpheus-arabic-saudi"` speaks Saudi Arabic. Set `voice` with it,
-since the default, `autumn`, is English: `lulwa`, `noura` or `aisha` (female), `abdullah`,
-`fahad` or `sultan` (male). An admin of your Groq organization accepts the model's terms
-once, at <https://console.groq.com/playground?model=canopylabs%2Forpheus-arabic-saudi>;
-until then every request fails with a 400 `model_terms_required` error that holds that URL.
+For Saudi Arabic on Groq, set `model = "canopylabs/orpheus-arabic-saudi"` and change `voice`
+from English `autumn` to `lulwa`, `noura`, `aisha` (female), `abdullah`, `fahad` or `sultan` (male).
+For `400 model_terms_required`, a Groq admin must [accept the terms](https://console.groq.com/playground?model=canopylabs%2Forpheus-arabic-saudi) once.
 
 ## Agent mode
 
