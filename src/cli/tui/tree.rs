@@ -20,7 +20,7 @@ use super::app::{dialog_lines, App, Dialog, Screen};
 use super::glyphs::Glyphs;
 use super::keys::Mode;
 use super::schema::{self, Kind, SECTIONS};
-use super::screens::config::{key_target, ConfigScreen, Item, Test, Typed};
+use super::screens::config::{key_target, preview_row, ConfigScreen, Item, Test, Typed};
 use super::screens::home::{self, SCREENS};
 use super::screens::mic::{analysis, Meter};
 use super::screens::recordings::{self, Naming};
@@ -690,7 +690,7 @@ fn row(
                 Kind::Secret => (Role::ListItem, vec![Action::Activate]),
                 Kind::List { .. } => (Role::ListItem, vec![Action::Activate, reset]),
             };
-            if on_screen != On::Setup && key_target(path).is_some() {
+            if on_screen != On::Setup && (key_target(path).is_some() || preview_row(path)) {
                 actions.push(custom(TEST));
             }
             // Profile mode leaves it to config.toml: nothing changes it here.
@@ -721,7 +721,7 @@ fn row(
                     node = node.range(n as f64, steps.min as f64, steps.max as f64);
                 }
                 Kind::Float { min, max, .. } => {
-                    let n = current.and_then(toml::Value::as_float).unwrap_or(*min);
+                    let (n, _) = screen.float_value(path, *min);
                     node = node.range(n, *min, *max);
                 }
                 _ => {}

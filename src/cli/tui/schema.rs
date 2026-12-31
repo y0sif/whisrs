@@ -1078,6 +1078,30 @@ const TTS: &[Field] = &[
          does not use it: its voice is in the model.",
     ),
     field(
+        "tts.speed",
+        "speed",
+        Kind::Float {
+            min: 0.5,
+            max: 2.0,
+            step: 0.05,
+            big: 0.25,
+            percent: false,
+        },
+        "Playback speed for read-aloud and agent replies. 1 is normal and 2 is twice as fast.",
+    ),
+    field(
+        "tts.volume",
+        "volume",
+        Kind::Float {
+            min: 0.0,
+            max: 1.0,
+            step: 0.05,
+            big: 0.25,
+            percent: true,
+        },
+        "Volume of read-aloud and agent replies. 0 mutes speech and 1 leaves it at full volume.",
+    ),
+    field(
         "tts.api_key",
         "api_key",
         Kind::Secret,
@@ -1702,6 +1726,8 @@ mod tests {
                 backend: "groq".into(),
                 model: some("m"),
                 voice: some("v"),
+                speed: 1.25,
+                volume: 0.75,
                 response_format: "wav".into(),
                 api_key: some("k"),
                 url: some("u"),
@@ -2106,7 +2132,7 @@ mod tests {
     #[test]
     fn steppers_hold_their_defaults() {
         let defaults = toml::Table::try_from(
-            toml::from_str::<Config>("[local-whisper]\n[overlay]\n[recording]\n").unwrap(),
+            toml::from_str::<Config>("[local-whisper]\n[overlay]\n[recording]\n[tts]\n").unwrap(),
         )
         .unwrap();
         let at = |path: &str| {

@@ -840,6 +840,8 @@ pub struct Outcome {
     pub load: Option<ListKind>,
     /// `t` on a key row: test what the row at this path holds.
     pub test: Option<(String, TestTarget)>,
+    /// Say a sample with the edited speech settings.
+    pub preview: bool,
 }
 
 /// A row's key test: running, or what it found.
@@ -1614,6 +1616,21 @@ impl ConfigScreen {
         Outcome::default()
     }
 
+    /// A saved speech key belongs to its original destination. Profiles
+    /// inherit that key from config.toml, even when they override the URL.
+    pub(super) fn preview_warning(&self) -> Option<&'static str> {
+        let tts = self.form.config().tts.as_ref()?;
+        let source = self.profile.as_ref().map_or(&self.form, |edit| &edit.base);
+        let changed = |path: &str| self.form.value(path) != source.saved(path);
+        if tts.api_key.as_deref().is_none_or(str::is_empty) || changed("tts.api_key") {
+            return None;
+        }
+        let sidecar = matches!(tts.backend.as_str(), "tts-sidecar" | "openai-compat");
+        (changed("tts.backend") || (sidecar && changed("tts.url"))).then_some(
+            "The speech provider changed. Check [tts] api_key in config.toml before previewing",
+        )
+    }
+
     fn field_key(&mut self, field: &'static Field, path: &str, action: Action) -> Outcome {
         // A dedicated key follows the backend, even when inherited by a profile.
         if path == "tts.backend"
@@ -1640,6 +1657,15 @@ impl ConfigScreen {
         let current = self.form.effective(path).cloned();
         let picked = picked(&field.kind);
         match (&field.kind, action) {
+            (_, Action::Test) if preview_row(path) => {
+                return match self.preview_warning() {
+                    Some(why) => Outcome::say(Tone::Warn, why),
+                    None => Outcome {
+                        preview: true,
+                        ..Outcome::default()
+                    },
+                };
+            }
             (_, Action::Test) => {
                 return match key_target(path) {
                     Some(target) => Outcome {
@@ -1648,8 +1674,7 @@ impl ConfigScreen {
                     },
                     None => Outcome::say(
                         Tone::Muted,
-                        "t tests a key: it works on the api_key rows and the whisper and \
-                         local-transcribe models",
+                        "t tests a key or a local model, or previews the read-aloud voice",
                     ),
                 }
             }
@@ -1710,7 +1735,7 @@ impl ConfigScreen {
                     Action::BigLeft => -big,
                     _ => *big,
                 };
-                let n = current.and_then(|v| v.as_float()).unwrap_or(*min);
+                let (n, _) = self.float_value(path, *min);
                 let n = ((n + by) * 100.0).round() / 100.0;
                 return self.set(path, field, Some(Value::Float(n.clamp(*min, *max))));
             }
@@ -2532,7 +2557,12 @@ fn entry_index(path: &str) -> Option<(&str, usize)> {
     }
 }
 
-/// What `t` tests on the row at `path`, if it tests anything.
+/// On these rows `t` speaks a sample. On the API key it still tests only the key.
+pub fn preview_row(path: &str) -> bool {
+    matches!(path, "tts.model" | "tts.voice" | "tts.speed" | "tts.volume")
+}
+
+/// The key or local model `t` tests on the row at `path`.
 pub fn key_target(path: &str) -> Option<TestTarget> {
     let backend = |name: &str| Some(TestTarget::Backend(name.to_string()));
     match path {
@@ -2783,23 +2813,7 @@ fn shown(screen: &ConfigScreen, field: &Field, path: &str, env: &Env, ui: &Ui) -
             value.and_then(Value::as_integer).unwrap_or(steps.min),
             steps,
         )),
-        Kind::Float { percent: true, .. } => {
-            let level = value
-                .and_then(Value::as_float)
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
-            let on = (level * 10.0).round() as usize;
-            let bar = format!(
-                "{}{}",
-                ui.glyphs.bar_on.repeat(on),
-                ui.glyphs.bar_off.repeat(10 - on)
-            );
-            Shown::plain(bar).then(format!("{:.0}%", level * 100.0), Tone::Plain)
-        }
-        Kind::Float { .. } => Shown::plain(format!(
-            "{:.2}",
-            value.and_then(Value::as_float).unwrap_or(0.0)
-        )),
+        Kind::Float { min, percent, .. } => screen.show_float(path, *min, *percent, Some(ui)),
         // A path that must be set, and is not: say so, not `empty`.
         Kind::Path { unset: None, .. } if text.is_none_or(|text| text.trim().is_empty()) => {
             Shown::muted("not set")
@@ -3042,7 +3056,7 @@ fn describe(screen: &ConfigScreen, item: &Item, env: &Env, ui: &Ui) -> (String, 
                     }
                 }
                 Kind::Float { min, max, .. } => {
-                    let n = value.and_then(Value::as_float).unwrap_or(*min);
+                    let (n, _) = screen.float_value(path, *min);
                     Look {
                         arrows: true,
                         at_min: n <= *min,
@@ -3370,7 +3384,11 @@ fn draw(app: &App, screen: &ConfigScreen, f: &mut Frame, ui: &Ui) {
         }
     }
 
-    footer(screen, f, placed.footer, ui);
+    if app.previewing {
+        frame::footer(f, placed.footer, ui, &[("any key", "stop sample")]);
+    } else {
+        footer(screen, f, placed.footer, ui);
+    }
     draw_open(screen, f, placed.frame, detail_rect, ui);
 }
 
@@ -3477,6 +3495,51 @@ impl ConfigScreen {
         }
     }
 
+    /// Step and draw from the value playback uses. The flag marks a fallback
+    /// so the row can warn without rewriting the setting on disk.
+    pub fn float_value(&self, path: &str, min: f64) -> (f64, bool) {
+        let raw = self
+            .form
+            .effective(path)
+            .and_then(Value::as_float)
+            .unwrap_or(min);
+        let playback = match (path, &self.form.config().tts) {
+            ("tts.speed", Some(tts)) => tts.playback_speed(),
+            ("tts.volume", Some(tts)) => tts.playback_volume(),
+            _ => return (raw, false),
+        };
+        if raw as f32 == playback {
+            (raw, false)
+        } else {
+            (f64::from(playback), true)
+        }
+    }
+
+    fn show_float(&self, path: &str, min: f64, percent: bool, ui: Option<&Ui>) -> Shown {
+        let (n, fallback) = self.float_value(path, min);
+        let level = n.clamp(0.0, 1.0);
+        let number = if percent {
+            format!("{:.0}%", level * 100.0)
+        } else if path == "tts.speed" {
+            format!("{n:.2}x")
+        } else {
+            format!("{n:.2}")
+        };
+        if fallback {
+            return Shown::plain(number).then("(invalid, using default)", Tone::Warn);
+        }
+        if let (true, Some(ui)) = (percent, ui) {
+            let on = (level * 10.0).round() as usize;
+            let bar = format!(
+                "{}{}",
+                ui.glyphs.bar_on.repeat(on),
+                ui.glyphs.bar_off.repeat(10 - on)
+            );
+            return Shown::plain(bar).then(number, Tone::Plain);
+        }
+        Shown::plain(number)
+    }
+
     /// The row's label and value as the row reads, in plain text: a key is
     /// never in it, masked or not ([`ConfigScreen::key_word`] says where it
     /// comes from), a share is its percentage, not its bar, and a test that
@@ -3488,15 +3551,7 @@ impl ConfigScreen {
         };
         let mut text = match field.kind {
             Kind::Secret => self.key_word(path, env),
-            Kind::Float { percent: true, .. } => {
-                let level = self
-                    .form
-                    .effective(path)
-                    .and_then(Value::as_float)
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 1.0);
-                format!("{:.0}%", level * 100.0)
-            }
+            Kind::Float { min, percent, .. } => plain(&self.show_float(path, min, percent, None)),
             _ => plain(&shown(self, field, path, env, ui)),
         };
         if let Some(test) = self.tests.get(path) {
@@ -4083,6 +4138,9 @@ fn footer(screen: &ConfigScreen, f: &mut Frame, rect: Rect, ui: &Ui) {
                     keys.push(pair("esc", "back"));
                     keys.extend([pair("w", "save"), pair("?", "help")]);
                 } else {
+                    if matches!(item, Some(Item::Field { path, .. }) if preview_row(path)) {
+                        keys.push(pair("t", "preview"));
+                    }
                     keys.push(pair("tab", "pane"));
                     keys.extend(change);
                     keys.extend([pair("w", "save"), pair("e", "$EDITOR"), pair("/", "filter")]);
@@ -5094,6 +5152,50 @@ mod tests {
         assert_eq!(config(&fixture).general.language, "pt-BR");
     }
 
+    #[test]
+    fn t_previews_speech_edits_and_any_key_stops_it() {
+        use crate::tui::app::Msg;
+
+        let mut f = app("[tts]\nbackend = \"tts-sidecar\"\napi_key = \"saved\"\n");
+        open(&mut f, "Read aloud (TTS)");
+        to_row(&mut f, "speed");
+        assert!(press(&mut f.app, "l").is_empty());
+        assert!(f.app.edited_config().tts.as_ref().unwrap().speed > 1.0);
+        for (i, row) in ["speed", "voice", "model", "volume"].iter().enumerate() {
+            to_row(&mut f, row);
+            let view = crate::tui::testing::rows(&crate::tui::testing::draw(&f.app, 80, 24));
+            assert!(
+                view.iter().any(|r| r.contains("t preview")),
+                "{row}: {view:?}"
+            );
+            let id = i as u64 + 1;
+            assert_eq!(press(&mut f.app, "t"), [Effect::Speak { id }], "{row}");
+            f.app.update(Msg::Spoke {
+                id: id - 1,
+                said: Ok(()),
+            });
+            assert!(f.app.previewing, "{row}");
+            assert_eq!(press(&mut f.app, "t"), [Effect::StopSpeaking], "{row}");
+        }
+        to_row(&mut f, "api_key");
+        assert!(matches!(
+            press(&mut f.app, "t").as_slice(),
+            [Effect::TestKey {
+                target: TestTarget::Tts,
+                ..
+            }]
+        ));
+        // An unchanged key must not follow an edit to another server.
+        f.app
+            .config
+            .form
+            .set("tts.url", Some(Value::from("https://other.example/speech")))
+            .unwrap();
+        to_row(&mut f, "voice");
+        assert!(press(&mut f.app, "t").is_empty());
+        assert!(status(&f).text.contains("api_key"));
+    }
+
     /// An unset-able row has unset first, saying what then applies.
     #[test]
     fn unset_is_a_row_of_its_own() {
@@ -5200,6 +5302,29 @@ mod tests {
         assert!(drawn(&fixture).iter().any(|r| r.contains(&bar)), "{bar}");
         press(&mut fixture.app, "L");
         assert!((config(&fixture).general.audio_feedback_volume - 0.65).abs() < 1e-9);
+
+        // Invalid settings preview at their defaults. Step from those
+        // defaults and clear the warning only when the row is edited.
+        let mut fixture = app("[tts]\nspeed = 0.0\nvolume = -0.5\n");
+        open(&mut fixture, "Read aloud (TTS)");
+        for (name, before, arrow, after) in [
+            ("speed", "1.00x", KeyCode::Right, "1.05x"),
+            ("volume", "100%", KeyCode::Left, "95%"),
+        ] {
+            to_row(&mut fixture, name);
+            let path = format!("tts.{name}");
+            assert_eq!(
+                shown_text(&fixture, &path),
+                format!("{before} (invalid, using default)")
+            );
+            crate::tui::testing::key(&mut fixture.app, arrow);
+            assert!(
+                drawn(&fixture)
+                    .iter()
+                    .any(|r| r.contains(name) && r.contains(after) && !r.contains("invalid")),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -6021,6 +6146,7 @@ mod profile_tests {
                 ..
             }]
         ));
+
         section(&mut fixture, "Hotkeys");
         to(&mut fixture, "hotkeys.toggle");
         press(&mut fixture.app, "\n");
@@ -6062,6 +6188,15 @@ mod profile_tests {
         let mut fixture = profile_mode("offline", None);
         let paths = fixture.app.paths.clone();
         let base_before = std::fs::read(&paths.config).unwrap();
+        section(&mut fixture, "Read aloud (TTS)");
+        to(&mut fixture, "tts.volume");
+        assert_eq!(press(&mut fixture.app, "ht"), [Effect::Speak { id: 1 }]);
+        assert!(fixture.app.edited_config().tts.as_ref().unwrap().volume < 1.0);
+        fixture.app.update(Msg::Spoke {
+            id: 1,
+            said: Ok(()),
+        });
+        assert_eq!(said(&fixture).text, "sample played");
         section(&mut fixture, "General");
         to(&mut fixture, "general.notify");
         assert_eq!(tag_of(on(&fixture), "general.notify"), Some(base()));
@@ -6088,6 +6223,7 @@ mod profile_tests {
         );
         assert!(text.contains("notify = true"), "{text}");
         assert!(text.contains("silence_timeout_ms = 2250"), "{text}");
+        assert!(text.contains("[tts]\nvolume = 0.95"), "{text}");
         assert!(
             text.contains("[local-whisper]\nmodel_path = \"/m/ggml-base.bin\""),
             "{text}"
@@ -6161,6 +6297,29 @@ mod profile_tests {
             tag_of(on(&fixture), "local-whisper.model_path"),
             Some(base())
         );
+
+        // A profile can change where speech goes, but the dedicated key
+        // still belongs to config.toml's backend and server.
+        for (path, setting) in [
+            ("tts.backend", "backend = 'deepgram'"),
+            ("tts.url", "url = 'https://other.example/speech'"),
+        ] {
+            let base = mockup_with("[tts]\nbackend = 'tts-sidecar'\napi_key = 'inherited'\n");
+            let profile = format!("[tts]\n{setting}\n");
+            let mut f = entered(with_profiles(base, &[("voice", &profile)], None), "voice");
+            section(&mut f, "Read aloud (TTS)");
+            to(&mut f, "tts.voice");
+            assert!(press(&mut f.app, "t").is_empty(), "{setting}");
+            assert!(said(&f).text.contains("api_key"), "{setting}");
+            to(&mut f, path);
+            press(&mut f.app, "x");
+            to(&mut f, "tts.voice");
+            assert_eq!(
+                press(&mut f.app, "t"),
+                [Effect::Speak { id: 1 }],
+                "{setting}"
+            );
+        }
 
         let base = mockup_with("[tts]\napi_key = \"inherited\"\n");
         let profiles = &[("voice", "[tts]\nbackend = \"openai\"\n")];

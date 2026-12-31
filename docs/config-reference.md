@@ -188,6 +188,8 @@ Guide: [Read aloud](configuration.md#read-aloud).
 | `backend` | string | `groq` | `groq`, `deepgram`, `tts-sidecar` | Who reads the text: a cloud voice, or tts-sidecar, which asks a server of your own or OpenRouter. |
 | `model` | string | unset (backend default) | the backend's models (whisrs config lists them) | The TTS model, from the backend's list (OpenRouter's, on its url). With deepgram the model is the voice. |
 | `voice` | string | unset (backend default) | the model's voices (whisrs config lists them) | The voice, as the backend spells it. On OpenRouter each model has its own. deepgram does not use it: its voice is in the model. |
+| `speed` | number | `1.0` | 0.5 to 2 | Playback speed for read-aloud and agent replies. 1 is normal and 2 is twice as fast. |
+| `volume` | number | `1.0` | 0 to 1 | Volume of read-aloud and agent replies. 0 mutes speech and 1 leaves it at full volume. |
 | `api_key` | API key | unset | your key | Unset, the backend's own key is used ([groq] or [deepgram]). tts-sidecar sends only this one, which OpenRouter needs. |
 | `url` | string | unset | `http://127.0.0.1:8880/v1/audio/speech`, `https://openrouter.ai/api/v1/audio/speech`, or another URL | The tts-sidecar endpoint (/v1/audio/speech): a server of your own, or OpenRouter. |
 | `response_format` | string | `wav` | `wav`, `pcm`, or any other | The audio format asked for: wav, or pcm (raw 16-bit audio, which whisrs plays too). OpenRouter refuses wav, so whisrs asks it for pcm. |

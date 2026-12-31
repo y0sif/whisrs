@@ -3,7 +3,6 @@
 
 
 
-
    ╭──────────────────────────────────────────────────────────────────────────────────╮
    │ whisrs ▁▃▅▃▁                                                     setup 9/12 · ○  │
    │                                                                                  │
@@ -14,6 +13,8 @@
    │ ▌ backend  ◂ groq ▸                                                              │
    │   model    backend default (canopylabs/orpheus-v1-english)                       │
    │   voice    backend default (autumn)                                              │
+   │   speed    1.00x                                                                 │
+   │   volume   ▰▰▰▰▰▰▰▰▰▰ 100%                                                       │
    │   api_key  uses the [groq] key                                                   │
    │   hotkey   not set                                                               │
    │   sample   t says "This is how whisrs reads your text aloud."                    │
@@ -22,7 +23,6 @@
    │   your own or OpenRouter. groq: Orpheus on Groq.                                 │
    ╰──────────────────────────────────────────────────────────────────────────────────╯
      h/l change · space pick · enter next · t say a sample · s skip · esc leave
-
 
 
 

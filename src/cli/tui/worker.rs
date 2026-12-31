@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use audio_silence_gate::Vad;
-use whisrs::audio::playback::{play_wav_stream, StreamChunk};
+use whisrs::audio::playback::{play_wav_stream_with_settings, StreamChunk};
 use whisrs::config::setup::key_test::{self, Endpoints, Provider, Target};
 use whisrs::config::setup::uinput::Uinput;
 use whisrs::config::setup::unit::UnitFile;
@@ -967,7 +967,7 @@ pub fn list(kind: ListKind, lister: &Lister) -> Listing {
     }
 }
 
-/// Say setup's [`SAMPLE`](super::screens::setup::SAMPLE) with `config`'s
+/// Say [`SAMPLE`](super::screens::setup::SAMPLE) with `config`'s
 /// `[tts]`, as the daemon reads aloud: the lib's TTS backend, its body
 /// streamed into playback. The key is resolved from `env` as the daemon
 /// resolves it ([`tts_key`]). Synthesis runs on a runtime of this thread's
@@ -992,7 +992,14 @@ fn say_sample(config: &Config, env: &Env, stop: Arc<AtomicBool>) -> Result<(), S
         let player = std::thread::spawn(move || {
             // The output device may print to stderr as it opens.
             let _one = stderr_lock();
-            play_wav_stream(chunks, player_stop, None, first_audio)
+            play_wav_stream_with_settings(
+                chunks,
+                player_stop,
+                None,
+                first_audio,
+                tts.playback_speed(),
+                tts.playback_volume(),
+            )
         });
         loop {
             // On stop, no end marker: the player takes the hang-up as one.
@@ -1022,16 +1029,13 @@ async fn until_stopped<T>(
     stop: &AtomicBool,
 ) -> Option<T> {
     tokio::pin!(future);
-    loop {
+    while !stop.load(Ordering::Acquire) {
         tokio::select! {
             out = &mut future => return Some(out),
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                if stop.load(Ordering::Acquire) {
-                    return None;
-                }
-            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
+    None
 }
 
 /// The key `[tts]` speaks with, as the daemon's `resolve_tts_api_key`

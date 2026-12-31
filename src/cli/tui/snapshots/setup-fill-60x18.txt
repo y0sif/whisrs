@@ -8,11 +8,11 @@
    │ ▌ backend  ◂ groq ▸                                │
    │   model    backend default (canopylabs/orpheus-v…  │
    │   voice    backend default (autumn)                │
+   │   speed    1.00x                                   │
+   │   volume   ▰▰▰▰▰▰▰▰▰▰ 100%                         │
    │   api_key  uses the [groq] key                     │
    │   hotkey   not set                                 │
    │   sample   t says "This is how whisrs reads yo…    │
    │                                                    │
-   │   Who reads the text: a cloud voice, or            │
-   │   tts-sidecar, which asks a server of your own     │
    ╰────────────────────────────────────────────────────╯
      h/l change · space pick · enter next · esc leave

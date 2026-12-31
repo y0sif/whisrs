@@ -327,6 +327,7 @@ fn unhush_on_panic() {
 /// it in time. Whether there was a download to stop.
 fn wind_down(app: &App, workers: &worker::Workers, rx: &mpsc::Receiver<Msg>) -> bool {
     workers.mic_stop();
+    workers.stop_speaking();
     workers.stop_recordings();
     let mut left: Vec<(u64, PathBuf)> = app.orphans.clone();
     left.extend(app.setup.as_ref().and_then(|setup| setup.partial()));
@@ -614,9 +615,7 @@ fn perform(
                 app.update(Msg::Fixed(failed))
             }
             Effect::Speak { id } => {
-                if let Some(setup) = &app.setup {
-                    workers.speak(id, setup.editor.form.config().clone());
-                }
+                workers.speak(id, app.edited_config().clone());
                 None
             }
             Effect::StopSpeaking => {

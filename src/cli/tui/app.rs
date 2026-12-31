@@ -235,7 +235,7 @@ pub enum Effect {
     /// Run the uinput fix with sudo, in the plain terminal; answered with
     /// [`Msg::Fixed`].
     FixUinput,
-    /// Say read aloud's sample with setup's `[tts]` as sample `id`;
+    /// Say sample `id` with `[tts]` as edited, including unsaved changes;
     /// answered with [`Msg::Spoke`].
     Speak {
         id: u64,
@@ -383,6 +383,10 @@ pub struct App {
     setup_overridden: Option<String>,
     /// The last capture started.
     mic_session: u64,
+    /// Shared across screens so late answers cannot finish a newer sample.
+    sample_id: u64,
+    /// A sample in Config or a profile. Setup tracks its own sample line.
+    pub previewing: bool,
     /// Spinner frames so far.
     pub ticks: usize,
     /// Downloads stopped on screen whose worker may still be writing:
@@ -462,6 +466,8 @@ impl App {
             profile_notices: Vec::new(),
             setup_overridden: None,
             mic_session: 0,
+            sample_id: 0,
+            previewing: false,
             ticks: 0,
             orphans: Vec::new(),
             daemon: DaemonView::Checking,
@@ -537,15 +543,18 @@ impl App {
             .map(|edit| edit.name.clone())
     }
 
-    /// The overlay theme as edited, which colours the TUI too: setup's
-    /// answer while setup is open, so the accent follows it live.
+    /// The current form, including a profile's inherited settings.
+    pub fn edited_config(&self) -> &whisrs::Config {
+        match (&self.setup, self.screen(), &self.profile_config) {
+            (Some(setup), Screen::Setup, _) => setup.editor.form.config(),
+            (_, Screen::Profile, Some(screen)) => screen.form.config(),
+            _ => self.config.form.config(),
+        }
+    }
+
+    /// The overlay theme as edited, which colours the TUI too.
     pub fn overlay(&self) -> OverlayConfig {
-        let form = match (&self.setup, self.screen(), &self.profile_config) {
-            (Some(setup), Screen::Setup, _) => &setup.editor.form,
-            (_, Screen::Profile, Some(screen)) => &screen.form,
-            _ => &self.config.form,
-        };
-        form.config().overlay.clone().unwrap_or_default()
+        self.edited_config().overlay.clone().unwrap_or_default()
     }
 
     /// How often the screen moves on its own: the mic meter about 30 times
@@ -747,7 +756,13 @@ impl App {
             }
             Msg::SetupWritten(written, again) => self.setup_written(written, again),
             Msg::Spoke { id, said } => {
-                if let Some(notice) = self.setup.as_mut()?.spoke(id, said) {
+                if self.previewing && id == self.sample_id {
+                    self.previewing = false;
+                    self.status = Some(match said {
+                        Ok(()) => Notice::new(Tone::Ok, "sample played"),
+                        Err(why) => Notice::new(Tone::Error, format!("the sample failed: {why}")),
+                    });
+                } else if let Some(notice) = self.setup.as_mut()?.spoke(id, said) {
                     self.status = Some(notice);
                 }
                 None
@@ -1335,6 +1350,9 @@ impl App {
             self.orphans.push(orphan);
         }
         let mut effects = reply.effects;
+        if reply.preview {
+            effects.push(self.preview());
+        }
         match reply.mic {
             Some(Some(device)) => effects.push(self.start_mic(device)),
             Some(None) => effects.push(Effect::MicStop),
@@ -1634,6 +1652,11 @@ impl App {
     /// it asks for).
     pub fn lead(&mut self) -> Option<Option<Effect>> {
         self.flash = None;
+        if self.previewing {
+            self.previewing = false;
+            self.status = Some(Notice::new(Tone::Muted, "sample stopped"));
+            return Some(Some(Effect::StopSpeaking));
+        }
         if self.dialog.is_none() && self.screen() == Screen::Setup {
             if let Some(reply) = self.setup.as_mut().and_then(Setup::stop_sample) {
                 return Some(self.reply(reply));
@@ -1787,6 +1810,9 @@ impl App {
         }
         self.flash = outcome.flash;
         self.dialog = outcome.dialog;
+        if outcome.preview {
+            return Some(self.preview());
+        }
         if let Some((path, target)) = outcome.test {
             let tests = match (origin, &mut self.profile_config) {
                 (Origin::Profile, Some(screen)) => &mut screen.tests,
@@ -1800,6 +1826,18 @@ impl App {
             });
         }
         outcome.load.map(Effect::List)
+    }
+
+    fn preview(&mut self) -> Effect {
+        self.sample_id += 1;
+        let id = self.sample_id;
+        if let Some(setup) = &mut self.setup {
+            setup.sample = Some(setup::Sample::Playing { id });
+        } else {
+            self.previewing = true;
+            self.status = Some(Notice::new(Tone::Muted, "speaking: any key stops it"));
+        }
+        Effect::Speak { id }
     }
 
     fn dialog_key(&mut self, dialog: Dialog, action: Action) -> Option<Effect> {
@@ -2461,7 +2499,7 @@ pub fn dialog_lines(dialog: &Dialog, ui: &Ui, width: usize) -> Vec<Line<'static>
                     ("w", "save, then restart the daemon if idle"),
                     ("r", "restart the daemon"),
                     ("e", "edit config.toml in $EDITOR"),
-                    ("t", "test a key row: one request, no audio"),
+                    ("t", "test a key, or preview the voice on a speech row"),
                     ("esc", "back one level, or cancel"),
                     ("q", "quit, asking first about unsaved edits"),
                     ("?", "in a picker or a hotkey dialog: its keys"),
@@ -2547,7 +2585,7 @@ pub fn dialog_lines(dialog: &Dialog, ui: &Ui, width: usize) -> Vec<Line<'static>
                     ("tab", "the other pane"),
                     ("w", "save and restart for active profile or global changes"),
                     ("e", "edit the profile's file in $EDITOR"),
-                    ("t", "test a key row, on this profile's config"),
+                    ("t", "test a key or preview this profile's voice"),
                     ("esc", "back to Profiles, asking first about unsaved edits"),
                     ("q", "quit, asking first about unsaved edits"),
                     (

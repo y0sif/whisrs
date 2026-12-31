@@ -181,6 +181,8 @@ impl Step {
                 "tts.backend",
                 "tts.model",
                 "tts.voice",
+                "tts.speed",
+                "tts.volume",
                 "tts.url",
                 "tts.api_key",
                 "hotkeys.speak",
@@ -303,6 +305,8 @@ pub enum Mark {
 #[derive(Debug, Default)]
 pub struct Reply {
     pub effects: Vec<Effect>,
+    /// Say the read-aloud sample.
+    pub preview: bool,
     pub status: Option<Notice>,
     pub flash: Option<String>,
     pub dialog: Option<Dialog>,
@@ -371,8 +375,6 @@ pub struct Setup {
     pub test: Option<Test>,
     /// The read-aloud sample.
     pub sample: Option<Sample>,
-    /// The id of the last sample started.
-    samples: u64,
     pub spin: usize,
     pub download: Option<Downloading>,
     /// Into [`catalog::WHISPER_MODELS`].
@@ -420,7 +422,6 @@ impl Setup {
             filling: false,
             test: None,
             sample: None,
-            samples: 0,
             spin: 0,
             download: None,
             model,
@@ -586,7 +587,13 @@ impl Setup {
             }
             Step::ReadAloud if self.tts_backend() == "openai" => vec![f("tts.backend")],
             Step::ReadAloud => {
-                let mut rows = vec![f("tts.backend"), f("tts.model"), f("tts.voice")];
+                let mut rows = vec![
+                    f("tts.backend"),
+                    f("tts.model"),
+                    f("tts.voice"),
+                    f("tts.speed"),
+                    f("tts.volume"),
+                ];
                 if matches!(self.tts_backend().as_str(), "tts-sidecar" | "openai-compat") {
                     rows.push(f("tts.url"));
                 }
@@ -1765,10 +1772,13 @@ impl Setup {
         if let Some(why) = self.missing() {
             return Reply::say(Tone::Warn, why);
         }
-        self.samples += 1;
-        let id = self.samples;
-        self.sample = Some(Sample::Playing { id });
-        Reply::effect(Effect::Speak { id })
+        if let Some(why) = self.editor.preview_warning() {
+            return Reply::say(Tone::Warn, why);
+        }
+        Reply {
+            preview: true,
+            ..Reply::default()
+        }
     }
 
     /// Stop the sample being said, if one is: any key does.
