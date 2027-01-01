@@ -27,11 +27,9 @@
 //! The bridge replies with JSON as an array of bytes, which avoids GVariant string
 //! escaping (source IDs and XKB options can contain quotes).
 //!
-//! On KDE Plasma (Wayland) the sources are KWin's layouts, listed and switched over
-//! its own `org.kde.keyboard` D-Bus interface, so nothing has to be installed. KWin
-//! names the layouts but not their variants, options and model, which are read from
-//! `kxkbrc`. When that file does not list the layouts KWin reports, there is no
-//! session and the caller types the legacy way.
+//! KDE Plasma on Wayland lists and switches layouts via `org.kde.keyboard`.
+//! Use the model, variants and enabled options from `kxkbrc` only when its layouts
+//! match KWin's list. Within each layout run, missing characters share one paste.
 
 use std::ops::{ControlFlow, Range};
 use std::time::Duration;
@@ -194,9 +192,10 @@ struct KdeRules {
 }
 
 /// The `[Layout]` group of `kxkbrc`.
-fn parse_kxkbrc(text: &str) -> KdeRules {
+fn parse_kxkbrc(text: &str, default_options: &str) -> KdeRules {
     let mut rules = KdeRules::default();
     let mut in_layout = false;
+    let mut reset_options = false;
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
             in_layout = line == "[Layout]";
@@ -206,10 +205,21 @@ fn parse_kxkbrc(text: &str) -> KdeRules {
                 "VariantList" => &mut rules.variants,
                 "Model" => &mut rules.model,
                 "Options" => &mut rules.options,
+                "ResetOldOptions" => {
+                    reset_options = !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "false" | "no" | "off" | "0"
+                    );
+                    continue;
+                }
                 _ => continue,
             };
             *field = value.trim().to_owned();
         }
+    }
+    // KWin uses the environment unless the user enabled custom options.
+    if !reset_options {
+        default_options.clone_into(&mut rules.options);
     }
     rules
 }
@@ -221,7 +231,8 @@ fn read_kxkbrc() -> Result<KdeRules> {
         .or_else(|| Some(std::path::Path::new(&std::env::var_os("HOME")?).join(".config")))
         .context("no config folder")?;
     let text = std::fs::read_to_string(config.join("kxkbrc")).context("cannot read kxkbrc")?;
-    Ok(parse_kxkbrc(&text))
+    let defaults = std::env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
+    Ok(parse_kxkbrc(&text, &defaults))
 }
 
 /// Whether this is a Wayland session of `name`: `desktop` is
@@ -234,6 +245,7 @@ fn is_session(name: &str, desktop: Option<&str>, wayland: bool) -> bool {
 
 pub(crate) struct LayoutSession<C> {
     control: C,
+    pub(crate) join_pastes: bool,
     original: usize,
     maps: Vec<XkbKeymap>,
     ids: Vec<String>,
@@ -269,6 +281,7 @@ impl LayoutSession<GnomeControl> {
             control: GnomeControl {
                 sources: state["sources"].clone(),
             },
+            join_pastes: false,
             original,
             maps,
             ids,
@@ -309,6 +322,7 @@ impl LayoutSession<KdeControl> {
             .collect::<Result<_>>()?;
         Ok(Self {
             control: KdeControl,
+            join_pastes: true,
             original: active,
             maps,
             ids: (0..codes.len()).map(|index| index.to_string()).collect(),
@@ -320,6 +334,7 @@ impl<C: LayoutControl + 'static> LayoutSession<C> {
     fn boxed(self) -> LayoutSession<Box<dyn LayoutControl>> {
         LayoutSession {
             control: Box::new(self.control),
+            join_pastes: self.join_pastes,
             original: self.original,
             maps: self.maps,
             ids: self.ids,
@@ -541,7 +556,8 @@ mod tests {
     fn a_kde_session_needs_a_kxkbrc_that_matches_kwin() {
         let rules = parse_kxkbrc(
             "[Other]\nLayoutList=fr\n[Layout]\nLayoutList=us,ru\nVariantList=,phonetic\n\
-             Model=pc105\nOptions=grp:alt_shift_toggle\nUse=true\n",
+             Model=pc105\nOptions=grp:alt_shift_toggle\nResetOldOptions=true\nUse=true\n",
+            "",
         );
         assert_eq!(
             rules,
@@ -558,6 +574,22 @@ mod tests {
         // Phonetic Russian has `а` on the key of `a`.
         let key = |map: &XkbKeymap, ch| map.lookup(ch).unwrap().main.keycode;
         assert_eq!(key(&session.maps[1], 'а'), key(&session.maps[0], 'a'));
+        for (settings, defaults, expected) in [
+            ("Options=parens:swap_brackets", "", ""),
+            (
+                "Options=parens:swap_brackets\nResetOldOptions=false",
+                "compose:ralt",
+                "compose:ralt",
+            ),
+            ("ResetOldOptions=true\nOptions=", "compose:ralt", ""),
+        ] {
+            let text = format!("[Layout]\n{settings}");
+            assert_eq!(
+                parse_kxkbrc(&text, defaults).options,
+                expected,
+                "{settings}"
+            );
+        }
         for (list, active) in [("us", 0), ("us,ru,de", 0), ("ru,us", 0), ("us,ru", 2)] {
             assert!(
                 LayoutSession::<KdeControl>::new(&codes(list), active, &rules).is_err(),
@@ -601,6 +633,7 @@ mod tests {
         (
             LayoutSession {
                 control: Mock(state.clone()),
+                join_pastes: false,
                 original,
                 maps,
                 ids,
