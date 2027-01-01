@@ -575,9 +575,9 @@ mod tests {
         let key = |map: &XkbKeymap, ch| map.lookup(ch).unwrap().main.keycode;
         assert_eq!(key(&session.maps[1], 'а'), key(&session.maps[0], 'a'));
         for (settings, defaults, expected) in [
-            ("Options=parens:swap_brackets", "", ""),
+            ("Options=lv3:ralt_switch,misc:typo", "", ""),
             (
-                "Options=parens:swap_brackets\nResetOldOptions=false",
+                "Options=lv3:ralt_switch,misc:typo\nResetOldOptions=false",
                 "compose:ralt",
                 "compose:ralt",
             ),
