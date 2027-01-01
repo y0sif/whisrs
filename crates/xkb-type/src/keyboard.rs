@@ -54,8 +54,10 @@ const UINPUT_MIN_DELAY: Duration = Duration::from_millis(1);
 /// well after the keystroke reached the X server or compositor: Java Swing
 /// read its first paste of a text 300 to 400 ms late, and LibreOffice Writer
 /// some later ones, and a shorter wait pasted the user's clipboard or a
-/// neighbouring run's text there. Each pasted run costs this much.
+/// neighbouring run's text there.
 const PASTE_READ_WAIT: Duration = Duration::from_millis(400);
+/// Allow slower readers more time when one paste replaces several.
+const JOINED_PASTE_READ_WAIT: Duration = Duration::from_secs(1);
 
 /// Where a [`Keyboard`]'s key events go.
 enum Sink {
@@ -128,8 +130,8 @@ pub(crate) enum Step {
     /// key's base letter) when there is one. The pair is one step, so a
     /// pause can never split it.
     Key(KeyMapping),
-    /// A run of consecutive characters the keymap lacks, pasted through
-    /// the clipboard in one go: this byte range of the text.
+    /// A byte range pasted in one go, including any mapped text between
+    /// runs joined by [`join_pastes`].
     Paste(Range<usize>),
 }
 
@@ -163,6 +165,25 @@ pub(crate) fn plan_steps(
         steps.push((start, Step::Paste(start..range.end)));
     }
     steps
+}
+
+/// Join everything from the first [`Step::Paste`] to the last into one paste,
+/// mapped characters between them included. This avoids a wait per word
+/// when only the spaces map. Return the longer wait only for a joined paste.
+fn join_pastes(mut steps: Vec<(usize, Step)>) -> (Vec<(usize, Step)>, Duration) {
+    let mut pastes = steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, step))| match step {
+            Step::Paste(range) => Some((i, range)),
+            Step::Key(_) => None,
+        });
+    let (Some((first, head)), Some((last, tail))) = (pastes.next(), pastes.next_back()) else {
+        return (steps, PASTE_READ_WAIT);
+    };
+    let range = head.start..tail.end;
+    steps.splice(first..=last, [(range.start, Step::Paste(range))]);
+    (steps, JOINED_PASTE_READ_WAIT)
 }
 
 /// Virtual keyboard that injects keystrokes via uinput, or via XTEST on X11
@@ -370,12 +391,11 @@ impl Keyboard {
 
     /// Type `text` by injecting keystrokes through the virtual device.
     ///
-    /// Characters found in the keymap are typed via direct key events
-    /// (with Shift/AltGr modifiers as needed, including dead-key sequences).
-    /// Characters *not* found in the keymap are accumulated and pasted as
-    /// a batch via the clipboard (Ctrl+V, or the keys from
-    /// [`Keyboard::set_paste_keys`]), with clipboard save/restore
-    /// so the user's clipboard is not permanently overwritten.
+    /// Type mapped characters with their modifiers and dead keys. Paste
+    /// missing characters with Ctrl+V or [`Keyboard::set_paste_keys`], then
+    /// restore the clipboard unless it changed. Uinput without GNOME source
+    /// switching pastes everything from the first missing character to the
+    /// last in one go, including mapped text between them.
     ///
     /// Types everything; [`Keyboard::type_text_gated`] (and
     /// [`crate::KeyInjector::type_text`]) can pause or stop between keys.
@@ -384,12 +404,10 @@ impl Keyboard {
             .map(|_| ())
     }
 
-    /// [`Keyboard::type_text`], asking `gate` before every key tap and
-    /// before every clipboard paste, with the byte offset of the next unsent
-    /// character (for a paste, the first character of the run). A dead key
-    /// and its base letter are one character: asked about once, never
-    /// split. On [`ControlFlow::Break`] nothing more is sent, the events
-    /// sent so far are flushed, and the result is [`Typed::StoppedAt`] that
+    /// [`Keyboard::type_text`], asking `gate` once per typed character or
+    /// clipboard paste with its starting byte offset. A dead key and its
+    /// base letter count as one character. [`ControlFlow::Break`] flushes
+    /// the events sent so far and returns [`Typed::StoppedAt`] at that
     /// offset. See [`crate::KeyInjector::type_text`].
     pub fn type_text_gated(
         &mut self,
@@ -404,7 +422,7 @@ impl Keyboard {
             if let Some(mut session) = crate::layout_control::prepare() {
                 let typed = session.type_text(text, gate, |map, range, gate| {
                     let steps = plan_steps(text, range, |ch| map.lookup(ch).copied());
-                    self.send_steps(text, steps, map.level3_keycode(), gate)
+                    self.send_steps(text, steps, map.level3_keycode(), PASTE_READ_WAIT, gate)
                 })?;
                 if let Some(typed) = typed {
                     return Ok(typed);
@@ -412,9 +430,11 @@ impl Keyboard {
             }
         }
         let keymap = &self.keymap;
-        let steps = plan_steps(text, 0..text.len(), |ch| keymap.lookup(ch).copied());
+        let (steps, paste_wait) = join_pastes(plan_steps(text, 0..text.len(), |ch| {
+            keymap.lookup(ch).copied()
+        }));
         let level3 = self.keymap.level3_keycode();
-        self.send_steps(text, steps, level3, gate)
+        self.send_steps(text, steps, level3, paste_wait, gate)
     }
 
     /// The XTEST sink. Panics on another sink.
@@ -457,7 +477,8 @@ impl Keyboard {
                         }
                         Err(BindError::Failed(e)) => return Err(e),
                     }
-                    let typed = self.send_steps(text, segment.steps, plan.level3, gate);
+                    let typed =
+                        self.send_steps(text, segment.steps, plan.level3, PASTE_READ_WAIT, gate);
                     self.xtest().mark_sent();
                     if let Typed::StoppedAt(at) = typed? {
                         return Ok(Typed::StoppedAt(at));
@@ -491,6 +512,7 @@ impl Keyboard {
         text: &str,
         steps: Vec<(usize, Step)>,
         level3: u16,
+        paste_wait: Duration,
         gate: &mut dyn FnMut(usize) -> ControlFlow<()>,
     ) -> anyhow::Result<Typed> {
         self.release_all_modifiers()?;
@@ -502,7 +524,7 @@ impl Keyboard {
                 }
                 Ok(())
             }
-            Step::Paste(range) => self.paste_text(&text[range]),
+            Step::Paste(range) => self.paste_text(&text[range], paste_wait),
         })?;
 
         self.sink.sync()?;
@@ -635,10 +657,10 @@ impl Keyboard {
     /// those from [`Keyboard::set_paste_keys`]), then restore the clipboard
     /// (see [`paste_with_restore`]). [`Keyboard::send_combo`] syncs, so the
     /// keys reach the server before the wait starts.
-    fn paste_text(&mut self, text: &str) -> anyhow::Result<()> {
+    fn paste_text(&mut self, text: &str, read_wait: Duration) -> anyhow::Result<()> {
         let clipboard = Arc::clone(&self.clipboard);
         let keys = self.paste_keys.keys().to_vec();
-        paste_with_restore(clipboard.as_ref(), text, PASTE_READ_WAIT, || {
+        paste_with_restore(clipboard.as_ref(), text, read_wait, || {
             self.send_combo(&keys)
         })
     }
@@ -843,6 +865,30 @@ mod tests {
     }
 
     #[test]
+    fn pastes_are_joined_with_the_mapped_text_between_them() {
+        let rows: [(&str, &[&str], u64); 6] = [
+            ("😀", &["0:😀"], 400),
+            ("a😀😀b", &["0:key", "1:😀😀", "9:key"], 400),
+            ("a😀 b 😀c", &["0:key", "1:😀 b 😀", "12:key"], 1000),
+            ("שלום לכל העולם", &["0:שלום לכל העולם"], 1000),
+            ("ab", &["0:key", "1:key"], 400),
+            ("", &[], 400),
+        ];
+        for (text, expected, wait_ms) in rows {
+            let (steps, wait) = join_pastes(plan_steps(text, 0..text.len(), lookup));
+            let joined: Vec<_> = steps
+                .into_iter()
+                .map(|(at, step)| match step {
+                    Step::Key(_) => format!("{at}:key"),
+                    Step::Paste(range) => format!("{at}:{}", &text[range]),
+                })
+                .collect();
+            assert_eq!(joined, expected, "{text:?}");
+            assert_eq!(wait, Duration::from_millis(wait_ms), "{text:?}");
+        }
+    }
+
+    #[test]
     fn the_steps_cover_the_text_in_order() {
         let text = "grüße ã 😀 x€y";
         let mut covered = String::new();
@@ -889,35 +935,39 @@ mod tests {
     #[test]
     fn a_paste_keeps_its_text_for_a_slow_read_and_restores_only_the_users_copy() {
         let clipboard = Arc::new(FakeClipboard(std::sync::Mutex::new("user's copy".into())));
-        let document = Arc::new(std::sync::Mutex::new(String::new()));
         // (text, when the app reads it after the keystroke, what the user
         // copies right after that read, the clipboard after the run)
         let runs = [
-            ("שלום", 100, None, "user's copy"),
+            ("שלום עולם", 600, None, "user's copy"),
             ("עולם", 5, Some("copied meanwhile"), "copied meanwhile"),
         ];
         let mut apps = Vec::new();
         for (text, read_after_ms, user_copy, clipboard_after) in runs {
-            paste_with_restore(clipboard.as_ref(), text, PASTE_READ_WAIT, || {
+            let (steps, wait) = join_pastes(plan_steps(text, 0..text.len(), lookup));
+            let [(0, Step::Paste(range))] = steps.as_slice() else {
+                panic!("expected one paste for {text:?}");
+            };
+            paste_with_restore(clipboard.as_ref(), &text[range.clone()], wait, || {
                 let clipboard = Arc::clone(&clipboard);
-                let document = Arc::clone(&document);
                 apps.push(thread::spawn(move || {
                     thread::sleep(Duration::from_millis(read_after_ms));
-                    let pasted = clipboard.get_text().unwrap();
-                    document.lock().unwrap().push_str(&pasted);
+                    assert_eq!(clipboard.get_text().expect(text), text, "{text:?}");
                     if let Some(copy) = user_copy {
-                        clipboard.set_text(copy).unwrap();
+                        clipboard.set_text(copy).expect(text);
                     }
                 }));
                 Ok(())
             })
-            .unwrap();
-            assert_eq!(clipboard.get_text().unwrap(), clipboard_after, "{text:?}");
+            .expect(text);
+            assert_eq!(
+                clipboard.get_text().expect(text),
+                clipboard_after,
+                "{text:?}"
+            );
         }
         for app in apps {
             app.join().unwrap();
         }
-        assert_eq!(*document.lock().unwrap(), "שלוםעולם");
     }
 
     /// The paste keys are Ctrl+V until set. A source that is set is asked at
@@ -938,10 +988,10 @@ mod tests {
         type Row<'a> = (&'a str, bool, bool, Option<usize>, &'a [&'a [Key]], usize);
         let rows: [Row; 5] = [
             ("a✓", false, false, None, &[CTRL_V], 0),
-            ("✓a✓", true, false, None, &[CTRL_SHIFT_V, CTRL_SHIFT_V], 1),
+            ("✓a✓", true, false, None, &[CTRL_SHIFT_V], 1),
             ("ab", true, false, None, &[], 0),
             ("a✓", true, false, Some(1), &[], 0),
-            ("✓a✓", true, true, None, &[CTRL_V, CTRL_V], 1),
+            ("✓a✓", true, true, None, &[CTRL_V], 1),
         ];
         for (text, set, switches, stop_at, want, want_asked) in rows {
             let case = format!("{text:?} set = {set}, switches = {switches}, stop at {stop_at:?}");
