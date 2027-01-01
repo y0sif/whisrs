@@ -1318,6 +1318,14 @@ const PROFILE_SERVICES: MapField = MapField {
            whisrsd starts the loaded profile's service and stops the others listed here.",
 };
 
+const ASR_SIDECAR_FIELDS: MapField = MapField {
+    path: "asr-sidecar.extra_fields",
+    key_label: "field name",
+    value_label: "field value",
+    help: "Ctrl+E opens just the field value in your editor. Paste text or JSON \
+           without TOML quotes. Press w in the field list to save.",
+};
+
 const RECORDING: &[Field] = &[
     field(
         "recording.backend",
@@ -1582,6 +1590,12 @@ pub const SECTIONS: &[Section] = &[
         gate: None,
         entry_hotkeys: false,
     },
+    Section {
+        title: "ASR sidecar fields",
+        body: Body::Map(&ASR_SIDECAR_FIELDS),
+        gate: None,
+        entry_hotkeys: false,
+    },
 ];
 
 /// The row of a section's key at `path` (`general.language`).
@@ -1707,6 +1721,7 @@ mod tests {
                 url: "u".into(),
                 model: "m".into(),
                 api_key: some("k"),
+                extra_fields: BTreeMap::from([("provider".into(), "{}".into())]),
             }),
             openai_compatible_realtime: Some(OpenAiCompatibleRealtimeConfig {
                 url: "u".into(),

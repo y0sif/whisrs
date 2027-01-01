@@ -16,7 +16,7 @@
    │   Recording                                                                      │
    │   Hooks                                                                          │
    │   Profile services                                                               │
-   │                                                                                  │
+   │   ASR sidecar fields                                                             │
    │                                                                                  │
    │                                                                                  │
    │                                                                                  │

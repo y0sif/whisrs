@@ -8,13 +8,17 @@
 //! Dictation sends a plain request and reads `text`. A recording chunk asks
 //! for timings as well ([`TimingForm`]), and falls back to transcribing
 //! phrase by phrase when the server has none to give.
+//! `[asr-sidecar.extra_fields]` adds text parts to every form, as given.
 
 use async_trait::async_trait;
 use reqwest::multipart;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
+
+use crate::config::AsrSidecarConfig;
 
 use super::upload::{BatchUpload, UploadFormat};
 use super::verbose_json::{split_sentences, VerboseResponse, MAX_SEGMENT_MS};
@@ -31,6 +35,7 @@ pub struct AsrSidecarBackend {
     client: reqwest::Client,
     url: String,
     api_key: Option<String>,
+    extra_fields: BTreeMap<String, String>,
     /// How recording chunks ask for timings, learned from the answers.
     timings: TimingState,
 }
@@ -154,8 +159,14 @@ impl AsrSidecarBackend {
             api_key: api_key
                 .map(|k| k.trim().to_string())
                 .filter(|k| !k.is_empty()),
+            extra_fields: BTreeMap::new(),
             timings: TimingState::new(),
         }
+    }
+
+    pub(crate) fn with_extra_fields(mut self, extra_fields: BTreeMap<String, String>) -> Self {
+        self.extra_fields = extra_fields;
+        self
     }
 
     /// The endpoint this backend posts to, exactly as configured.
@@ -235,6 +246,10 @@ impl AsrSidecarBackend {
         }
         if let Some(prompt) = &config.prompt {
             form = form.text("hotwords", prompt.clone());
+        }
+        for (name, value) in &self.extra_fields {
+            AsrSidecarConfig::validate_extra_field_name(name)?;
+            form = form.text(name.clone(), value.clone());
         }
 
         let url = effective_url(&self.url);
@@ -1098,6 +1113,76 @@ mod tests {
             );
             assert_eq!(backend.timings.first_form(), Some(TimingForm::Verbose));
         }
+    }
+
+    /// `[asr-sidecar.extra_fields]` rides on every form: dictation, the
+    /// timing request, its step-down and the phrase fallback.
+    #[tokio::test]
+    async fn extra_fields_are_sent_on_every_request() {
+        let provider = r#"{"options":{"azure":{"enhancedMode":{"modelOptions":{"transcribeStyle":"clean"}}}}}"#;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config: crate::Config = toml::from_str(&format!(
+            "[asr-sidecar]\nurl = 'http://{addr}/transcribe'\n\
+             [asr-sidecar.extra_fields]\nprovider = '{provider}'\nno_verbatim = 'true'\n"
+        ))
+        .unwrap();
+        let backend = super::super::factory::create_backend_named("asr-sidecar", &config);
+        let refused = r#"{"detail": "unsupported response_format"}"#;
+        let server = tokio::spawn(serve_responses(
+            listener,
+            vec![
+                (200, SEGMENT_OK),
+                (400, refused),
+                (400, refused),
+                (200, r#"{"text": "the whole chunk"}"#),
+                (200, r#"{"text": "hi"}"#),
+            ],
+        ));
+        let wav = crate::audio::wav::encode_wav(&[0i16; 1600]).unwrap();
+        assert_eq!(
+            backend.transcribe(&wav, &test_config()).await.unwrap(),
+            "ok"
+        );
+        backend
+            .transcribe_segments(&one_phrase_wav(), &phrase_config())
+            .await
+            .unwrap();
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 5);
+        for (i, request) in requests.iter().enumerate() {
+            let fields = request.text_fields();
+            for (name, expected) in [("provider", provider), ("no_verbatim", "true")] {
+                let values: Vec<_> = fields
+                    .iter()
+                    .filter(|(key, _)| key == name)
+                    .map(|(_, value)| value.as_str())
+                    .collect();
+                assert_eq!(values, [expected], "request {i}, {name}");
+            }
+        }
+    }
+
+    /// A daemon can keep running after it reports a config error. A bad
+    /// extra field must still stop both kinds of upload.
+    #[tokio::test]
+    async fn invalid_extra_fields_stop_the_upload() {
+        let (_closed, addr) = crate::transcription::test_server::refused_addr();
+        let backend = AsrSidecarBackend::new(format!("http://{addr}/transcribe"), None)
+            .with_extra_fields(BTreeMap::from([("language".into(), "de".into())]));
+        let wav = one_phrase_wav();
+        let config = phrase_config();
+        let dictation = backend
+            .transcribe(&wav, &config)
+            .await
+            .expect_err("dictation");
+        let recording = backend
+            .transcribe_segments(&wav, &config)
+            .await
+            .expect_err("recording");
+        assert!(dictation.to_string().contains("language"), "{dictation}");
+        assert!(recording.to_string().contains("language"), "{recording}");
     }
 
     /// Both verbose forms refused: the plain request goes out, and its
