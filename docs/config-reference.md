@@ -281,7 +281,7 @@ Guide: [Provider options](../contrib/asr-sidecars/README.md#provider-options).
 
 | Key | Type | Default | Values | Description |
 |---|---|---|---|---|
-| `"field name"` | string | none | field value | Enter text or JSON directly. Quote values only in TOML (e edits the file). On OpenRouter with MAI 2 or 2.5, add provider to pick a style. |
+| `"field name"` | string | none | field value | Ctrl+E opens just the field value in your editor. Paste text or JSON without TOML quotes. Press w in the field list to save. |
 
 ## [local-vosk]
 

@@ -109,6 +109,11 @@ fn human_only(app: &App, action: Key) -> Option<&'static str> {
     match (&app.dialog, action) {
         (Some(_), Key::Type(c)) if app.answer_opens_editor(c) => return Some(EDITOR_IS_HUMAN),
         (Some(_), _) => return None,
+        (None, Key::EditValue)
+            if app.screen() == Screen::Config && app.config.sidecar_field().is_some() =>
+        {
+            return Some(EDITOR_IS_HUMAN)
+        }
         (None, Key::Editor) if mode == Mode::Profiles => return Some(EDITOR_IS_HUMAN),
         (None, Key::Editor) if mode == Mode::Browse && app.screen() != Screen::Setup => {
             return Some(EDITOR_IS_HUMAN)
@@ -281,8 +286,6 @@ enum Plan {
 enum Then {
     Stay,
     Keys(Vec<Key>),
-    /// Set a map value directly, including a provider with style presets.
-    Pair(String),
     Fill {
         open: Vec<Key>,
         text: String,
@@ -643,7 +646,10 @@ fn config_row(app: &App, id: &str, action: &Action, value: Option<&str>) -> Opti
                 },
             }
         }
-        (Item::Pair(_), Action::SetValue) => Then::Pair(typeable(value?)?),
+        (Item::Pair(_), Action::SetValue) => Then::Fill {
+            open: vec![Key::Enter],
+            text: typeable(value?)?,
+        },
         (Item::Element(_), Action::SetValue) => {
             let text = typeable(value?)?;
             screen.takes_item(&text).then_some(())?;
@@ -750,13 +756,6 @@ fn run(app: &mut App, plan: Plan, effects: &mut Vec<Effect>) {
                     for action in keys {
                         key(app, effects, action);
                     }
-                }
-                Then::Pair(text) => {
-                    key(app, effects, Key::Enter);
-                    if app.mode() == Mode::Picker {
-                        pick(app, effects, "Edit JSON");
-                    }
-                    fill(app, effects, &text);
                 }
                 Then::Fill { open, text } => {
                     for action in open {
@@ -986,6 +985,12 @@ mod tests {
         fixture
     }
 
+    fn sidecar_field() -> Fixture {
+        let mut fixture = testing::app("[asr-sidecar.extra_fields]\nprovider = '{}'\n");
+        open_section(&mut fixture.app, "ASR sidecar fields");
+        fixture
+    }
+
     fn hotkey() -> Fixture {
         let mut fixture = mockup();
         open_section(&mut fixture.app, "Hotkeys");
@@ -1101,12 +1106,8 @@ mod tests {
             3000
         );
         assert!(fixture.app.config.form.is_dirty());
-        // A provider's set_value edits its JSON even when Enter offers styles.
-        let mut fixture = testing::app(
-            "[asr-sidecar]\nurl = 'https://openrouter.ai/api/v1/audio/transcriptions'\n\
-             model = 'microsoft/mai-transcribe-2'\n[asr-sidecar.extra_fields]\nprovider = '{}'\n",
-        );
-        open_section(&mut fixture.app, "ASR sidecar fields");
+        // A sidecar field is still editable inline.
+        let mut fixture = sidecar_field();
         let value = r#"{"order":["azure"]}"#;
         assert_eq!(
             act(
@@ -1525,6 +1526,12 @@ mod tests {
         for make in [general, home, profiles as Make] {
             human(&mut make(), EDITOR_IS_HUMAN, |f| raw(f, "e"));
         }
+        let mut fixture = sidecar_field();
+        let nodes = testing::nodes(&fixture.app);
+        assert!(tree::find(&nodes, "edit-value").unwrap().actions.is_empty());
+        human(&mut fixture, EDITOR_IS_HUMAN, |f| raw(f, "ctrl+e"));
+        press(&mut fixture.app, "\n");
+        human(&mut fixture, EDITOR_IS_HUMAN, |f| raw(f, "ctrl+e"));
         let mut fixture = general();
         press(&mut fixture.app, "jj e");
         assert_eq!(fixture.app.dialog, Some(Dialog::Unsaved(After::Editor)));

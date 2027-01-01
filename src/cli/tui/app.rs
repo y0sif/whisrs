@@ -98,7 +98,9 @@ pub enum Msg {
     Restarted(RestartReport),
     /// config.toml read again after `$EDITOR`, or why it cannot be used.
     Reloaded(Result<Loaded, String>),
-    /// `$EDITOR` did not start.
+    /// A changed ASR value from the editor, still pending a form save.
+    FieldEdited(String, String),
+    /// The editor could not open or return a value.
     EditorFailed(String),
     /// A worker's list: devices, model files.
     Listed(Listing),
@@ -191,6 +193,8 @@ pub enum Effect {
     /// Leave the TUI for `$EDITOR` on config.toml; answered with
     /// [`Msg::Reloaded`].
     OpenEditor,
+    /// Edit just the current sidecar field, including any inline draft.
+    EditValue(String, String),
     /// Read config.toml again, dropping the edits; answered with
     /// [`Msg::Reloaded`].
     Reload,
@@ -651,6 +655,10 @@ impl App {
                 self.reloaded(reload);
                 // config.toml is what every profile goes over.
                 (self.screen() == Screen::Profiles).then_some(Effect::ReadProfiles)
+            }
+            Msg::FieldEdited(key, value) => {
+                let outcome = self.config.sidecar_edited(key, value);
+                self.outcome(outcome, Origin::Config)
             }
             Msg::EditorFailed(why) => {
                 self.status = Some(Notice::new(Tone::Error, why));
@@ -1673,6 +1681,15 @@ impl App {
         }
         if action == Action::Quit {
             return self.ask_quit();
+        }
+        if action == Action::EditValue {
+            if self.screen() == Screen::Config {
+                return self
+                    .config
+                    .sidecar_field()
+                    .map(|(key, text)| Effect::EditValue(key, text));
+            }
+            return None;
         }
         // A picker and the hotkey dialog have keys of their own; the help
         // closes back onto them.

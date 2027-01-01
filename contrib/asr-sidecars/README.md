@@ -34,13 +34,12 @@ OpenAI-compatible server ignores `[general] prompt`.
 
 ### Provider options
 
-In `whisrs config`, open **ASR sidecar fields** and press `a` to add a field.
-On OpenRouter with MAI-Transcribe 2 or 2.5, enter `provider` and choose **Clean**
-to remove fillers or **Verbatim** to keep them. For complex values, Enter may
-open the raw text instead. Press `e` from the field list to edit the file.
+In **ASR sidecar fields** in `whisrs config`, select a field or press `a`,
+type its name and press Enter. Use **Ctrl+E** to paste just the value in
+`$VISUAL` or `$EDITOR`, or Enter to edit inline. Save and close the editor,
+then press `w` in whisrs. Only `config.toml` needs quotes around the value,
+as in `no_verbatim = "true"` or the JSON example below.
 
-Enter other values directly, such as `true` or `{"key":"value"}`. In TOML,
-quote each value as a string, as in `no_verbatim = "true"` or the example below.
 whisrs sends each field once per request, including recording retries. It reserves
 `file`, `model`, `language`, `hotwords`, `response_format`, `timestamp_granularities`
 and `timestamp_granularities[]`.

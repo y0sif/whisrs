@@ -483,6 +483,14 @@ fn config_nodes(ctx: &Ctx, screen: &ConfigScreen, on_screen: On) -> Vec<Node> {
     }
     nodes.push(rows(ctx, screen, on_screen, live));
     nodes.extend(open_editor(ctx, screen));
+    if on_screen == On::Config && ctx.free && screen.sidecar_field().is_some() {
+        // Like the whole-file editor, this is only for a person at the keyboard.
+        nodes.push(
+            Node::new("edit-value", Role::Button)
+                .label("Edit value")
+                .description("Ctrl+E opens $EDITOR for the person at the keyboard"),
+        );
+    }
     if matches!(on_screen, On::Config | On::Profile) {
         if !screen.typed().is_some_and(|typed| typed.filter) {
             nodes.push(

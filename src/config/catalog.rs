@@ -1073,14 +1073,6 @@ fn host_of(url: &str) -> (String, Option<&str>) {
     (name.to_ascii_lowercase(), port)
 }
 
-const MAI_2: &str = "microsoft/mai-transcribe-2";
-const MAI_2_5: &str = "microsoft/mai-transcribe-2.5";
-
-/// OpenRouter models that accept Azure's `transcribeStyle` option.
-pub fn has_mai_transcription_style(model: &str) -> bool {
-    matches!(model, MAI_2 | MAI_2_5)
-}
-
 /// OpenRouter choices for `[asr-sidecar] model`, setup default first, then
 /// by hourly price. Models priced per token come last. These models ignore
 /// `hotwords` (`Config::openrouter_prompt_warnings`).
@@ -1115,8 +1107,14 @@ pub const OPENROUTER_STT_MODELS: &[Entry] = &[
         "nvidia/parakeet-tdt-0.6b-v3",
         "Parakeet TDT 0.6B v3, $0.06 per hour",
     ),
-    (MAI_2, "MAI-Transcribe 2, $0.10 per hour"),
-    (MAI_2_5, "MAI-Transcribe 2.5, $0.10 per hour"),
+    (
+        "microsoft/mai-transcribe-2",
+        "MAI-Transcribe 2, $0.10 per hour",
+    ),
+    (
+        "microsoft/mai-transcribe-2.5",
+        "MAI-Transcribe 2.5, $0.10 per hour",
+    ),
     ("x-ai/grok-stt-1.0", "Grok STT 1.0, $0.10 per hour"),
     ("x-ai/grok-stt-2.0", "Grok STT 2.0, $0.10 per hour"),
     (

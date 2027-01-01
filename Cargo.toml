@@ -142,6 +142,8 @@ taria-ratatui = "0.4.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 swayipc = "3"
+# A private scratch directory for editing one ASR field in $EDITOR.
+tempfile = "3"
 # Asks the terminal for its colours (OSC 10/11) before the TUI starts: a
 # light or dark background, and the real fg and bg the faint roles blend.
 terminal-colorsaurus = "1.0.3"
@@ -219,6 +221,5 @@ optional = true
 [dev-dependencies]
 # Decodes the FLAC recording uploads back to samples in tests.
 claxon = "0.4"
-tempfile = "3"
 # start_paused tests need tokio's paused clock ("test-util" is not in "full").
 tokio = { version = "1", features = ["test-util"] }

@@ -1322,8 +1322,8 @@ const ASR_SIDECAR_FIELDS: MapField = MapField {
     path: "asr-sidecar.extra_fields",
     key_label: "field name",
     value_label: "field value",
-    help: "Enter text or JSON directly. Quote values only in TOML (e edits the file). \
-           On OpenRouter with MAI 2 or 2.5, add provider to pick a style.",
+    help: "Ctrl+E opens just the field value in your editor. Paste text or JSON \
+           without TOML quotes. Press w in the field list to save.",
 };
 
 const RECORDING: &[Field] = &[

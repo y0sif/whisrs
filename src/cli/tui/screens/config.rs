@@ -25,9 +25,8 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-use serde_json::Value as Json;
 use toml::Value;
-use whisrs::config::catalog::{self, LLAMA_CPP_URL};
+use whisrs::config::catalog::LLAMA_CPP_URL;
 use whisrs::config::keys::{self, KeySummary};
 use whisrs::config::profile;
 use whisrs::config::setup::key_test::{
@@ -810,55 +809,9 @@ enum Purpose {
     },
     /// The key of the open hotkey dialog.
     HotkeyKey,
-    /// OpenRouter's provider object, with the path to MAI's style checked.
-    MaiStyle(Json),
 }
 
 const SIDECAR_FIELDS: &str = "asr-sidecar.extra_fields";
-
-/// Only offer a style when editing it can keep the other provider settings.
-/// Decimal numbers and integers outside the JSON parser's integer range
-/// could be rounded on reserialization. Leave those to the text editor.
-fn mai_provider(config: &whisrs::Config) -> Option<(Json, Option<&'static str>)> {
-    fn exact(value: &Json) -> bool {
-        match value {
-            Json::Number(n) => n.is_i64() || n.is_u64(),
-            Json::Array(items) => items.iter().all(exact),
-            Json::Object(fields) => fields.values().all(exact),
-            _ => true,
-        }
-    }
-
-    let sidecar = config.asr_sidecar.as_ref()?;
-    if !catalog::is_openrouter(&sidecar.url)
-        || !catalog::has_mai_transcription_style(&sidecar.model)
-    {
-        return None;
-    }
-    let mut provider = match sidecar.extra_fields.get("provider") {
-        Some(text) => serde_json::from_str(text).ok()?,
-        None => serde_json::json!({}),
-    };
-    if !exact(&provider) {
-        return None;
-    }
-    let mut options = &mut provider;
-    for key in ["options", "azure", "enhancedMode", "modelOptions"] {
-        options = options
-            .as_object_mut()?
-            .entry(key)
-            .or_insert_with(|| serde_json::json!({}));
-    }
-    let current = match options.as_object_mut()?.get("transcribeStyle") {
-        None => None,
-        Some(value) => match value.as_str()? {
-            "clean" => Some("Clean"),
-            "verbatim" => Some("Verbatim"),
-            _ => return None,
-        },
-    };
-    Some((provider, current))
-}
 
 /// An open hotkey dialog, and the row it sets.
 struct Hotkeying {
@@ -1642,7 +1595,7 @@ impl ConfigScreen {
             (View::Section { .. }, Body::Map(_), Action::Add) => self.type_into(Target::NewKey),
             (View::Section { .. }, Body::Map(map), Action::Enter | Action::Right) => {
                 if let Some(Item::Pair(key)) = item {
-                    self.edit_pair(map.path, key);
+                    self.type_pair(map.path, key);
                 }
             }
             (View::Section { .. }, Body::Map(map), Action::Delete) => {
@@ -1965,23 +1918,6 @@ impl ConfigScreen {
     /// picker stays, with why.
     fn apply_pick(&mut self, purpose: &Purpose, picked: Picked) -> (Outcome, bool) {
         match purpose {
-            Purpose::MaiStyle(provider) => {
-                let Picked::Value(choice) = picked else {
-                    return (Outcome::default(), true);
-                };
-                if choice == "Edit JSON" {
-                    self.type_pair(SIDECAR_FIELDS, "provider".into());
-                } else if self.picking().and_then(Picker::current) != Some(choice.as_str()) {
-                    let mut value = provider.clone();
-                    value["options"]["azure"]["enhancedMode"]["modelOptions"]["transcribeStyle"] =
-                        Json::String(choice.to_ascii_lowercase());
-                    return (
-                        self.set_pair(SIDECAR_FIELDS, "provider", value.to_string()),
-                        true,
-                    );
-                }
-                (Outcome::default(), true)
-            }
             Purpose::HotkeyKey => {
                 if let (Some(open), Picked::Value(name)) = (self.hotkey.as_mut(), &picked) {
                     open.dialog.set_key(name);
@@ -2362,22 +2298,37 @@ impl ConfigScreen {
             .then(|| format!("{title} is edited on base: e sets it in {}", edit.label()))
     }
 
-    fn edit_pair(&mut self, path: &str, key: String) {
-        if path == SIDECAR_FIELDS && key == "provider" {
-            if let Some((provider, current)) = mai_provider(self.form.config()) {
-                self.picker = Some(Picking {
-                    picker: Picker::new(
-                        "MAI transcription style",
-                        options::mai_styles(),
-                        current,
-                        false,
-                    ),
-                    purpose: Purpose::MaiStyle(provider),
-                });
-                return;
-            }
+    /// The focused sidecar field. Inline input, even for a new key, takes
+    /// precedence over the value already in the form.
+    pub fn sidecar_field(&self) -> Option<(String, String)> {
+        if self.profile.is_some()
+            || self.focus != Focus::Detail
+            || self.current_path() != SIDECAR_FIELDS
+        {
+            return None;
         }
-        self.type_pair(path, key);
+        match (self.mode(), &self.editing) {
+            (
+                Mode::Text,
+                Some(Editing {
+                    target: Target::PairValue { key },
+                    input,
+                }),
+            ) => Some((key.clone(), input.text())),
+            (Mode::Browse, None) => {
+                // Map rows follow the ordered keys, including when filtering sections.
+                let fields = &self.form.config().asr_sidecar.as_ref()?.extra_fields;
+                let (key, value) = fields.iter().nth(self.view().cursor())?;
+                Some((key.clone(), value.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// A value kept in the external editor is still an unsaved form edit.
+    pub fn sidecar_edited(&mut self, key: String, value: String) -> Outcome {
+        self.editing = None;
+        self.set_pair(SIDECAR_FIELDS, &key, value)
     }
 
     fn type_pair(&mut self, path: &str, key: String) {
@@ -2528,7 +2479,7 @@ impl ConfigScreen {
                         format!("{trimmed} is there already: enter on it edits it"),
                     );
                 }
-                self.edit_pair(map.path, trimmed.to_string());
+                self.type_pair(map.path, trimmed.to_string());
                 Outcome::default()
             }
             Target::PairValue { key } => {
@@ -3220,8 +3171,7 @@ fn describe(screen: &ConfigScreen, item: &Item, env: &Env, ui: &Ui) -> (String, 
 /// The word at a row's end. In profile mode, whose value the row shows: an
 /// accent `profile` for a key the profile sets, `base only` for one it
 /// cannot, `base` for one it leaves to config.toml. On base, `offline sets
-/// this` for a key the active profile overrides, otherwise the MAI style
-/// when it would be hard to see inside the provider JSON.
+/// this` for a key the active profile overrides.
 fn tag(screen: &ConfigScreen, item: &Item) -> Option<(String, Tone)> {
     let path = match item {
         Item::Field { path, .. } => path.clone(),
@@ -3243,20 +3193,10 @@ fn tag(screen: &ConfigScreen, item: &Item) -> Option<(String, Tone)> {
             ("base".to_string(), Tone::Muted)
         });
     }
-    if let Some((name, _)) = screen
-        .overrides
-        .as_ref()
-        .filter(|(_, paths)| paths.contains(&path))
-    {
-        return Some((format!("{name} sets this"), Tone::Muted));
-    }
-    if path == "asr-sidecar.extra_fields.provider"
-        && !matches!(screen.editing.as_ref().map(|e| &e.target), Some(Target::PairValue { key }) if key == "provider")
-    {
-        let (_, style) = mai_provider(screen.form.config())?;
-        return Some((style?.to_string(), Tone::Accent));
-    }
-    None
+    let (name, paths) = screen.overrides.as_ref()?;
+    paths
+        .contains(&path)
+        .then(|| (format!("{name} sets this"), Tone::Muted))
 }
 
 /// The key an item flashes under.
@@ -4127,8 +4067,37 @@ pub fn draw_rows(
             );
         }
     }
+    // Keep the list and its help intact. The preview takes only spare lines,
+    // with a blank line and heading before the JSON.
+    let mut end = top + height as u16;
+    let available = room.saturating_sub(height + reserved + 2);
+    if available >= 3 && text_width > 0 {
+        if let Some(json) = screen
+            .sidecar_field()
+            .and_then(|(_, text)| crate::tui::field_value::pretty(&text))
+        {
+            text_at(
+                f,
+                end + 1,
+                vec![fit("JSON preview", text_width, ui.glyphs.ellipsis)],
+                Tone::Accent,
+            );
+            let mut lines = json.lines();
+            let mut preview: Vec<_> = lines
+                .by_ref()
+                .take(available)
+                .map(|line| fit(line, text_width, ui.glyphs.ellipsis))
+                .collect();
+            if lines.next().is_some() {
+                preview[available - 1] = ui.glyphs.ellipsis.to_string();
+            }
+            let count = preview.len() as u16;
+            text_at(f, end + 2, preview, Tone::Plain);
+            end += 2 + count;
+        }
+    }
     if !help_lines.is_empty() {
-        text_at(f, top + height as u16 + 1, help_lines, Tone::Muted);
+        text_at(f, end + 1, help_lines, Tone::Muted);
     }
 }
 
@@ -4152,7 +4121,7 @@ pub fn draw_open_footer(screen: &ConfigScreen, f: &mut Frame, rect: Rect, ui: &U
 fn footer(screen: &ConfigScreen, f: &mut Frame, rect: Rect, ui: &Ui) {
     let hints = |pairs: &[(String, String)]| -> Vec<(String, String)> { pairs.to_vec() };
     let pair = |key: &str, what: &str| (key.to_string(), what.to_string());
-    let owned: Vec<(String, String)> = if let Some(picking) = &screen.picker {
+    let mut owned: Vec<(String, String)> = if let Some(picking) = &screen.picker {
         let mut keys = vec![
             // In the order they are dropped from the end when narrow; ?
             // lists them all.
@@ -4264,6 +4233,9 @@ fn footer(screen: &ConfigScreen, f: &mut Frame, rect: Rect, ui: &Ui) {
             }
         }
     };
+    if screen.sidecar_field().is_some() {
+        owned.insert(0, pair("ctrl+e", "$EDITOR"));
+    }
     let refs: Vec<(&str, &str)> = owned
         .iter()
         .map(|(key, what)| (key.as_str(), what.as_str()))
@@ -4446,94 +4418,55 @@ mod tests {
 
     #[test]
     fn sidecar_fields_save_and_can_be_removed() {
+        use crate::tui::app::Msg;
+        let edit = |app: &mut App| chord(app, KeyCode::Char('e'), KeyModifiers::CONTROL);
         let mut fixture = app("[general]\nbackend = 'asr-sidecar'\n[asr-sidecar]\n");
         let paths = paths(fixture.dir.path());
-        let value = r#" {"options":{}} "#;
+        let value = r#" {"options":{"values":["one","two"]}} "#;
         open(&mut fixture, "ASR sidecar fields");
         press(&mut fixture.app, "amodel\n");
         assert_eq!(mode(&fixture), Mode::Text);
         assert!(status(&fixture).text.contains("reserved"));
+        assert_eq!(edit(&mut fixture.app), None);
         chord(&mut fixture.app, KeyCode::Char('u'), KeyModifiers::CONTROL);
         type_text(&mut fixture.app, "provider");
         press(&mut fixture.app, "\n");
         type_text(&mut fixture.app, value);
+        let draft = Effect::EditValue("provider".into(), value.into());
+        assert_eq!(edit(&mut fixture.app), Some(draft.clone()));
+        fixture.app.update(Msg::EditorFailed("no editor".into()));
+        assert!(drawn(&fixture)
+            .iter()
+            .any(|row| row.contains("ctrl+e $EDITOR")));
         press(&mut fixture.app, "\n");
+        let rows = drawn(&fixture);
+        assert!(rows.iter().any(|row| row.contains("ctrl+e $EDITOR")));
+        assert!(rows.iter().any(|row| row.contains("JSON preview")));
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("\"two\"") && !row.contains("provider")));
+        assert_eq!(edit(&mut fixture.app), Some(draft));
 
         let saved = save(&fixture.app.config, &paths, false).expect("save fields");
         let sidecar = saved.loaded.form.config().asr_sidecar.as_ref().unwrap();
         assert_eq!(sidecar.extra_fields["provider"], value);
-        fixture.app.update(crate::tui::app::Msg::Saved(Ok(saved)));
+        fixture.app.update(Msg::Saved(Ok(saved)));
 
         open(&mut fixture, "ASR sidecar fields");
+        press(&mut fixture.app, "\n");
+        fixture
+            .app
+            .update(Msg::FieldEdited("provider".into(), "new".into()));
+        assert_eq!(mode(&fixture), Mode::Browse);
+        assert!(fixture.app.config.form.is_dirty());
+        assert_eq!(
+            edit(&mut fixture.app),
+            Some(Effect::EditValue("provider".into(), "new".into()))
+        );
         press(&mut fixture.app, "d");
         let saved = save(&fixture.app.config, &paths, false).expect("save removal");
         let sidecar = saved.loaded.form.config().asr_sidecar.as_ref().unwrap();
         assert!(sidecar.extra_fields.is_empty());
-    }
-
-    #[test]
-    fn mai_styles_edit_only_the_provider_style() {
-        let base = format!(
-            "[asr-sidecar]\nurl = '{}'\nmodel = 'microsoft/mai-transcribe-2.5'\n",
-            catalog::OPENROUTER_STT_URL
-        );
-        let clean = r#"{"options":{"azure":{"enhancedMode":{"modelOptions":{"transcribeStyle":"clean"}}}}}"#;
-        let mut fixture = app(&base);
-        open(&mut fixture, "ASR sidecar fields");
-        press(&mut fixture.app, "aprovider\n");
-        assert_eq!(mode(&fixture), Mode::Picker);
-        press(&mut fixture.app, "clean\n");
-        assert!(drawn(&fixture)
-            .iter()
-            .any(|row| row.contains("provider") && row.contains("Clean")));
-        assert_eq!(
-            config(&fixture).asr_sidecar.as_ref().unwrap().extra_fields["provider"],
-            clean
-        );
-
-        let original = format!(r#"{{"order": ["azure"], {}"#, &clean[1..]);
-        let existing = |text: &str| {
-            let mut fixture = app(&format!(
-                "{base}[asr-sidecar.extra_fields]\nprovider = '{text}'\n"
-            ));
-            open(&mut fixture, "ASR sidecar fields");
-            press(&mut fixture.app, "\n");
-            fixture
-        };
-        let mut fixture = existing(&original);
-        assert_eq!(
-            fixture.app.config.picking().unwrap().current(),
-            Some("Clean")
-        );
-        press(&mut fixture.app, "\n");
-        assert!(!fixture.app.config.form.is_dirty());
-        press(&mut fixture.app, "\nverbatim\n");
-        let expected: Json = serde_json::from_str(&original.replace("clean", "verbatim")).unwrap();
-        let fields = &config(&fixture).asr_sidecar.as_ref().unwrap().extra_fields;
-        assert_eq!(
-            serde_json::from_str::<Json>(&fields["provider"]).unwrap(),
-            expected
-        );
-        press(&mut fixture.app, "\nedit\n");
-        assert_eq!(mode(&fixture), Mode::Text);
-        assert_eq!(
-            fixture.app.config.editing.as_ref().unwrap().input.text(),
-            expected.to_string()
-        );
-
-        for raw in [
-            "{",
-            r#"{"options":{"azure":null}}"#,
-            r#"{"cost":0.1234567890123456789}"#,
-        ] {
-            let fixture = existing(raw);
-            assert_eq!(mode(&fixture), Mode::Text, "{raw}");
-            assert_eq!(
-                fixture.app.config.editing.as_ref().expect(raw).input.text(),
-                raw,
-                "{raw}"
-            );
-        }
     }
 
     #[test]
