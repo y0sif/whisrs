@@ -67,7 +67,7 @@ let kb: Box<dyn KeyInjector> = match WaylandVkKeyboard::new(delay) {
 };
 ```
 
-To pause or stop between keys, type through the `KeyInjector` trait. Its `type_text` asks a gate before every key with the byte offset of the next character; the gate may block, and `ControlFlow::Break` stops before that character:
+To pause or stop typing, use the `KeyInjector` trait. Its `type_text` asks a gate before each typed character or paste with its starting byte offset. The gate may block or use `ControlFlow::Break` to stop there.
 
 ```rust
 use std::ops::ControlFlow;
