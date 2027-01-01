@@ -30,6 +30,8 @@ pub enum Action {
     Quit,
     Save,
     Editor,
+    /// `Ctrl+E` opens just the ASR sidecar field's value in the editor.
+    EditValue,
     Filter,
     Help,
     /// `x`: the row back to its default.
@@ -98,6 +100,9 @@ pub fn action(key: KeyEvent, mode: Mode) -> Option<Action> {
     if ctrl {
         return match key.code {
             KeyCode::Char('c') => Some(Action::Quit),
+            KeyCode::Char('e') if matches!(mode, Mode::Browse | Mode::Text) => {
+                Some(Action::EditValue)
+            }
             KeyCode::Char('u') if matches!(mode, Mode::Text | Mode::Picker) => Some(Action::Clear),
             KeyCode::Char('p') if mode == Mode::Picker => Some(Action::Up),
             KeyCode::Char('n') if mode == Mode::Picker => Some(Action::Down),
@@ -289,10 +294,13 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_always_quits_and_ctrl_u_clears_an_input() {
+    fn control_keys_on_rows_and_inputs() {
         let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
-        assert_eq!(action(ctrl('c'), Mode::Browse), Some(Action::Quit));
-        assert_eq!(action(ctrl('c'), Mode::Text), Some(Action::Quit));
+        for mode in [Mode::Browse, Mode::Text] {
+            assert_eq!(action(ctrl('c'), mode), Some(Action::Quit), "{mode:?}");
+            assert_eq!(action(ctrl('e'), mode), Some(Action::EditValue), "{mode:?}");
+        }
+        assert_eq!(action(ctrl('e'), Mode::Picker), None);
         assert_eq!(action(ctrl('u'), Mode::Text), Some(Action::Clear));
         assert_eq!(action(ctrl('u'), Mode::Browse), None);
         assert_eq!(action(ctrl('w'), Mode::Browse), None);

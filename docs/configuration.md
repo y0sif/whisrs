@@ -253,7 +253,7 @@ The `asr-sidecar` backend posts to any server that speaks OpenAI's
 `/v1/audio/transcriptions`, on your machine or hosted: LiteLLM, Speaches, or one you wrote.
 What it sends is in the [sidecar contract](../contrib/asr-sidecars/README.md), beside local
 recipes for Nemotron, Parakeet, Moonshine and VibeVoice. `api_key` is sent as a bearer
-token, for a gateway that needs one.
+token, for a gateway that needs one. See [provider options](../contrib/asr-sidecars/README.md#provider-options).
 
 ### OpenRouter
 
@@ -272,7 +272,7 @@ api_key = "sk-or-..."   # or leave it out and set WHISRS_ASR_SIDECAR_API_KEY
 
 | `model` | Note |
 |---|---|
-| `microsoft/mai-transcribe-2` | 60 languages |
+| `microsoft/mai-transcribe-2`, `microsoft/mai-transcribe-2.5` | [Provider options](../contrib/asr-sidecars/README.md#provider-options) |
 | `elevenlabs/scribe-v2` | |
 | `mistralai/voxtral-mini-transcribe-3-0` | compact |
 | `nvidia/nemotron-3.5-transcribe` | open-weight |

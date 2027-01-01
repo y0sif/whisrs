@@ -109,6 +109,11 @@ fn human_only(app: &App, action: Key) -> Option<&'static str> {
     match (&app.dialog, action) {
         (Some(_), Key::Type(c)) if app.answer_opens_editor(c) => return Some(EDITOR_IS_HUMAN),
         (Some(_), _) => return None,
+        (None, Key::EditValue)
+            if app.screen() == Screen::Config && app.config.sidecar_field().is_some() =>
+        {
+            return Some(EDITOR_IS_HUMAN)
+        }
         (None, Key::Editor) if mode == Mode::Profiles => return Some(EDITOR_IS_HUMAN),
         (None, Key::Editor) if mode == Mode::Browse && app.screen() != Screen::Setup => {
             return Some(EDITOR_IS_HUMAN)
@@ -980,6 +985,12 @@ mod tests {
         fixture
     }
 
+    fn sidecar_field() -> Fixture {
+        let mut fixture = testing::app("[asr-sidecar.extra_fields]\nprovider = '{}'\n");
+        open_section(&mut fixture.app, "ASR sidecar fields");
+        fixture
+    }
+
     fn hotkey() -> Fixture {
         let mut fixture = mockup();
         open_section(&mut fixture.app, "Hotkeys");
@@ -1095,6 +1106,28 @@ mod tests {
             3000
         );
         assert!(fixture.app.config.form.is_dirty());
+        // A sidecar field is still editable inline.
+        let mut fixture = sidecar_field();
+        let value = r#"{"order":["azure"]}"#;
+        assert_eq!(
+            act(
+                &mut fixture,
+                "asrfield-provider",
+                Action::SetValue,
+                Some(value)
+            )
+            .0,
+            InputStatus::Delivered
+        );
+        let sidecar = fixture
+            .app
+            .config
+            .form
+            .config()
+            .asr_sidecar
+            .as_ref()
+            .unwrap();
+        assert_eq!(sidecar.extra_fields["provider"], value);
         // A suggested value is picked in its picker.
         let fixture = same(
             general,
@@ -1493,6 +1526,12 @@ mod tests {
         for make in [general, home, profiles as Make] {
             human(&mut make(), EDITOR_IS_HUMAN, |f| raw(f, "e"));
         }
+        let mut fixture = sidecar_field();
+        let nodes = testing::nodes(&fixture.app);
+        assert!(tree::find(&nodes, "edit-value").unwrap().actions.is_empty());
+        human(&mut fixture, EDITOR_IS_HUMAN, |f| raw(f, "ctrl+e"));
+        press(&mut fixture.app, "\n");
+        human(&mut fixture, EDITOR_IS_HUMAN, |f| raw(f, "ctrl+e"));
         let mut fixture = general();
         press(&mut fixture.app, "jj e");
         assert_eq!(fixture.app.dialog, Some(Dialog::Unsaved(After::Editor)));

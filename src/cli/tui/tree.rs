@@ -483,6 +483,14 @@ fn config_nodes(ctx: &Ctx, screen: &ConfigScreen, on_screen: On) -> Vec<Node> {
     }
     nodes.push(rows(ctx, screen, on_screen, live));
     nodes.extend(open_editor(ctx, screen));
+    if on_screen == On::Config && ctx.free && screen.sidecar_field().is_some() {
+        // Like the whole-file editor, this is only for a person at the keyboard.
+        nodes.push(
+            Node::new("edit-value", Role::Button)
+                .label("Edit value")
+                .description("Ctrl+E opens $EDITOR for the person at the keyboard"),
+        );
+    }
     if matches!(on_screen, On::Config | On::Profile) {
         if !screen.typed().is_some_and(|typed| typed.filter) {
             nodes.push(
@@ -634,10 +642,13 @@ impl Place {
     }
 }
 
-/// A replacement and a service assignment can have the same key.
+/// A replacement, a service assignment and an ASR field can have the same key.
 pub fn pair_space(screen: &ConfigScreen) -> IdSpace {
     match SECTIONS[screen.section()].body {
         schema::Body::Map(map) if map.path == "profile_services" => IdSpace::new("service"),
+        schema::Body::Map(map) if map.path == "asr-sidecar.extra_fields" => {
+            IdSpace::new("asrfield")
+        }
         _ => IdSpace::new("pair"),
     }
 }

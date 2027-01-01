@@ -16,7 +16,7 @@
    │   Recording               this agent. Its other settings are under Agents.       │
    │   Hooks                                                                          │
    │   Profile services                                                               │
-   │                                                                                  │
+   │   ASR sidecar fields                                                             │
    │                                                                                  │
    │                                                                                  │
    │                                                                                  │

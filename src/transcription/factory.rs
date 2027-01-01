@@ -124,7 +124,11 @@ fn asr_sidecar_backend_from(env_key: Option<&str>, config: &Config) -> AsrSideca
         info!("ASR sidecar API key configured");
     }
     info!("using ASR sidecar transcription backend ({url})");
-    AsrSidecarBackend::new(url, api_key)
+    let backend = AsrSidecarBackend::new(url, api_key);
+    match &config.asr_sidecar {
+        Some(sidecar) => backend.with_extra_fields(sidecar.extra_fields.clone()),
+        None => backend,
+    }
 }
 
 /// The sidecar endpoint: `[asr-sidecar] url`, or the default when the
@@ -595,6 +599,7 @@ mod tests {
                 url: "http://127.0.0.1:8765/transcribe".to_string(),
                 model: "microsoft/VibeVoice-ASR-HF".to_string(),
                 api_key: api_key.map(str::to_string),
+                extra_fields: Default::default(),
             }),
             openai_compatible_realtime: None,
             llm: None,

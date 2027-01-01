@@ -16,7 +16,7 @@
    │   Recording  ┃   result      Super+Alt+D                          ┃              │
    │   Hooks      ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛              │
    │   Profile services                                                               │
-   │                                                                                  │
+   │   ASR sidecar fields                                                             │
    │                                                                                  │
    │                                                                                  │
    │                                                                                  │
