@@ -55,6 +55,11 @@ const GUIDES: &[(&str, &str, &str)] = &[
         "ASR sidecar servers",
         "configuration.md#asr-sidecar-servers",
     ),
+    (
+        "[asr-sidecar.extra_fields]",
+        "Provider options",
+        "../contrib/asr-sidecars/README.md#provider-options",
+    ),
     ("[overlay]", "Overlay", "configuration.md#overlay"),
     ("[overlay.colors]", "Overlay", "configuration.md#overlay"),
     (

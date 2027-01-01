@@ -27,7 +27,7 @@
                                                   │   Recording               segmentation      silence                                              │
                                                   │   Hooks                   phrase silence    400 ms                                               │
                                                   │   Profile services        flash_attn        off                                                  │
-                                                  │                           transcribe model  by language (parakeet-unified-en)                    │
+                                                  │   ASR sidecar fields      transcribe model  by language (parakeet-unified-en)                    │
                                                   │                           device            auto                                                 │
                                                   │                           sidecar url       http://127.0.0.1:8765/transcribe                     │
                                                   │                           sidecar model     microsoft/VibeVoice-ASR-HF                           │

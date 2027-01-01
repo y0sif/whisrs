@@ -200,7 +200,7 @@ Bearer token for an
 server. Overrides the config file value.
 .TP
 .B XDG_RUNTIME_DIR
-Socket directory.
+Socket directory. KWin tracking needs this directory for a temporary script.
 .TP
 .B XDG_CONFIG_HOME
 Configuration directory.
@@ -223,11 +223,12 @@ Used to detect Umbriel compositor for window tracking via the
 command.
 .TP
 .B XDG_SESSION_TYPE
-Used to detect X11 session for window tracking.
+Distinguishes X11 from Wayland for window tracking. If unset, whisrsd
+checks WAYLAND_DISPLAY for a Wayland session on KDE.
 .TP
 .B XDG_CURRENT_DESKTOP
-Used to detect GNOME and KDE, where window tracking is off: neither tells
-whisrs which window has focus.
+On KDE Plasma 6 (Wayland), whisrsd uses the KDE entry to enable window
+tracking via KWin on the session bus. It skips tracking on GNOME Wayland.
 .SH FILES
 .TP
 .I ~/.config/whisrs/config.toml

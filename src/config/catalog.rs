@@ -1073,14 +1073,12 @@ fn host_of(url: &str) -> (String, Option<&str>) {
     (name.to_ascii_lowercase(), port)
 }
 
-/// `[asr-sidecar] model` on OpenRouter: every speech-to-text model it has,
-/// the setup default first, then cheapest first, each with what an hour of
-/// audio costs (three are priced per token instead). None of them takes a
-/// prompt or vocabulary (`Config::openrouter_prompt_warnings`).
+/// OpenRouter choices for `[asr-sidecar] model`, setup default first, then
+/// by hourly price. Models priced per token come last. These models ignore
+/// `hotwords` (`Config::openrouter_prompt_warnings`).
 ///
-/// Source: https://openrouter.ai/api/v1/models?output_modalities=transcription,
-/// checked 2026-11-13 (`pricing.prompt` is per second of audio, but per
-/// hour for the two MAI-Transcribe models).
+/// https://openrouter.ai/api/v1/models?output_modalities=transcription lists
+/// `pricing.prompt` per second of audio, per hour for MAI-Transcribe.
 pub const OPENROUTER_STT_MODELS: &[Entry] = &[
     (
         "openai/whisper-large-v3-turbo",
@@ -1112,6 +1110,10 @@ pub const OPENROUTER_STT_MODELS: &[Entry] = &[
     (
         "microsoft/mai-transcribe-2",
         "MAI-Transcribe 2, $0.10 per hour",
+    ),
+    (
+        "microsoft/mai-transcribe-2.5",
+        "MAI-Transcribe 2.5, $0.10 per hour",
     ),
     ("x-ai/grok-stt-1.0", "Grok STT 1.0, $0.10 per hour"),
     ("x-ai/grok-stt-2.0", "Grok STT 2.0, $0.10 per hour"),

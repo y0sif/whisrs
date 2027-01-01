@@ -20,6 +20,7 @@
 mod agent;
 mod app;
 mod complete;
+mod field_value;
 mod form;
 mod glyphs;
 mod keys;
@@ -683,7 +684,7 @@ fn perform(
             },
             Effect::EditProfile(name) => {
                 let file = app.paths.profile_paths().profile(&name);
-                let edited = suspend_for_editor(terminal, &app.env, &file)?;
+                let edited = suspend_for_editor(terminal, &app.env, &file)?.map(|_| ());
                 app.update(Msg::ProfileEdited(name, edited))
             }
             Effect::Save | Effect::SaveOver => {
@@ -710,9 +711,27 @@ fn perform(
                 let reload = screens::config::reload(&app.paths);
                 app.update(Msg::Reloaded(reload))
             }
+            Effect::EditValue(key, value) => match field_value::Draft::new(&key, &value) {
+                Err(e) => app.update(Msg::EditorFailed(format!(
+                    "Cannot open field for editing: {e}"
+                ))),
+                Ok(draft) => match suspend_for_editor(terminal, &app.env, &draft.path)? {
+                    Err(why) => app.update(Msg::EditorFailed(why)),
+                    Ok(false) => app.update(Msg::EditorFailed(
+                        "Editor exited unsuccessfully. Field unchanged.".into(),
+                    )),
+                    Ok(true) => match draft.changed() {
+                        Ok(Some(value)) => app.update(Msg::FieldEdited(key, value)),
+                        Ok(None) => None,
+                        Err(e) => {
+                            app.update(Msg::EditorFailed(format!("Cannot read edited field: {e}")))
+                        }
+                    },
+                },
+            },
             Effect::OpenEditor => {
                 match suspend_for_editor(terminal, &app.env, &app.paths.config)? {
-                    Ok(()) => {
+                    Ok(_) => {
                         let reload = screens::config::reload(&app.paths);
                         app.update(Msg::Reloaded(reload))
                     }
@@ -807,14 +826,14 @@ pub fn find_on_path(env: &Env, name: &str) -> Option<PathBuf> {
 fn editor_ran(
     editor: &str,
     status: std::io::Result<std::process::ExitStatus>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     match status {
         Ok(status) if matches!(status.code(), Some(126 | 127)) => Err(format!(
             "{editor} did not start (sh exit {}): set $VISUAL or $EDITOR to an editor that is \
              installed",
             status.code().unwrap_or_default()
         )),
-        Ok(_) => Ok(()),
+        Ok(status) => Ok(status.success()),
         Err(e) => Err(format!("cannot run {editor}: {e}")),
     }
 }
@@ -823,12 +842,13 @@ fn editor_ran(
 /// come back to it. The command may carry arguments (`code -w`), so it runs
 /// through `sh`. The inner `Err` is an editor that did not start, or none
 /// found, which never leaves the screen; the outer one a terminal that
-/// could not be taken back.
+/// could not be taken back. Whole files are reloaded on any editor exit,
+/// but only a successful exit accepts a scratch value.
 fn suspend_for_editor(
     terminal: &mut ratatui::DefaultTerminal,
     env: &Env,
     path: &Path,
-) -> anyhow::Result<Result<(), String>> {
+) -> anyhow::Result<Result<bool, String>> {
     let Some(editor) = editor_command(env) else {
         return Ok(Err("no editor found: set $VISUAL or $EDITOR".to_string()));
     };
@@ -921,8 +941,8 @@ mod tests {
     fn an_editor_that_did_not_start_is_a_failure() {
         use std::os::unix::process::ExitStatusExt;
         let exit = |code: i32| Ok(std::process::ExitStatus::from_raw(code << 8));
-        assert_eq!(editor_ran("nvim", exit(0)), Ok(()));
-        assert_eq!(editor_ran("nvim", exit(1)), Ok(()));
+        assert_eq!(editor_ran("nvim", exit(0)), Ok(true));
+        assert_eq!(editor_ran("nvim", exit(1)), Ok(false));
         for code in [126, 127] {
             let why = editor_ran("vi", exit(code)).unwrap_err();
             assert!(why.starts_with("vi did not start"), "{why}");

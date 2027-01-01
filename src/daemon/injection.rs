@@ -173,10 +173,8 @@ pub(crate) fn fold_line_breaks(text: &str) -> std::borrow::Cow<'_, str> {
 /// Whether the focused window is a known terminal, where a typed line break
 /// is an Enter that runs whatever came before it.
 ///
-/// `class` is `WindowTracker::get_focused_window_class()`. An unknown class
-/// (`None`) is not a terminal. That is every window on GNOME and KDE, so
-/// the terminal-aware behaviors, the line-break guards included, are
-/// inactive there.
+/// If `WindowTracker::get_focused_window_class()` returns `None`, the
+/// terminal shortcuts and line-break guards are inactive.
 pub(crate) fn is_terminal_window(class: Option<&str>, terminal_classes: &[String]) -> bool {
     class.is_some_and(|c| is_terminal_class(c, terminal_classes))
 }
@@ -3348,8 +3346,6 @@ mod tests {
         }
     }
 
-    /// An unknown class is not a terminal, so GNOME and KDE (which never
-    /// report one) keep typing line breaks.
     #[test]
     fn an_unknown_window_is_not_a_terminal() {
         let classes = user(&["alacritty-float"]);

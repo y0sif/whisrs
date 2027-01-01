@@ -1407,6 +1407,36 @@ pub struct AsrSidecarConfig {
     pub model: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Additional text parts sent with each transcription request.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_fields: BTreeMap<String, String>,
+}
+
+impl AsrSidecarConfig {
+    /// Extra fields must leave the audio, transcription settings and timing
+    /// negotiation to whisrs, even when a particular request omits them.
+    pub fn validate_extra_field_name(name: &str) -> Result<(), WhisrsError> {
+        let reason = match name {
+            "file"
+            | "model"
+            | "language"
+            | "hotwords"
+            | "response_format"
+            | "timestamp_granularities"
+            | "timestamp_granularities[]" => {
+                "is reserved by whisrs. Remove it from the extra fields"
+            }
+            _ if name.trim().is_empty() => "is blank. Give the field a name",
+            _ if name.trim() != name => "has surrounding whitespace. Remove it",
+            _ if name.chars().any(char::is_control) || name.contains(['"', '\\']) => {
+                "is invalid. Remove control characters, double quotes and backslashes"
+            }
+            _ => return Ok(()),
+        };
+        Err(WhisrsError::Config(format!(
+            "[asr-sidecar.extra_fields] field name {name:?} {reason}"
+        )))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2765,7 +2795,7 @@ impl Config {
         warnings.extend(self.deepgram_keyterm_warnings(backend));
         warnings.extend(self.deepgram_paragraphs_warning(backend));
         warnings.extend(self.inert_prompt_warnings(backend));
-        warnings.extend(self.openrouter_prompt_warnings());
+        warnings.extend(self.validate_asr_sidecar()?);
         warnings.extend(self.openai_model_warnings(backend));
         warnings.extend(self.openai_languages_warnings(backend));
 
@@ -3559,8 +3589,7 @@ impl Config {
     /// The vocabulary rides to Deepgram as repeated `keyterm` query params, and
     /// both ways it can fail to arrive are invisible at run time: the backend
     /// logs the drop at `debug!`, which the daemon's default `info` filter
-    /// hides. Say it once at load instead, the same way the GNOME/KDE
-    /// window-tracker gap is reported.
+    /// hides. Warn once at load instead.
     ///
     /// The `backend` gate is load-bearing, not decoration. `whisrs setup`
     /// writes a `[deepgram]` section, and people leave it behind when they
@@ -3762,6 +3791,30 @@ impl Config {
         vec![ConfigWarning { message }]
     }
 
+    fn validate_asr_sidecar(&self) -> Result<Vec<ConfigWarning>, WhisrsError> {
+        let Some(config) = &self.asr_sidecar else {
+            return Ok(Vec::new());
+        };
+        let sidecar = |backend: &str| matches!(backend.trim(), "asr-sidecar" | "asr" | "vibevoice");
+        let recording = cfg!(feature = "recording")
+            && self
+                .recording
+                .as_ref()
+                .and_then(|r| r.backend.as_deref())
+                .is_some_and(sidecar);
+        let dictation = sidecar(&self.general.backend);
+        if !(dictation || recording) {
+            return Ok(Vec::new());
+        }
+        for name in config.extra_fields.keys() {
+            AsrSidecarConfig::validate_extra_field_name(name)?;
+        }
+        if crate::config::catalog::is_openrouter(&config.url) {
+            return Ok(self.openrouter_prompt_warnings(dictation));
+        }
+        Ok(Vec::new())
+    }
+
     /// Load-time warning that OpenRouter drops `[general] prompt` and
     /// `[general] vocabulary`. The asr-sidecar backend sends them (as
     /// `hotwords`), and OpenRouter takes the field and ignores it on every one
@@ -3772,22 +3825,7 @@ impl Config {
     /// both, recordings only the vocabulary (`recording_transcription_config`
     /// sends no prompt). Blank is absent, as in
     /// [`Config::inert_prompt_warnings`].
-    fn openrouter_prompt_warnings(&self) -> Vec<ConfigWarning> {
-        let sidecar = |backend: &str| matches!(backend.trim(), "asr-sidecar" | "asr" | "vibevoice");
-        let recording = cfg!(feature = "recording")
-            && self
-                .recording
-                .as_ref()
-                .and_then(|r| r.backend.as_deref())
-                .is_some_and(sidecar);
-        let dictation = sidecar(&self.general.backend);
-        let on_openrouter = self
-            .asr_sidecar
-            .as_ref()
-            .is_some_and(|a| crate::config::catalog::is_openrouter(&a.url));
-        if !on_openrouter || !(dictation || recording) {
-            return Vec::new();
-        }
+    fn openrouter_prompt_warnings(&self, dictation: bool) -> Vec<ConfigWarning> {
         let has_prompt = dictation
             && self
                 .general
@@ -6001,6 +6039,46 @@ mod tests {
         assert!(matching(&config, "is skipped").is_empty());
     }
 
+    #[test]
+    fn only_an_active_sidecar_rejects_bad_extra_field_names() {
+        let mut config: Config = toml::from_str(
+            "[general]\nbackend = 'asr'\n[groq]\napi_key = 'k'\n\
+             [asr-sidecar.extra_fields]\n'options.語 []' = 'raw value'\n",
+        )
+        .unwrap();
+        config.validate().expect("a provider's own field");
+        for name in [
+            "",
+            " ",
+            " field",
+            "field ",
+            "bad\nname",
+            "bad\0name",
+            "bad\"name",
+            "bad\\name",
+            "file",
+            "model",
+            "language",
+            "hotwords",
+            "response_format",
+            "timestamp_granularities",
+            "timestamp_granularities[]",
+        ] {
+            config.asr_sidecar.as_mut().expect(name).extra_fields =
+                BTreeMap::from([(name.into(), "value".into())]);
+            let err = config.validate_to_write().expect_err(name).to_string();
+            assert!(err.contains(&format!("{name:?}")), "{name:?}: {err}");
+        }
+
+        config.general.backend = "groq".into();
+        config.validate().expect("unused sidecar");
+        config.recording = Some(RecordingConfig {
+            backend: Some("vibevoice".into()),
+            ..Default::default()
+        });
+        assert_eq!(config.validate().is_err(), cfg!(feature = "recording"));
+    }
+
     /// The OpenRouter warnings `validate` gives `toml`.
     fn openrouter_warnings(toml: &str) -> Vec<String> {
         let config: Config = toml::from_str(toml).unwrap();
@@ -6345,6 +6423,7 @@ mod tests {
                 url: "http://127.0.0.1:8765/transcribe".into(),
                 model: default_asr_sidecar_model(),
                 api_key: None,
+                extra_fields: Default::default(),
             });
             assert!(recording_warnings(&config)
                 .iter()

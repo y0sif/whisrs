@@ -33,9 +33,8 @@
 //!
 //! # Example (pause or stop between keys)
 //!
-//! [`KeyInjector::type_text`] asks a gate before every key, with the byte
-//! offset of the next character. The gate may block (to wait for something)
-//! and can stop the typing; the result says where it stopped.
+//! [`KeyInjector::type_text`] asks a gate before each typed character or
+//! paste with its starting byte offset. The gate can pause or stop typing.
 //!
 //! ```no_run
 //! use std::ops::ControlFlow;
@@ -140,17 +139,15 @@ pub struct KeyMapping {
 /// The semantics mirror [`Keyboard`]'s inherent methods, except that
 /// [`type_text`](Self::type_text) takes a gate.
 pub trait KeyInjector: Send {
-    /// Type `text` by injecting the corresponding keystrokes, asking `gate`
-    /// before each one.
+    /// Type `text`, asking `gate` before each typed character or paste.
     ///
     /// `gate` gets the byte offset in `text` of the next character to send.
-    /// It is asked before every key tap, and once before each clipboard
-    /// paste of a run of characters the keymap lacks (with the offset of the
-    /// run's first character). A character typed as two taps (a dead key and
-    /// its base letter) is asked about once and never split. A character the
-    /// backend cannot type at all is skipped without asking.
+    /// A dead key and its base letter count as one character. A clipboard
+    /// paste is gated once at its first character, including when it spans
+    /// several runs. A character the backend cannot type at all is skipped
+    /// without asking.
     ///
-    /// [`ControlFlow::Continue`] sends the character. [`ControlFlow::Break`]
+    /// [`ControlFlow::Continue`] sends the character or paste. [`ControlFlow::Break`]
     /// stops before it: what was already sent is flushed, and the result is
     /// [`Typed::StoppedAt`] that offset. The gate may block, for example
     /// until the user lets go of a modifier key. Pass

@@ -125,19 +125,18 @@ Run `whisrs restart` after setup. If drafts are unavailable at the start, whisrs
 
 In a recognized terminal, whisrs prevents line breaks from running commands and uses terminal shortcuts.
 
-- command mode clears the prompt line with Ctrl+A then Ctrl+K before typing (wrong inside a
-  TUI, and GNU screen takes Ctrl+A as its prefix);
-- a multi-line LLM reply is refused and kept in `whisrs log` (see
-  [What happens to the LLM's reply](#what-happens-to-the-llms-reply)), and a dictation's
-  line breaks become spaces;
-- the selection copy falls back to Ctrl+Shift+C after the primary selection (stock xterm and
-  urxvt bind none, so there it copies nothing), and a paste sends Ctrl+Shift+V: `paste = true`,
-  and typing's paste of a character the keyboard layout lacks (Ctrl+V if Ctrl+Shift switches
-  your layout, so the terminal misses that character).
+- Command mode clears the prompt with Ctrl+A then Ctrl+K. Avoid it in a TUI or GNU Screen, which uses Ctrl+A as its prefix.
+- Dictated line breaks become spaces. whisrs refuses multi-line LLM replies. With history on, recover them with [`whisrs log`](#what-happens-to-the-llms-reply).
+- If the primary selection is empty, whisrs tries Ctrl+Shift+C (unbound in stock xterm and urxvt).
+- With `paste = true`, whisrs sends Ctrl+Shift+V. It uses the same shortcut for characters missing
+  from your layout unless Ctrl+Shift switches layouts. Then it sends Ctrl+V, which terminals can miss.
 
-With `clipboard_only = true`, only the copy shortcut applies. Hyprland, Niri, Sway, Umbriel and X11
-support focus restoration and terminal detection. On GNOME and KDE, whisrs treats every window
-as an ordinary app and types into the window focused at delivery.
+With `clipboard_only = true`, only the copy shortcut applies. If whisrs can't read the window class,
+as on [GNOME Wayland](../README.md#supported-environments), it leaves line breaks intact even in terminals.
+
+On KDE Plasma 6 (Wayland), dictation and named LLM commands ask KWin to refocus the original window
+by ID before typing begins. Command mode uses the current window. A temporary script reads the active
+window's ID and class on demand, skips titles and leaves settings unchanged. No plugin is needed.
 
 For dictation on Ratspace 0.5, keep `ratspace` on the daemon's PATH. If you switch tabs or splits,
 the original built-in terminal pane receives the text without taking focus back. Graphical apps
@@ -147,7 +146,7 @@ regain focus before delivery. If whisrs loses track of the target, it stops send
 `kitty-dropdown`. In other apps Ctrl+A, Ctrl+K can empty the field and Ctrl+Shift+C can open DevTools.
 Read the class with `hyprctl activewindow`, `niri msg focused-window`, `swaymsg -t get_tree` (`app_id`
 or `window_properties.class`), `umbriel focused-window` (`app_id`) or `xprop WM_CLASS` (second string).
-`RUST_LOG=debug whisrsd` logs the match in `is_terminal_class(...)`.
+`RUST_LOG=debug whisrsd` logs the class and match in `is_terminal_class(...)`, including on KDE.
 
 ## LLM commands
 
@@ -253,7 +252,7 @@ The `asr-sidecar` backend posts to any server that speaks OpenAI's
 `/v1/audio/transcriptions`, on your machine or hosted: LiteLLM, Speaches, or one you wrote.
 What it sends is in the [sidecar contract](../contrib/asr-sidecars/README.md), beside local
 recipes for Nemotron, Parakeet, Moonshine and VibeVoice. `api_key` is sent as a bearer
-token, for a gateway that needs one.
+token, for a gateway that needs one. See [provider options](../contrib/asr-sidecars/README.md#provider-options).
 
 ### OpenRouter
 
@@ -272,7 +271,7 @@ api_key = "sk-or-..."   # or leave it out and set WHISRS_ASR_SIDECAR_API_KEY
 
 | `model` | Note |
 |---|---|
-| `microsoft/mai-transcribe-2` | 60 languages |
+| `microsoft/mai-transcribe-2`, `microsoft/mai-transcribe-2.5` | [Provider options](../contrib/asr-sidecars/README.md#provider-options) |
 | `elevenlabs/scribe-v2` | |
 | `mistralai/voxtral-mini-transcribe-3-0` | compact |
 | `nvidia/nemotron-3.5-transcribe` | open-weight |

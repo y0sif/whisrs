@@ -379,9 +379,8 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The sections a profile does not set from here: the replacements, a map
-/// of their own. `e` sets them in the profile's file.
-const BASE_SECTIONS: [&str; 1] = ["Replacements"];
+/// The sections a profile does not set from here. `e` sets them in the profile's file.
+const BASE_SECTIONS: [&str; 2] = ["Replacements", "ASR sidecar fields"];
 
 /// The key a profile does not set from here: the TUI writes the vocabulary
 /// to `vocabulary.txt`, which every profile shares. `e` sets a profile's
@@ -811,6 +810,8 @@ enum Purpose {
     /// The key of the open hotkey dialog.
     HotkeyKey,
 }
+
+const SIDECAR_FIELDS: &str = "asr-sidecar.extra_fields";
 
 /// An open hotkey dialog, and the row it sets.
 struct Hotkeying {
@@ -1594,11 +1595,7 @@ impl ConfigScreen {
             (View::Section { .. }, Body::Map(_), Action::Add) => self.type_into(Target::NewKey),
             (View::Section { .. }, Body::Map(map), Action::Enter | Action::Right) => {
                 if let Some(Item::Pair(key)) = item {
-                    let value = self.map(map.path).remove(&key).unwrap_or_default();
-                    self.editing = Some(Editing {
-                        target: Target::PairValue { key },
-                        input: Input::new(&value, false),
-                    });
+                    self.type_pair(map.path, key);
                 }
             }
             (View::Section { .. }, Body::Map(map), Action::Delete) => {
@@ -2301,6 +2298,56 @@ impl ConfigScreen {
             .then(|| format!("{title} is edited on base: e sets it in {}", edit.label()))
     }
 
+    /// The focused sidecar field. Inline input, even for a new key, takes
+    /// precedence over the value already in the form.
+    pub fn sidecar_field(&self) -> Option<(String, String)> {
+        if self.profile.is_some()
+            || self.focus != Focus::Detail
+            || self.current_path() != SIDECAR_FIELDS
+        {
+            return None;
+        }
+        match (self.mode(), &self.editing) {
+            (
+                Mode::Text,
+                Some(Editing {
+                    target: Target::PairValue { key },
+                    input,
+                }),
+            ) => Some((key.clone(), input.text())),
+            (Mode::Browse, None) => {
+                // Map rows follow the ordered keys, including when filtering sections.
+                let fields = &self.form.config().asr_sidecar.as_ref()?.extra_fields;
+                let (key, value) = fields.iter().nth(self.view().cursor())?;
+                Some((key.clone(), value.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// A value kept in the external editor is still an unsaved form edit.
+    pub fn sidecar_edited(&mut self, key: String, value: String) -> Outcome {
+        self.editing = None;
+        self.set_pair(SIDECAR_FIELDS, &key, value)
+    }
+
+    fn type_pair(&mut self, path: &str, key: String) {
+        let value = self.map(path).remove(&key).unwrap_or_default();
+        self.editing = Some(Editing {
+            target: Target::PairValue { key },
+            input: Input::new(&value, false),
+        });
+    }
+
+    fn set_pair(&mut self, path: &str, key: &str, value: String) -> Outcome {
+        let mut pairs = self.map(path);
+        pairs.insert(key.to_string(), value);
+        let at = pairs.keys().position(|k| k == key).unwrap_or(0);
+        let outcome = self.set_map(path, pairs);
+        self.view_mut().set_cursor(at);
+        outcome
+    }
+
     fn set_map(&mut self, path: &str, pairs: BTreeMap<String, String>) -> Outcome {
         let value = (!pairs.is_empty()).then(|| {
             Value::Table(
@@ -2414,6 +2461,14 @@ impl ConfigScreen {
                 let Body::Map(map) = self.current().body else {
                     return Outcome::default();
                 };
+                if map.path == SIDECAR_FIELDS {
+                    if let Err(why) =
+                        whisrs::config::AsrSidecarConfig::validate_extra_field_name(trimmed)
+                    {
+                        self.editing = Some(editing);
+                        return Outcome::say(Tone::Error, why.to_string());
+                    }
+                }
                 if trimmed.is_empty() {
                     return Outcome::default();
                 }
@@ -2424,24 +2479,19 @@ impl ConfigScreen {
                         format!("{trimmed} is there already: enter on it edits it"),
                     );
                 }
-                self.editing = Some(Editing {
-                    target: Target::PairValue {
-                        key: trimmed.to_string(),
-                    },
-                    input: Input::new("", false),
-                });
+                self.type_pair(map.path, trimmed.to_string());
                 Outcome::default()
             }
             Target::PairValue { key } => {
                 let Body::Map(map) = self.current().body else {
                     return Outcome::default();
                 };
-                let mut pairs = self.map(map.path);
-                pairs.insert(key.clone(), trimmed.to_string());
-                let at = pairs.keys().position(|k| k == key).unwrap_or(0);
-                let outcome = self.set_map(map.path, pairs);
-                self.view_mut().set_cursor(at);
-                outcome
+                let value = if map.path == SIDECAR_FIELDS {
+                    text
+                } else {
+                    trimmed.to_string()
+                };
+                self.set_pair(map.path, key, value)
             }
             Target::EntryName => {
                 let Some(entries) = self.entries() else {
@@ -4017,8 +4067,37 @@ pub fn draw_rows(
             );
         }
     }
+    // Keep the list and its help intact. The preview takes only spare lines,
+    // with a blank line and heading before the JSON.
+    let mut end = top + height as u16;
+    let available = room.saturating_sub(height + reserved + 2);
+    if available >= 3 && text_width > 0 {
+        if let Some(json) = screen
+            .sidecar_field()
+            .and_then(|(_, text)| crate::tui::field_value::pretty(&text))
+        {
+            text_at(
+                f,
+                end + 1,
+                vec![fit("JSON preview", text_width, ui.glyphs.ellipsis)],
+                Tone::Accent,
+            );
+            let mut lines = json.lines();
+            let mut preview: Vec<_> = lines
+                .by_ref()
+                .take(available)
+                .map(|line| fit(line, text_width, ui.glyphs.ellipsis))
+                .collect();
+            if lines.next().is_some() {
+                preview[available - 1] = ui.glyphs.ellipsis.to_string();
+            }
+            let count = preview.len() as u16;
+            text_at(f, end + 2, preview, Tone::Plain);
+            end += 2 + count;
+        }
+    }
     if !help_lines.is_empty() {
-        text_at(f, top + height as u16 + 1, help_lines, Tone::Muted);
+        text_at(f, end + 1, help_lines, Tone::Muted);
     }
 }
 
@@ -4042,7 +4121,7 @@ pub fn draw_open_footer(screen: &ConfigScreen, f: &mut Frame, rect: Rect, ui: &U
 fn footer(screen: &ConfigScreen, f: &mut Frame, rect: Rect, ui: &Ui) {
     let hints = |pairs: &[(String, String)]| -> Vec<(String, String)> { pairs.to_vec() };
     let pair = |key: &str, what: &str| (key.to_string(), what.to_string());
-    let owned: Vec<(String, String)> = if let Some(picking) = &screen.picker {
+    let mut owned: Vec<(String, String)> = if let Some(picking) = &screen.picker {
         let mut keys = vec![
             // In the order they are dropped from the end when narrow; ?
             // lists them all.
@@ -4154,6 +4233,9 @@ fn footer(screen: &ConfigScreen, f: &mut Frame, rect: Rect, ui: &Ui) {
             }
         }
     };
+    if screen.sidecar_field().is_some() {
+        owned.insert(0, pair("ctrl+e", "$EDITOR"));
+    }
     let refs: Vec<(&str, &str)> = owned
         .iter()
         .map(|(key, what)| (key.as_str(), what.as_str()))
@@ -4332,6 +4414,59 @@ mod tests {
         press(&mut fixture.app, "d");
         assert!(config(&fixture).replacements.is_empty());
         assert!(!fixture.app.config.form.is_dirty());
+    }
+
+    #[test]
+    fn sidecar_fields_save_and_can_be_removed() {
+        use crate::tui::app::Msg;
+        let edit = |app: &mut App| chord(app, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        let mut fixture = app("[general]\nbackend = 'asr-sidecar'\n[asr-sidecar]\n");
+        let paths = paths(fixture.dir.path());
+        let value = r#" {"options":{"values":["one","two"]}} "#;
+        open(&mut fixture, "ASR sidecar fields");
+        press(&mut fixture.app, "amodel\n");
+        assert_eq!(mode(&fixture), Mode::Text);
+        assert!(status(&fixture).text.contains("reserved"));
+        assert_eq!(edit(&mut fixture.app), None);
+        chord(&mut fixture.app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        type_text(&mut fixture.app, "provider");
+        press(&mut fixture.app, "\n");
+        type_text(&mut fixture.app, value);
+        let draft = Effect::EditValue("provider".into(), value.into());
+        assert_eq!(edit(&mut fixture.app), Some(draft.clone()));
+        fixture.app.update(Msg::EditorFailed("no editor".into()));
+        assert!(drawn(&fixture)
+            .iter()
+            .any(|row| row.contains("ctrl+e $EDITOR")));
+        press(&mut fixture.app, "\n");
+        let rows = drawn(&fixture);
+        assert!(rows.iter().any(|row| row.contains("ctrl+e $EDITOR")));
+        assert!(rows.iter().any(|row| row.contains("JSON preview")));
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("\"two\"") && !row.contains("provider")));
+        assert_eq!(edit(&mut fixture.app), Some(draft));
+
+        let saved = save(&fixture.app.config, &paths, false).expect("save fields");
+        let sidecar = saved.loaded.form.config().asr_sidecar.as_ref().unwrap();
+        assert_eq!(sidecar.extra_fields["provider"], value);
+        fixture.app.update(Msg::Saved(Ok(saved)));
+
+        open(&mut fixture, "ASR sidecar fields");
+        press(&mut fixture.app, "\n");
+        fixture
+            .app
+            .update(Msg::FieldEdited("provider".into(), "new".into()));
+        assert_eq!(mode(&fixture), Mode::Browse);
+        assert!(fixture.app.config.form.is_dirty());
+        assert_eq!(
+            edit(&mut fixture.app),
+            Some(Effect::EditValue("provider".into(), "new".into()))
+        );
+        press(&mut fixture.app, "d");
+        let saved = save(&fixture.app.config, &paths, false).expect("save removal");
+        let sidecar = saved.loaded.form.config().asr_sidecar.as_ref().unwrap();
+        assert!(sidecar.extra_fields.is_empty());
     }
 
     #[test]
@@ -6122,8 +6257,8 @@ mod profile_tests {
         assert_eq!(tag_of(on(&fixture), "hotkeys.toggle"), Some(base_only()));
     }
 
-    /// Base-only rows, the vocabulary list and the Replacements section
-    /// refuse every edit, saying why; nothing is edited.
+    /// Base-only rows, the vocabulary list, Replacements and ASR sidecar
+    /// fields refuse every edit, saying why; nothing is edited.
     #[test]
     fn base_only_rows_refuse_edits() {
         let mut fixture = profile_mode("offline", None);
@@ -6166,12 +6301,14 @@ mod profile_tests {
             assert_eq!(said(&fixture).text, vocabulary, "{key:?}");
         }
         press(&mut fixture.app, "\x1b");
-        section(&mut fixture, "Replacements");
-        press(&mut fixture.app, "a");
-        assert_eq!(
-            said(&fixture).text,
-            "Replacements is edited on base: e sets it in profiles/offline.toml"
-        );
+        for title in ["Replacements", "ASR sidecar fields"] {
+            section(&mut fixture, title);
+            press(&mut fixture.app, "a");
+            assert_eq!(
+                said(&fixture).text,
+                format!("{title} is edited on base: e sets it in profiles/offline.toml")
+            );
+        }
         for title in ["Agents", "Profile services"] {
             section(&mut fixture, title);
             press(&mut fixture.app, "a");
