@@ -108,7 +108,9 @@ chmod 600 ~/.config/whisrs/config.toml
 
 ## Text goes to the wrong window
 
-On GNOME and KDE whisrs cannot focus the window you started in again ([Terminal detection](configuration.md#terminal-detection) says why), so keep the target window focused until the text appears.
+On GNOME Wayland, keep the target window focused until the text appears.
+On [KDE Plasma 6 (Wayland)](configuration.md#terminal-detection), text goes to the active window
+if KWin can't restore focus. Check that `whisrsd` can write to `$XDG_RUNTIME_DIR` and reach KWin on the D-Bus session bus.
 
 ## An app drops characters while whisrs types
 

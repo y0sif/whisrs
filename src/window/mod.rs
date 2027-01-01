@@ -4,6 +4,7 @@
 
 pub mod dbus;
 pub mod hyprland;
+mod kwin;
 pub mod niri;
 pub mod sway;
 pub mod umbriel;
@@ -22,15 +23,8 @@ pub trait WindowTracker: Send + Sync {
     /// Get the window class of the currently focused window (e.g. "Alacritty", "firefox").
     /// Returns `None` if the compositor does not support this query.
     ///
-    /// Implemented on Hyprland, Niri, Sway, Umbriel and X11. Returns `None` on KDE and
-    /// GNOME (`DbusTracker`), neither of which exposes an unprivileged query
-    /// for the focused window class: GNOME would need a Shell extension (#72),
-    /// KDE the `org_kde_plasma_window_management` Wayland protocol (#127).
-    ///
-    /// Deliberately required, with no default: a defaulted `None` here silently
-    /// disabled terminal detection on four platforms until #71, because every
-    /// new tracker inherited the gap without a compile error. A backend that
-    /// cannot answer has to say so with an explicit `None`.
+    /// Required so each backend has to opt in or explicitly give up terminal
+    /// detection. A default `None` would silently disable the line-break guards.
     fn get_focused_window_class(&self) -> Option<String>;
 }
 
@@ -62,8 +56,9 @@ impl WindowTracker for NoopTracker {
 /// 3. `$SWAYSOCK` → Sway
 /// 4. `$UMBRIEL_SOCKET` → Umbriel
 /// 5. `$XDG_SESSION_TYPE == x11` → X11
-/// 6. `$XDG_CURRENT_DESKTOP` contains gnome or kde → DbusTracker
-/// 7. Fallback → NoopTracker
+/// 6. KDE on Wayland → KWin
+/// 7. GNOME → DbusTracker
+/// 8. Fallback → NoopTracker
 pub fn detect_tracker() -> Box<dyn WindowTracker> {
     if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() {
         info!("detected Hyprland compositor for window tracking");
@@ -85,10 +80,8 @@ pub fn detect_tracker() -> Box<dyn WindowTracker> {
         return Box::new(umbriel::UmbrielTracker);
     }
 
-    if std::env::var("XDG_SESSION_TYPE")
-        .map(|v| v == "x11")
-        .unwrap_or(false)
-    {
+    let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    if session == "x11" {
         info!("detected X11 session for window tracking");
         match x11::X11Tracker::new() {
             Ok(tracker) => return Box::new(tracker),
@@ -98,10 +91,13 @@ pub fn detect_tracker() -> Box<dyn WindowTracker> {
         }
     }
 
-    // Check for GNOME/KDE on Wayland (stub/placeholder).
     if let Ok(desktop) = std::env::var("XDG_CURRENT_DESKTOP") {
-        let desktop_lower = desktop.to_lowercase();
-        if desktop_lower.contains("gnome") || desktop_lower.contains("kde") {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if kwin::is_kde_wayland(&desktop, &session, wayland) {
+            info!("detected KDE Wayland session for window tracking");
+            return Box::new(kwin::KWinTracker);
+        }
+        if desktop.to_lowercase().contains("gnome") {
             info!("detected {desktop} desktop — window tracking is limited; using D-Bus stub");
             return Box::new(dbus::DbusTracker::new(&desktop));
         }

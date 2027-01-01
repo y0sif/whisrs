@@ -772,9 +772,9 @@ set, there is no refusal: whisrs types and pastes nothing, so the reply is
 copied to the clipboard like any other result. Pasting it into a shell yourself
 carries the same caveat about bracketed paste.
 .PP
-Terminal detection needs the focused window's class, which whisrs reads on
-Hyprland, Niri, Sway, Umbriel and X11. GNOME and KDE do not report it, so a
-terminal there is treated as an ordinary target and multi\-line replies are typed.
+Terminal detection needs the focused window's class, available on Hyprland,
+Niri, Sway, Umbriel, KDE Plasma 6 (Wayland) and X11. If the class is
+unavailable, as on GNOME Wayland, the multi\-line guard is off.
 .SH ENVIRONMENT
 .TP
 .B WHISRS_GROQ_API_KEY

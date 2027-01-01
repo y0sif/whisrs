@@ -141,7 +141,7 @@ whisrs runs on every Wayland compositor and on X11. Typing, hotkeys, read-aloud,
 | Hyprland, Niri, Sway, Umbriel | Yes | Yes |
 | Ratspace 0.5 | [Dictation only](docs/configuration.md#terminal-detection) | Yes |
 | X11, any desktop | Yes | Yes |
-| KDE Plasma (Wayland) | No | Yes |
+| KDE Plasma 6 (Wayland) | [Yes, via KWin](docs/configuration.md#terminal-detection) | Yes |
 | GNOME (Wayland) | No | Recording pill through the bundled [Shell extension](docs/configuration.md#gnome-overlay); no agent overlay |
 | Other Wayland compositors | No | Where the compositor has layer-shell |
 
@@ -162,7 +162,7 @@ whisrs is an open-source Linux dictation tool and an alternative to Wispr Flow a
 whisrs works fully offline with the `local-transcribe` and `local-whisper` backends, which run Parakeet, Cohere Transcribe or whisper.cpp models on your machine: no API key, and no audio leaves it. `whisrs setup` downloads the model for you. Read-aloud and LLM commands can run on local servers too.
 
 **Does whisrs work on Wayland and GNOME?**
-whisrs works on every Wayland compositor, GNOME and KDE included, and on X11. On GNOME and KDE Wayland sessions everything works except window tracking; GNOME shows the recording pill through the bundled Shell extension and has no agent overlay. See [Supported Environments](#supported-environments).
+whisrs works on every Wayland compositor, including GNOME and KDE Plasma, and on X11. See [Supported Environments](#supported-environments) for window tracking and overlay support.
 
 **Which transcription backend should I pick?**
 Groq, the default backend, is the easiest start: it has a free tier and needs only an API key. For text typed while you talk, pick `deepgram-streaming` or `openai-realtime`; for many hosted models behind one key, OpenRouter; for no cloud at all, `local-transcribe` or `local-whisper`. See [Transcription Backends](#transcription-backends).

@@ -451,20 +451,8 @@ async fn command_mode_background_inner(
     // Send to LLM.
     let raw = llm::rewrite_text(&cmd_ctx.llm_config, &cmd_ctx.selected_text, &instruction).await?;
 
-    // Resolve the target before deciding what to do with the reply: the
-    // multi-line refusal below is conditional on it, and so is the paste combo
-    // further down.
-    //
-    // `is_terminal` can only ever be true where
-    // `WindowTracker::get_focused_window_class()` is implemented, which is
-    // Hyprland, Niri, Sway, Umbriel and X11. It returns `None` on KWin and GNOME
-    // (`src/window/dbus.rs`: GNOME would need a Shell extension, KWin the
-    // `org_kde_plasma_window_management` Wayland protocol), so it stays
-    // false there and terminals fall back to plain injection at the
-    // cursor (and to plain Ctrl+V on the paste branch). The practical
-    // consequence for the gate is that on those two desktops a multi-line reply
-    // is typed into a terminal rather than refused, the same exposure the
-    // line-clear already has.
+    // The multi-line guard, line clear and paste shortcut must all use
+    // the same target. An unknown class gets ordinary text input.
     let is_terminal = context
         .window_tracker
         .get_focused_window_class()
@@ -999,12 +987,7 @@ async fn llm_command_background_inner(
         }
     }
 
-    // Resolved unconditionally, not just on the paste branch: the multi-line
-    // gate needs it too. Same caveat as command mode: `get_focused_window_class()`
-    // returns `None` on GNOME (would need a Shell extension) and on KWin
-    // (would need the `org_kde_plasma_window_management` Wayland protocol),
-    // so this stays false there and a terminal is treated as an
-    // ordinary target.
+    // The multi-line guard needs the terminal check even when paste is off.
     let is_terminal = context
         .window_tracker
         .get_focused_window_class()
