@@ -1,4 +1,4 @@
-//! GNOME input-source switching for uinput typing.
+//! GNOME input-source and KDE keyboard-layout switching for uinput typing.
 //!
 //! A uinput key is read through the compositor's active layout, so with GNOME
 //! sources `us,ru` and Russian active, the US-group key for `,` types `б`. When the
@@ -6,7 +6,7 @@
 //! [`LayoutSession`] types with one group-restricted [`XkbKeymap`] per GNOME source:
 //!
 //! 1. One `gdbus` `Snapshot` call reads the sources, their XKB rules and the active
-//!    one. Nothing is spawned outside a GNOME Wayland session ([`probe`]).
+//!    one. Nothing is spawned outside a GNOME or KDE Wayland session ([`prepare`]).
 //! 2. The text is split into runs: the current source keeps a character its map has,
 //!    else the first source that has it takes over. A character no source has stays
 //!    in the current run and is pasted.
@@ -26,6 +26,10 @@
 //!
 //! The bridge replies with JSON as an array of bytes, which avoids GVariant string
 //! escaping (source IDs and XKB options can contain quotes).
+//!
+//! KDE Plasma on Wayland lists and switches layouts via `org.kde.keyboard`.
+//! Use the model, variants and enabled options from `kxkbrc` only when its layouts
+//! match KWin's list. Within each layout run, missing characters share one paste.
 
 use std::ops::{ControlFlow, Range};
 use std::time::Duration;
@@ -112,26 +116,136 @@ impl LayoutControl for GnomeControl {
     }
 }
 
-/// Run `snapshot` only in a GNOME Wayland session: `desktop` is
+/// KWin's layouts, by index into its layout list.
+struct KdeControl;
+
+impl KdeControl {
+    fn call(method: &str, index: Option<&str>) -> Result<String> {
+        let mut command = std::process::Command::new("gdbus");
+        command.args([
+            "call",
+            "--session",
+            "--timeout",
+            "2",
+            "--dest",
+            "org.kde.keyboard",
+            "--object-path",
+            "/Layouts",
+            "--method",
+            &format!("org.kde.KeyboardLayouts.{method}"),
+        ]);
+        command.args(index);
+        let output = command
+            .output()
+            .context("cannot run gdbus layout control")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "KDE layout control: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    }
+}
+
+impl LayoutControl for KdeControl {
+    fn select(&mut self, id: &str) -> Result<()> {
+        let reply = Self::call("setLayout", Some(id))?;
+        anyhow::ensure!(
+            reply.trim() == "(true,)",
+            "KDE did not select the requested layout"
+        );
+        Ok(())
+    }
+}
+
+/// The XKB layout codes in a `getLayoutsList` reply, such as
+/// `([('us', '', 'English (US)'), ('il', '', 'Hebrew')],)`: the first of each
+/// three strings. gdbus quotes a string that has a `'` in it with `"`.
+fn kde_layout_codes(reply: &str) -> Result<Vec<String>> {
+    let mut strings = Vec::new();
+    let mut chars = reply.chars();
+    while let Some(quote) = chars.find(|c| matches!(c, '\'' | '"')) {
+        let mut string = String::new();
+        loop {
+            match chars.next().context("unterminated string in KDE reply")? {
+                '\\' => string.extend(chars.next()),
+                c if c == quote => break,
+                c => string.push(c),
+            }
+        }
+        strings.push(string);
+    }
+    anyhow::ensure!(
+        !strings.is_empty() && strings.len() % 3 == 0,
+        "unexpected KDE layout reply"
+    );
+    Ok(strings.into_iter().step_by(3).collect())
+}
+
+/// The XKB names KWin compiled its keymap from.
+#[derive(Debug, Default, PartialEq)]
+struct KdeRules {
+    layouts: String,
+    variants: String,
+    model: String,
+    options: String,
+}
+
+/// The `[Layout]` group of `kxkbrc`.
+fn parse_kxkbrc(text: &str, default_options: &str) -> KdeRules {
+    let mut rules = KdeRules::default();
+    let mut in_layout = false;
+    let mut reset_options = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_layout = line == "[Layout]";
+        } else if let Some((key, value)) = line.split_once('=').filter(|_| in_layout) {
+            let field = match key.trim() {
+                "LayoutList" => &mut rules.layouts,
+                "VariantList" => &mut rules.variants,
+                "Model" => &mut rules.model,
+                "Options" => &mut rules.options,
+                "ResetOldOptions" => {
+                    reset_options = !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "false" | "no" | "off" | "0"
+                    );
+                    continue;
+                }
+                _ => continue,
+            };
+            *field = value.trim().to_owned();
+        }
+    }
+    // KWin uses the environment unless the user enabled custom options.
+    if !reset_options {
+        default_options.clone_into(&mut rules.options);
+    }
+    rules
+}
+
+fn read_kxkbrc() -> Result<KdeRules> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(std::path::Path::new(&std::env::var_os("HOME")?).join(".config")))
+        .context("no config folder")?;
+    let text = std::fs::read_to_string(config.join("kxkbrc")).context("cannot read kxkbrc")?;
+    let defaults = std::env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default();
+    Ok(parse_kxkbrc(&text, &defaults))
+}
+
+/// Whether this is a Wayland session of `name`: `desktop` is
 /// `XDG_CURRENT_DESKTOP` (a `:`-separated list), `wayland` whether
 /// `WAYLAND_DISPLAY` is set.
-fn probe(
-    desktop: Option<&str>,
-    wayland: bool,
-    snapshot: impl FnOnce() -> Result<Value>,
-) -> Result<Value> {
-    anyhow::ensure!(
-        desktop.is_some_and(|value| value
-            .split(':')
-            .any(|part| part.eq_ignore_ascii_case("GNOME"))),
-        "not a GNOME session"
-    );
-    anyhow::ensure!(wayland, "not Wayland");
-    snapshot()
+fn is_session(name: &str, desktop: Option<&str>, wayland: bool) -> bool {
+    wayland
+        && desktop.is_some_and(|value| value.split(':').any(|part| part.eq_ignore_ascii_case(name)))
 }
 
 pub(crate) struct LayoutSession<C> {
     control: C,
+    pub(crate) join_pastes: bool,
     original: usize,
     maps: Vec<XkbKeymap>,
     ids: Vec<String>,
@@ -139,11 +253,7 @@ pub(crate) struct LayoutSession<C> {
 
 impl LayoutSession<GnomeControl> {
     fn connect() -> Result<Self> {
-        let state = probe(
-            std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
-            std::env::var_os("WAYLAND_DISPLAY").is_some(),
-            || GnomeControl::call("Snapshot", None),
-        )?;
+        let state = GnomeControl::call("Snapshot", None)?;
         let sources = state["sources"]
             .as_array()
             .context("missing GNOME sources")?;
@@ -171,6 +281,7 @@ impl LayoutSession<GnomeControl> {
             control: GnomeControl {
                 sources: state["sources"].clone(),
             },
+            join_pastes: false,
             original,
             maps,
             ids,
@@ -178,10 +289,79 @@ impl LayoutSession<GnomeControl> {
     }
 }
 
-/// The session for one typing call, or `None` when GNOME layout control is
-/// unavailable and the caller types the legacy way.
-pub(crate) fn prepare() -> Option<LayoutSession<impl LayoutControl>> {
-    LayoutSession::connect()
+impl LayoutSession<KdeControl> {
+    fn connect() -> Result<Self> {
+        let codes = kde_layout_codes(&KdeControl::call("getLayoutsList", None)?)?;
+        let reply = KdeControl::call("getLayout", None)?;
+        let active = reply
+            .trim()
+            .strip_prefix("(uint32 ")
+            .and_then(|s| s.strip_suffix(",)"))
+            .and_then(|s| s.parse().ok())
+            .context("unexpected KDE active layout")?;
+        Self::new(&codes, active, &read_kxkbrc()?)
+    }
+
+    /// `codes` and the index `active` come from KWin, `rules` from `kxkbrc`.
+    fn new(codes: &[String], active: usize, rules: &KdeRules) -> Result<Self> {
+        anyhow::ensure!(
+            rules.layouts.split(',').eq(codes.iter()),
+            "kxkbrc does not list the layouts KWin has"
+        );
+        anyhow::ensure!(active < codes.len(), "unknown active KDE layout");
+        let maps = (0..codes.len())
+            .map(|group| {
+                XkbKeymap::for_group(
+                    &rules.layouts,
+                    &rules.variants,
+                    &rules.model,
+                    &rules.options,
+                    group as u32,
+                )
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            control: KdeControl,
+            join_pastes: true,
+            original: active,
+            maps,
+            ids: (0..codes.len()).map(|index| index.to_string()).collect(),
+        })
+    }
+}
+
+impl<C: LayoutControl + 'static> LayoutSession<C> {
+    fn boxed(self) -> LayoutSession<Box<dyn LayoutControl>> {
+        LayoutSession {
+            control: Box::new(self.control),
+            join_pastes: self.join_pastes,
+            original: self.original,
+            maps: self.maps,
+            ids: self.ids,
+        }
+    }
+}
+
+impl LayoutControl for Box<dyn LayoutControl> {
+    fn select(&mut self, id: &str) -> Result<()> {
+        (**self).select(id)
+    }
+}
+
+/// The session for one typing call, or `None` when the desktop has no layout
+/// control and the caller types the legacy way. Nothing is spawned outside a
+/// GNOME or KDE Wayland session.
+pub(crate) fn prepare() -> Option<LayoutSession<Box<dyn LayoutControl>>> {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let session = if is_session("GNOME", desktop.as_deref(), wayland) {
+        LayoutSession::<GnomeControl>::connect().map(LayoutSession::boxed)
+    } else if is_session("KDE", desktop.as_deref(), wayland) {
+        LayoutSession::<KdeControl>::connect().map(LayoutSession::boxed)
+    } else {
+        return None;
+    };
+    session
         .map_err(|_error| {
             #[cfg(feature = "logging")]
             log::debug!("layout control unavailable, using legacy input: {_error:#}");
@@ -331,21 +511,90 @@ mod tests {
     }
 
     #[test]
-    fn only_a_gnome_wayland_session_is_probed() {
-        for (desktop, wayland, probed) in [
-            (Some("GNOME"), true, true),
-            (Some("ubuntu:GNOME"), true, true),
-            (Some("KDE"), true, false),
-            (Some("Hyprland"), true, false),
-            (None, true, false),
-            (Some("GNOME"), false, false),
+    fn only_a_gnome_or_kde_wayland_session_has_layout_control() {
+        for (desktop, wayland, gnome, kde) in [
+            (Some("GNOME"), true, true, false),
+            (Some("ubuntu:GNOME"), true, true, false),
+            (Some("KDE"), true, false, true),
+            (Some("Hyprland"), true, false, false),
+            (None, true, false, false),
+            (Some("GNOME"), false, false, false),
+            (Some("KDE"), false, false, false),
         ] {
-            let mut called = false;
-            let _ = probe(desktop, wayland, || {
-                called = true;
-                anyhow::bail!("no session bus")
-            });
-            assert_eq!(called, probed, "{desktop:?}, wayland {wayland}");
+            let row = format!("{desktop:?}, wayland {wayland}");
+            assert_eq!(is_session("GNOME", desktop, wayland), gnome, "{row}");
+            assert_eq!(is_session("KDE", desktop, wayland), kde, "{row}");
+        }
+    }
+
+    #[test]
+    fn kde_replies_give_the_layout_codes() {
+        for (reply, codes) in [
+            (
+                "([('us', '', 'English (US)'), ('il', '', 'Hebrew')],)\n",
+                Some(vec!["us", "il"]),
+            ),
+            // A `'` in a name changes the quotes, a `"` too is escaped.
+            (
+                r#"([('us', 'a', "it's"), ('ru', "'b", 'x'), ('de', '', 'a\'b"c')],)"#,
+                Some(vec!["us", "ru", "de"]),
+            ),
+            ("(@a(sss) [],)", None),
+            ("([('us', '')],)", None),
+            ("([('us', '', 'Engl", None),
+        ] {
+            assert_eq!(
+                kde_layout_codes(reply).ok(),
+                codes.map(|codes| codes.into_iter().map(str::to_owned).collect()),
+                "{reply}"
+            );
+        }
+    }
+
+    /// The variants come from `kxkbrc`, and only while it lists KWin's layouts.
+    #[test]
+    fn a_kde_session_needs_a_kxkbrc_that_matches_kwin() {
+        let rules = parse_kxkbrc(
+            "[Other]\nLayoutList=fr\n[Layout]\nLayoutList=us,ru\nVariantList=,phonetic\n\
+             Model=pc105\nOptions=grp:alt_shift_toggle\nResetOldOptions=true\nUse=true\n",
+            "",
+        );
+        assert_eq!(
+            rules,
+            KdeRules {
+                layouts: "us,ru".into(),
+                variants: ",phonetic".into(),
+                model: "pc105".into(),
+                options: "grp:alt_shift_toggle".into(),
+            }
+        );
+        let codes = |list: &str| list.split(',').map(str::to_owned).collect::<Vec<_>>();
+        let session = LayoutSession::<KdeControl>::new(&codes("us,ru"), 1, &rules).unwrap();
+        assert_eq!((session.original, session.ids.join(" ")), (1, "0 1".into()));
+        // Phonetic Russian has `а` on the key of `a`.
+        let key = |map: &XkbKeymap, ch| map.lookup(ch).unwrap().main.keycode;
+        assert_eq!(key(&session.maps[1], 'а'), key(&session.maps[0], 'a'));
+        for (settings, defaults, expected) in [
+            ("Options=lv3:ralt_switch,misc:typo", "", ""),
+            (
+                "Options=lv3:ralt_switch,misc:typo\nResetOldOptions=false",
+                "compose:ralt",
+                "compose:ralt",
+            ),
+            ("ResetOldOptions=true\nOptions=", "compose:ralt", ""),
+        ] {
+            let text = format!("[Layout]\n{settings}");
+            assert_eq!(
+                parse_kxkbrc(&text, defaults).options,
+                expected,
+                "{settings}"
+            );
+        }
+        for (list, active) in [("us", 0), ("us,ru,de", 0), ("ru,us", 0), ("us,ru", 2)] {
+            assert!(
+                LayoutSession::<KdeControl>::new(&codes(list), active, &rules).is_err(),
+                "{list}, layout {active} active"
+            );
         }
     }
 
@@ -384,6 +633,7 @@ mod tests {
         (
             LayoutSession {
                 control: Mock(state.clone()),
+                join_pastes: false,
                 original,
                 maps,
                 ids,

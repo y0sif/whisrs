@@ -186,9 +186,11 @@ The daemon log (`journalctl --user -u whisrs`) says more. At startup, a `config:
 
 ## Garbled output / wrong characters on non-US layouts
 
-The uinput backend types each character with the key that makes it in your XKB layout, so it needs to know that layout. whisrs takes it from Hyprland's keyboard, else `setxkbmap -query` (an X11 session), else `localectl status` (systemd). Only when none of those gives one does it read the `XKB_DEFAULT_LAYOUT` and `XKB_DEFAULT_VARIANT` variables, and with none at all it types as US/QWERTY, which garbles a non-US layout (e.g. `"this"` typed as `"èCDU"` on `fr(bepo)`). The Wayland virtual keyboard, which `[input] backend = "auto"` picks when the compositor has it, and `[input] paste = true` do not depend on the layout.
+uinput can type the wrong characters if whisrs and the focused window use different layouts. For dictation and command mode, try `[input] paste = true` to paste the text in one go. The Wayland virtual keyboard, which `[input] backend = "auto"` prefers when available, works independently of your layout. On X11, `[input] backend = "xtest"` follows layout changes and `xtest_spare_keycodes = true` lets it type missing characters without the clipboard ([Typing](configuration.md#typing)).
 
-whisrs reads the layout when the daemon starts and does not log it, so run those commands yourself. Fix the first source that answers, then run `whisrs restart`:
+On KDE Plasma (Wayland), add the layouts you need in **System Settings > Keyboard**. If KWin lists them in the same order and `gdbus` (GLib) is available, whisrs switches as needed and restores the window's original layout. It pastes text that none of your layouts can type. On GNOME 50, the [whisrs Shell extension](../contrib/gnome-shell-extension/README.md#several-keyboard-layouts) enables automatic switching.
+
+If switching is unavailable, uinput uses the layout detected at startup. whisrs checks Hyprland, `setxkbmap -query` on X11, `localectl status`, then `XKB_DEFAULT_LAYOUT` and `XKB_DEFAULT_VARIANT`, falling back to US/QWERTY. Fix the first source that answers, then run `whisrs restart`.
 
 1. On Hyprland, set `kb_layout` and `kb_variant` in its `input` section. On X11, `setxkbmap` with your layout.
 2. Elsewhere, make `localectl status` report the right `X11 Layout` and `X11 Variant` (`localectl set-x11-keymap`). It needs no session variables.
@@ -208,8 +210,6 @@ whisrs reads the layout when the daemon starts and does not log it, so run those
    XKB_DEFAULT_LAYOUT="fr"
    XKB_DEFAULT_VARIANT="bepo"
    ```
-
-Typing also garbles when the focused window's active layout is not the one whisrs found, even when detection is right: per-window layouts on KDE (`SwitchMode=WinClass`, and KWin has no Wayland virtual keyboard), or a layout switched since the daemon started. `[input] paste = true` avoids it for dictation and command mode. On X11, `[input] backend = "xtest"` types with the layout active at the moment, and with `xtest_spare_keycodes = true` also types the characters that layout lacks without the clipboard ([Typing](configuration.md#typing)). On GNOME 50 the [whisrs Shell extension](../contrib/gnome-shell-extension/README.md#several-keyboard-layouts) can let whisrs type with whichever of your keyboard layouts each character needs.
 
 ## Hotkey keys are physical positions, not layout characters
 

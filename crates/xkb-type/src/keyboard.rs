@@ -3,9 +3,9 @@
 //! Creates a virtual keyboard device via `/dev/uinput` (or, with the `xtest`
 //! feature, an X server connection) and injects key events using the reverse
 //! XKB keymap to produce the correct characters regardless of the user's
-//! keyboard layout. On GNOME, a keyboard from [`Keyboard::new`] or
+//! keyboard layout. On GNOME and KDE, a keyboard from [`Keyboard::new`] or
 //! [`Keyboard::new_prewarm`] types through `layout_control`, which picks the
-//! GNOME input source each run of the text needs and falls back to the
+//! input source or layout each run of the text needs and falls back to the
 //! detected keymap when it is unavailable. Explicit keymaps always type with
 //! their own keymap; XTEST types with the X server's keymap in its active
 //! group (see the `xtest` module).
@@ -393,9 +393,9 @@ impl Keyboard {
     ///
     /// Type mapped characters with their modifiers and dead keys. Paste
     /// missing characters with Ctrl+V or [`Keyboard::set_paste_keys`], then
-    /// restore the clipboard unless it changed. Uinput without GNOME source
-    /// switching pastes everything from the first missing character to the
-    /// last in one go, including mapped text between them.
+    /// restore the clipboard unless it changed. Except during GNOME source
+    /// switching, uinput joins the first through last missing character
+    /// into one paste per layout run, including mapped text between them.
     ///
     /// Types everything; [`Keyboard::type_text_gated`] (and
     /// [`crate::KeyInjector::type_text`]) can pause or stop between keys.
@@ -420,9 +420,15 @@ impl Keyboard {
         }
         if self.managed_layouts {
             if let Some(mut session) = crate::layout_control::prepare() {
+                let join = session.join_pastes;
                 let typed = session.type_text(text, gate, |map, range, gate| {
                     let steps = plan_steps(text, range, |ch| map.lookup(ch).copied());
-                    self.send_steps(text, steps, map.level3_keycode(), PASTE_READ_WAIT, gate)
+                    let (steps, wait) = if join {
+                        join_pastes(steps)
+                    } else {
+                        (steps, PASTE_READ_WAIT)
+                    };
+                    self.send_steps(text, steps, map.level3_keycode(), wait, gate)
                 })?;
                 if let Some(typed) = typed {
                     return Ok(typed);
@@ -928,6 +934,80 @@ mod tests {
         }
     }
 
+    fn recorder(session: KeyboardLayout) -> Keyboard {
+        Keyboard {
+            sink: Sink::Recorder(Vec::new()),
+            keymap: XkbKeymap::from_layout(&session).unwrap(),
+            clipboard: Arc::new(FakeClipboard(std::sync::Mutex::new(String::new()))),
+            key_delay: Duration::ZERO,
+            managed_layouts: false,
+            paste_keys: PasteKeySource {
+                session: Some(session),
+                ..PasteKeySource::default()
+            },
+        }
+    }
+
+    #[test]
+    fn kde_switches_and_restores_layouts_and_joins_pastes_within_each_run() -> anyhow::Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        // Isolate the simulated KDE session from the other tests and the user's D-Bus.
+        const NO_BUS: &str = "disabled:xkb-type-test";
+        if std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref() != Ok(NO_BUS) {
+            let exe = std::env::current_exe()?;
+            let dir = exe.with_file_name(format!("kde-test-{}", std::process::id()));
+            fs::create_dir(&dir)?;
+            fs::write(dir.join("kxkbrc"), "[Layout]\nLayoutList=us,ru\n")?;
+            let gdbus = dir.join("gdbus");
+            fs::write(
+                &gdbus,
+                r#"#!/bin/sh
+args="$*"
+case " $args " in *" --dest org.kde.keyboard "*) ;; *) exit 1 ;; esac
+case " $args " in *" --object-path /Layouts "*) ;; *) exit 1 ;; esac
+case "$args" in
+  *" --method org.kde.KeyboardLayouts.getLayoutsList") echo "([('us', '', 'US'), ('ru', '', 'RU')],)" ;;
+  *" --method org.kde.KeyboardLayouts.getLayout") echo '(uint32 1,)' ;;
+  *" --method org.kde.KeyboardLayouts.setLayout "[01]) echo "${args##* }" >> calls; echo '(true,)' ;;
+  *) exit 1 ;;
+esac
+"#,
+            )?;
+            fs::set_permissions(&gdbus, fs::Permissions::from_mode(0o700))?;
+            let child = Command::new(exe)
+                .arg("kde_switches_and_restores_layouts_and_joins_pastes_within_each_run")
+                .current_dir(&dir)
+                .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
+                .env("PATH", &dir)
+                .env("XDG_CONFIG_HOME", &dir)
+                .env("XDG_CURRENT_DESKTOP", "KDE")
+                .env("WAYLAND_DISPLAY", "test")
+                .env_remove("XKB_DEFAULT_OPTIONS")
+                .output()?;
+            let calls = fs::read_to_string(dir.join("calls"));
+            fs::remove_dir_all(dir)?;
+            assert!(child.status.success(), "{child:?}");
+            assert_eq!(calls?, "0\n1\n0\n1\n", "preflight, switch and restore");
+            return Ok(());
+        }
+        let mut kb = recorder(KeyboardLayout {
+            layout: "us".into(),
+            variant: String::new(),
+            options: String::new(),
+        });
+        kb.managed_layouts = true;
+        // Each layout pastes its two emoji and the text between them together.
+        let mut offsets = Vec::new();
+        let typed = kb.type_text_gated("я😀 я 😀a😀 hi 😀", &mut |at| {
+            offsets.push(at);
+            ControlFlow::Continue(())
+        })?;
+        assert_eq!(typed, Typed::All);
+        assert_eq!(offsets, [0, 2, 14, 15]);
+        Ok(())
+    }
+
     /// Two pasted runs into an app that reads the clipboard some time after
     /// each paste keystroke, the first time slowly. Each run pastes its own
     /// text, the user's clipboard is back after a run, and a copy the user
@@ -1005,17 +1085,7 @@ mod tests {
                 variant: String::new(),
                 options: options.into(),
             };
-            let mut keyboard = Keyboard {
-                sink: Sink::Recorder(Vec::new()),
-                keymap: XkbKeymap::from_layout(&session).expect(&case),
-                clipboard: Arc::new(FakeClipboard(std::sync::Mutex::new(String::new()))),
-                key_delay: Duration::ZERO,
-                managed_layouts: false,
-                paste_keys: PasteKeySource {
-                    session: Some(session),
-                    ..PasteKeySource::default()
-                },
-            };
+            let mut keyboard = recorder(session);
             let asked = Arc::new(AtomicUsize::new(0));
             if set {
                 let counter = Arc::clone(&asked);
