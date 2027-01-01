@@ -272,6 +272,19 @@ pub fn options(field: &Field, path: &str, form: &Form, lists: &Lists) -> Options
     }
 }
 
+/// The styles accepted by MAI, with an escape to the full provider object.
+pub fn mai_styles() -> Options {
+    let picks = [
+        ("Clean", "Remove filler words"),
+        ("Verbatim", "Keep filler words"),
+        ("Edit JSON", "Edit all provider options"),
+    ]
+    .into_iter()
+    .map(Pick::of)
+    .collect();
+    Options::closed(picks, None)
+}
+
 /// The key names a hotkey can end in, each with a word on the ones that
 /// can be bound alone.
 pub fn hotkey_keys() -> Options {

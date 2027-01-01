@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 
 use crate::config::catalog::is_openrouter;
-use crate::config::types::TranscribeDevice;
+use crate::config::types::{AsrSidecarConfig, TranscribeDevice};
 use crate::transcription::local_transcribe::{engine_not_found, locate_engine, probe_engine};
 use crate::Config;
 
@@ -147,7 +147,7 @@ pub enum Outcome {
     /// The local model file (and for local-transcribe its engine), checked.
     Model(Model),
     /// Nothing here can be tested, and why.
-    NotTestable(&'static str),
+    NotTestable(String),
 }
 
 /// What is at `[local-whisper] model_path`, or how `[local-transcribe]`
@@ -233,8 +233,8 @@ pub fn check(
     env: impl Fn(&str) -> Option<String>,
     endpoints: &Endpoints,
 ) -> Tested {
-    let untested = |why| Tested {
-        outcome: Outcome::NotTestable(why),
+    let untested = |why: &str| Tested {
+        outcome: Outcome::NotTestable(why.to_string()),
         source: Source::None,
     };
     match target {
@@ -428,8 +428,7 @@ fn sidecar(
     }
     Tested {
         outcome: post_silence(
-            &sidecar.url,
-            &sidecar.model,
+            &sidecar,
             &config.general.language,
             key.as_deref(),
             endpoints.timeout,
@@ -447,10 +446,9 @@ fn openrouter(url: &str, key: Option<&str>, timeout: Duration) -> Outcome {
     }
 }
 
-/// POST half a second of 16 kHz silence to `url`, as `audio.wav`.
+/// POST half a second of 16 kHz silence to the sidecar as `audio.wav`.
 fn post_silence(
-    url: &str,
-    model: &str,
+    sidecar: &AsrSidecarConfig,
     language: &str,
     key: Option<&str>,
     timeout: Duration,
@@ -475,11 +473,19 @@ fn post_silence(
     };
     let mut form = reqwest::blocking::multipart::Form::new()
         .part("file", part)
-        .text("model", model.to_string());
+        .text("model", sidecar.model.clone());
     if language != "auto" {
         form = form.text("language", language.to_string());
     }
-    let mut request = client.post(url.trim_end_matches('/')).multipart(form);
+    for (name, value) in &sidecar.extra_fields {
+        if let Err(err) = AsrSidecarConfig::validate_extra_field_name(name) {
+            return Outcome::NotTestable(err.to_string());
+        }
+        form = form.text(name.clone(), value.clone());
+    }
+    let mut request = client
+        .post(sidecar.url.trim_end_matches('/'))
+        .multipart(form);
     if let Some(key) = key {
         request = request.bearer_auth(key);
     }
@@ -641,13 +647,12 @@ mod tests {
         Silent,
     }
 
-    /// What the server read: the request line, its Authorization header,
-    /// and whether the body held a WAV.
+    /// The request line, Authorization header and body the server read.
     #[derive(Debug, Default)]
     struct Asked {
         line: String,
         auth: Option<String>,
-        wav: bool,
+        body: String,
     }
 
     fn serve(meet: Meet) -> (String, mpsc::Receiver<Asked>) {
@@ -680,7 +685,7 @@ mod tests {
             }
             let mut body = vec![0u8; length];
             reader.read_exact(&mut body).unwrap();
-            asked.wav = body.windows(4).any(|w| w == b"RIFF");
+            asked.body = String::from_utf8_lossy(&body).into_owned();
             let _ = tx.send(asked);
             match meet {
                 Meet::Status(code) => {
@@ -941,8 +946,9 @@ mod tests {
     #[test]
     fn the_sidecar_gets_silence() {
         let (base, asked) = serve(Meet::Status(200));
-        let c = config(&format!(
-            "[asr-sidecar]\nurl = \"{base}/transcribe\"\napi_key = \" tok \"\n"
+        let mut c = config(&format!(
+            "[asr-sidecar]\nurl = \"{base}/transcribe\"\napi_key = \" tok \"\n\
+             [asr-sidecar.extra_fields]\nprovider = '{{\"style\":\"clean\"}}'\n"
         ));
         let tested = check(
             &c,
@@ -958,11 +964,28 @@ mod tests {
             "{}",
             asked.line
         );
-        assert!(asked.wav);
+        assert!(asked.body.contains("RIFF"));
+        assert_eq!(asked.body.matches("name=\"provider\"").count(), 1);
+        assert!(asked
+            .body
+            .contains("name=\"provider\"\r\n\r\n{\"style\":\"clean\"}\r\n"));
         assert!(
             asked.auth.as_deref() == Some("Bearer tok"),
             "the trimmed token"
         );
+
+        c.asr_sidecar
+            .as_mut()
+            .unwrap()
+            .extra_fields
+            .insert("file".into(), "text".into());
+        let tested = check(
+            &c,
+            &Target::Backend("asr".into()),
+            no_env,
+            &endpoints(&base),
+        );
+        assert!(tested.outcome.to_string().contains("file"), "{tested:?}");
 
         let (base, _asked) = serve(Meet::Status(403));
         let c = config(&format!("[asr-sidecar]\nurl = \"{base}/transcribe\"\n"));
@@ -983,7 +1006,7 @@ mod tests {
     fn openrouter_is_asked_about_the_key_and_sent_no_audio() {
         let sidecar = config(
             "[asr-sidecar]\nurl = \"https://openrouter.ai/api/v1/audio/transcriptions\"\n\
-             api_key = \"sk-or-stt\"\n",
+             api_key = \"sk-or-stt\"\n[asr-sidecar.extra_fields]\nprovider = '{}'\n",
         );
         let llm = config(
             "[llm]\napi_key = \"sk-or-llm\"\n\
@@ -1013,7 +1036,10 @@ mod tests {
                 "{target:?}: {}",
                 asked.line
             );
-            assert!(!asked.wav, "{target:?}: no audio goes to OpenRouter");
+            assert!(
+                asked.body.is_empty(),
+                "{target:?}: OpenRouter gets only a GET"
+            );
             assert!(
                 asked.auth.as_deref() == Some(*auth),
                 "{target:?}: the key sent"

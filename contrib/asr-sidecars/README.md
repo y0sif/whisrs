@@ -34,16 +34,16 @@ OpenAI-compatible server ignores `[general] prompt`.
 
 ### Provider options
 
-`[asr-sidecar.extra_fields]` adds one text part per entry to every transcription
-request, including recording retries. Edit it under **ASR sidecar fields** in
-`whisrs config` or set the values as TOML strings. Multipart fields are text:
-write `no_verbatim = "true"` for a boolean, and a quoted JSON string when the
-endpoint expects JSON in that field. Don't repeat a field whisrs already sends
-(`model`, `language`, `hotwords`, `response_format`, `timestamp_granularities[]`):
-it would be sent twice.
+In `whisrs config`, open **ASR sidecar fields** and press `a` to add a field.
+On OpenRouter with MAI-Transcribe 2 or 2.5, enter `provider` and choose **Clean**
+to remove fillers or **Verbatim** to keep them. For complex values, Enter may
+open the raw text instead. Press `e` from the field list to edit the file.
 
-For example, select Azure's `clean` transcription style for MAI-Transcribe 2.5
-through OpenRouter's `provider` field:
+Enter other values directly, such as `true` or `{"key":"value"}`. In TOML,
+quote each value as a string, as in `no_verbatim = "true"` or the example below.
+whisrs sends each field once per request, including recording retries. It reserves
+`file`, `model`, `language`, `hotwords`, `response_format`, `timestamp_granularities`
+and `timestamp_granularities[]`.
 
 ```toml
 [general]

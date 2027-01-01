@@ -272,7 +272,7 @@ api_key = "sk-or-..."   # or leave it out and set WHISRS_ASR_SIDECAR_API_KEY
 
 | `model` | Note |
 |---|---|
-| `microsoft/mai-transcribe-2` | 60 languages |
+| `microsoft/mai-transcribe-2`, `microsoft/mai-transcribe-2.5` | [Clean or verbatim](../contrib/asr-sidecars/README.md#provider-options) |
 | `elevenlabs/scribe-v2` | |
 | `mistralai/voxtral-mini-transcribe-3-0` | compact |
 | `nvidia/nemotron-3.5-transcribe` | open-weight |

@@ -281,7 +281,7 @@ Guide: [Provider options](../contrib/asr-sidecars/README.md#provider-options).
 
 | Key | Type | Default | Values | Description |
 |---|---|---|---|---|
-| `"field name"` | string | none | field value | Extra multipart text fields for ASR sidecar requests. Values are strings: quote booleans and JSON. |
+| `"field name"` | string | none | field value | Enter text or JSON directly. Quote values only in TOML (e edits the file). On OpenRouter with MAI 2 or 2.5, add provider to pick a style. |
 
 ## [local-vosk]
 

@@ -1322,8 +1322,8 @@ const ASR_SIDECAR_FIELDS: MapField = MapField {
     path: "asr-sidecar.extra_fields",
     key_label: "field name",
     value_label: "field value",
-    help: "Extra multipart text fields for ASR sidecar requests. Values are strings: \
-           quote booleans and JSON.",
+    help: "Enter text or JSON directly. Quote values only in TOML (e edits the file). \
+           On OpenRouter with MAI 2 or 2.5, add provider to pick a style.",
 };
 
 const RECORDING: &[Field] = &[

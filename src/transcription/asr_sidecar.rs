@@ -18,6 +18,8 @@ use tracing::{debug, info, warn};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use crate::config::AsrSidecarConfig;
+
 use super::upload::{BatchUpload, UploadFormat};
 use super::verbose_json::{split_sentences, VerboseResponse, MAX_SEGMENT_MS};
 use super::{
@@ -246,6 +248,7 @@ impl AsrSidecarBackend {
             form = form.text("hotwords", prompt.clone());
         }
         for (name, value) in &self.extra_fields {
+            AsrSidecarConfig::validate_extra_field_name(name)?;
             form = form.text(name.clone(), value.clone());
         }
 
@@ -1148,17 +1151,38 @@ mod tests {
 
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 5);
-        for request in requests {
+        for (i, request) in requests.iter().enumerate() {
             let fields = request.text_fields();
-            assert!(
-                fields.contains(&("provider".into(), provider.into())),
-                "{fields:?}"
-            );
-            assert!(
-                fields.contains(&("no_verbatim".into(), "true".into())),
-                "{fields:?}"
-            );
+            for (name, expected) in [("provider", provider), ("no_verbatim", "true")] {
+                let values: Vec<_> = fields
+                    .iter()
+                    .filter(|(key, _)| key == name)
+                    .map(|(_, value)| value.as_str())
+                    .collect();
+                assert_eq!(values, [expected], "request {i}, {name}");
+            }
         }
+    }
+
+    /// A daemon can keep running after it reports a config error. A bad
+    /// extra field must still stop both kinds of upload.
+    #[tokio::test]
+    async fn invalid_extra_fields_stop_the_upload() {
+        let (_closed, addr) = crate::transcription::test_server::refused_addr();
+        let backend = AsrSidecarBackend::new(format!("http://{addr}/transcribe"), None)
+            .with_extra_fields(BTreeMap::from([("language".into(), "de".into())]));
+        let wav = one_phrase_wav();
+        let config = phrase_config();
+        let dictation = backend
+            .transcribe(&wav, &config)
+            .await
+            .expect_err("dictation");
+        let recording = backend
+            .transcribe_segments(&wav, &config)
+            .await
+            .expect_err("recording");
+        assert!(dictation.to_string().contains("language"), "{dictation}");
+        assert!(recording.to_string().contains("language"), "{recording}");
     }
 
     /// Both verbose forms refused: the plain request goes out, and its

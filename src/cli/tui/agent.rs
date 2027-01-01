@@ -281,6 +281,8 @@ enum Plan {
 enum Then {
     Stay,
     Keys(Vec<Key>),
+    /// Set a map value directly, including a provider with style presets.
+    Pair(String),
     Fill {
         open: Vec<Key>,
         text: String,
@@ -641,10 +643,7 @@ fn config_row(app: &App, id: &str, action: &Action, value: Option<&str>) -> Opti
                 },
             }
         }
-        (Item::Pair(_), Action::SetValue) => Then::Fill {
-            open: vec![Key::Enter],
-            text: typeable(value?)?,
-        },
+        (Item::Pair(_), Action::SetValue) => Then::Pair(typeable(value?)?),
         (Item::Element(_), Action::SetValue) => {
             let text = typeable(value?)?;
             screen.takes_item(&text).then_some(())?;
@@ -751,6 +750,13 @@ fn run(app: &mut App, plan: Plan, effects: &mut Vec<Effect>) {
                     for action in keys {
                         key(app, effects, action);
                     }
+                }
+                Then::Pair(text) => {
+                    key(app, effects, Key::Enter);
+                    if app.mode() == Mode::Picker {
+                        pick(app, effects, "Edit JSON");
+                    }
+                    fill(app, effects, &text);
                 }
                 Then::Fill { open, text } => {
                     for action in open {
@@ -1095,6 +1101,32 @@ mod tests {
             3000
         );
         assert!(fixture.app.config.form.is_dirty());
+        // A provider's set_value edits its JSON even when Enter offers styles.
+        let mut fixture = testing::app(
+            "[asr-sidecar]\nurl = 'https://openrouter.ai/api/v1/audio/transcriptions'\n\
+             model = 'microsoft/mai-transcribe-2'\n[asr-sidecar.extra_fields]\nprovider = '{}'\n",
+        );
+        open_section(&mut fixture.app, "ASR sidecar fields");
+        let value = r#"{"order":["azure"]}"#;
+        assert_eq!(
+            act(
+                &mut fixture,
+                "asrfield-provider",
+                Action::SetValue,
+                Some(value)
+            )
+            .0,
+            InputStatus::Delivered
+        );
+        let sidecar = fixture
+            .app
+            .config
+            .form
+            .config()
+            .asr_sidecar
+            .as_ref()
+            .unwrap();
+        assert_eq!(sidecar.extra_fields["provider"], value);
         // A suggested value is picked in its picker.
         let fixture = same(
             general,
