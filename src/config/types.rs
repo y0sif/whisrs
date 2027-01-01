@@ -3589,8 +3589,7 @@ impl Config {
     /// The vocabulary rides to Deepgram as repeated `keyterm` query params, and
     /// both ways it can fail to arrive are invisible at run time: the backend
     /// logs the drop at `debug!`, which the daemon's default `info` filter
-    /// hides. Say it once at load instead, the same way the GNOME/KDE
-    /// window-tracker gap is reported.
+    /// hides. Warn once at load instead.
     ///
     /// The `backend` gate is load-bearing, not decoration. `whisrs setup`
     /// writes a `[deepgram]` section, and people leave it behind when they

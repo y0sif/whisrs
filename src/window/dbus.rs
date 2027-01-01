@@ -1,21 +1,14 @@
-//! D-Bus window tracking stub for GNOME and KDE.
+//! D-Bus window tracking stub for GNOME.
 //!
-//! Neither desktop exposes focus tracking to an unprivileged daemon out of the
-//! box. On GNOME, `org.gnome.Shell.Introspect` returns exactly the right
-//! fields but is allow listed to the GTK and portal backends, and Mutter
-//! implements neither foreign-toplevel protocol; a Shell extension is the only
-//! route. On KDE it would take the `org_kde_plasma_window_management` Wayland
-//! protocol, which whisrs does not speak. See #72 and #127 for the protocol
-//! surveys behind those two sentences.
-//!
-//! So this backend cannot answer, and the only honest thing left is to say so
-//! clearly once instead of failing quietly on every dictation.
+//! `org.gnome.Shell.Introspect` restricts its window information to the GTK
+//! and portal backends. Mutter implements neither foreign-toplevel protocol,
+//! so focus tracking would need support in the Shell extension.
 
 use tracing::{debug, warn};
 
 use super::WindowTracker;
 
-/// Stub window tracker for GNOME/KDE desktops via D-Bus.
+/// Stub window tracker for GNOME via D-Bus.
 pub struct DbusTracker {
     desktop: String,
 }
@@ -63,10 +56,6 @@ impl WindowTracker for DbusTracker {
     }
 
     /// Always `None`, which is what keeps terminal detection off here.
-    ///
-    /// Required rather than defaulted since #71: a backend that cannot answer
-    /// has to say so explicitly, because the defaulted `None` this replaced
-    /// disabled terminal detection on four platforms without a compile error.
     fn get_focused_window_class(&self) -> Option<String> {
         debug!(
             "{} focused window class not supported; terminal detection stays off",
