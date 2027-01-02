@@ -100,8 +100,6 @@ async fn main() -> Result<()> {
 
     info!("whisrsd v{} starting", env!("CARGO_PKG_VERSION"));
 
-    check_uinput_access();
-
     let startup::LoadedConfig {
         config,
         warning: config_warning,
@@ -109,6 +107,7 @@ async fn main() -> Result<()> {
         profile_error,
     } = load_config();
     validate_config(&config);
+    check_uinput_access(config.input.backend);
     check_audio_devices(&config.audio.device);
     let notify = config.general.notify;
 
