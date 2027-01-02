@@ -6,7 +6,7 @@ use tracing::{debug, error, info, warn};
 use whisrs::config::profile::{self, Paths};
 use whisrs::config::types::{unknown_config_keys, unknown_keys_warning};
 use whisrs::service::ServiceManager;
-use whisrs::Config;
+use whisrs::{Config, InjectorBackend};
 
 /// Try to connect to an existing socket.
 async fn socket_is_alive(path: &std::path::Path) -> bool {
@@ -372,7 +372,15 @@ fn try_import_from_systemd() -> Option<String> {
     }
 }
 
-pub(crate) fn check_uinput_access() {
+fn may_use_uinput(backend: InjectorBackend) -> bool {
+    matches!(backend, InjectorBackend::Auto | InjectorBackend::Uinput)
+}
+
+pub(crate) fn check_uinput_access(backend: InjectorBackend) {
+    if !may_use_uinput(backend) {
+        return;
+    }
+
     use std::fs::OpenOptions;
     match OpenOptions::new().write(true).open("/dev/uinput") {
         Ok(_) => info!("uinput access: ok"),
@@ -466,6 +474,18 @@ pub(crate) fn validate_config(config: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_check_uinput_for_backends_that_can_open_it() {
+        for (backend, expected) in [
+            (InjectorBackend::Auto, true),
+            (InjectorBackend::Uinput, true),
+            (InjectorBackend::Xtest, false),
+            (InjectorBackend::WaylandVk, false),
+        ] {
+            assert_eq!(may_use_uinput(backend), expected, "{backend:?}");
+        }
+    }
 
     #[test]
     fn systemd_compositor_env_keeps_display_and_tracker_settings() {
