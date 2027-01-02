@@ -386,24 +386,11 @@ fn systemd_search_path() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Inline systemd unit, used when `contrib/whisrs.service` isn't on disk.
+/// Use the packaged unit even when setup cannot find a copy at runtime.
 fn systemd_unit_contents(whisrsd_path: &str) -> String {
-    format!(
-        "[Unit]\n\
-         Description=whisrs dictation daemon\n\
-         After=graphical-session.target\n\
-         \n\
-         [Service]\n\
-         Type=simple\n\
-         ExecStart={whisrsd_path}\n\
-         Restart=on-failure\n\
-         RestartSec=3\n\
-         PassEnvironment=HYPRLAND_INSTANCE_SIGNATURE NIRI_SOCKET SWAYSOCK WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_RUNTIME_DIR\n\
-         StandardOutput=journal\n\
-         StandardError=journal\n\
-         \n\
-         [Install]\n\
-         WantedBy=default.target\n"
+    rewrite_exec_start(
+        include_str!("../../../contrib/whisrs.service"),
+        whisrsd_path,
     )
 }
 
@@ -1060,10 +1047,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(
-            fs::read_to_string(&inline).unwrap(),
-            systemd_unit_contents("/opt/bin/whisrsd")
-        );
+        assert_eq!(fs::read_to_string(&inline).unwrap(), unit);
         assert!(write(ServiceManager::None, &inline, "/x", |_| None, None).is_err());
     }
 
