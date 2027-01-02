@@ -53,6 +53,19 @@ That is the minimal release build. Dropping `recording,mcp` too leaves out the r
 feature and `whisrs mcp` (which needs it); dropping `opus` leaves out Ogg Opus uploads
 (`[audio] upload_format`).
 
+### Running engine tests on older x86 CPUs
+
+If `the_engine_speaks_the_worker_protocol` fails waiting for the first reply, run
+`target/debug/whisrs-engine </dev/null` to check whether the engine exits with an
+illegal instruction. On an x86 CPU without AVX2, BMI2 or FMA, build the test
+engine with those instructions disabled:
+
+```bash
+TRANSCRIBE_CMAKE_ARGS="-DGGML_NATIVE=OFF -DGGML_AVX2=OFF -DGGML_BMI2=OFF -DGGML_FMA=OFF" cargo test
+```
+
+This applies to transcribe.cpp for that test run. Keep the release build flags below.
+
 ### Running locally
 
 ```bash
