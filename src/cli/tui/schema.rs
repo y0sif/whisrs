@@ -1134,9 +1134,9 @@ const LLM: &[Field] = &[
         "llm.api_key",
         "api_key",
         Kind::Secret,
-        "API key for the LLM provider: command mode, LLM commands, post-processing, recording \
-         summaries and speaker names. Unset, WHISRS_OPENAI_API_KEY is used, else \
-         WHISRS_GROQ_API_KEY. A server on this machine (localhost) needs none.",
+        "Sent to the selected chat URL, including in profiles. If blank, https://api.openai.com \
+         uses WHISRS_OPENAI_API_KEY and https://api.groq.com uses WHISRS_GROQ_API_KEY. \
+         Local servers need no key. Set this key for other providers.",
     ),
     field(
         "llm.model",

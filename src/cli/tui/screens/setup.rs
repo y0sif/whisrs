@@ -24,7 +24,7 @@ use ratatui::Frame;
 use toml::Value;
 use whisrs::config::catalog::{self, TranscribeModel, WhisperModel};
 use whisrs::config::keys::{self, KeySummary};
-use whisrs::config::setup::key_test::{Provider, Target, Tested};
+use whisrs::config::setup::key_test::{Provider, Target};
 use whisrs::config::setup::keybind::{self, Binding, Compositor};
 use whisrs::config::setup::model::{self, DownloadError, Source as ModelSource};
 use whisrs::config::setup::uinput::Uinput;
@@ -45,6 +45,9 @@ use crate::tui::{complete, tilde, Env};
 
 /// The label column of setup's own rows.
 const LABEL_WIDTH: usize = 12;
+
+/// Setup tests a whole step, so the test has no individual row path.
+pub const STEP_TEST: &str = "";
 
 /// What `t` on read aloud says, with the voice picked.
 pub const SAMPLE: &str = "This is how whisrs reads your text aloud.";
@@ -305,6 +308,8 @@ pub enum Mark {
 #[derive(Debug, Default)]
 pub struct Reply {
     pub effects: Vec<Effect>,
+    /// Test this step's key.
+    pub test: Option<Target>,
     /// Say the read-aloud sample.
     pub preview: bool,
     pub status: Option<Notice>,
@@ -371,8 +376,6 @@ pub struct Setup {
     set_up: BTreeMap<Step, Before>,
     /// The optional step shows its rows, not its question.
     filling: bool,
-    /// The key test of the step.
-    pub test: Option<Test>,
     /// The read-aloud sample.
     pub sample: Option<Sample>,
     pub spin: usize,
@@ -420,7 +423,6 @@ impl Setup {
             fresh: false,
             set_up: BTreeMap::new(),
             filling: false,
-            test: None,
             sample: None,
             spin: 0,
             download: None,
@@ -482,10 +484,9 @@ impl Setup {
     /// Whether something is moving on screen: a test, the sample or the
     /// checks.
     pub fn spinning(&self) -> bool {
-        self.test == Some(Test::Running)
-            || matches!(self.sample, Some(Sample::Playing { .. }))
+        matches!(self.sample, Some(Sample::Playing { .. }))
             || (self.step == Step::Checks && self.checks.is_none())
-            || self.editor.tests.values().any(|t| *t == Test::Running)
+            || self.editor.tests.values().any(Test::running)
     }
 
     fn backend(&self) -> String {
@@ -1076,9 +1077,6 @@ impl Setup {
         }
         let mut reply = Reply::from_outcome(outcome);
         if changed {
-            if matches!(self.step, Step::Key | Step::Command) {
-                self.test = None;
-            }
             if self.step == Step::Key {
                 self.follow_sidecar_url(self.sidecar_url() != sidecar_url);
                 self.follow_retyped_key(sidecar_key);
@@ -1204,7 +1202,7 @@ impl Setup {
 
     /// What leaving the step stops.
     fn leave(&mut self) -> Reply {
-        self.test = None;
+        self.editor.tests.remove(STEP_TEST);
         self.picker = None;
         let mut reply = Reply::default();
         if let Some(stop) = self.stop_sample() {
@@ -1325,12 +1323,9 @@ impl Setup {
         }
     }
 
-    /// Command mode on OpenRouter's chat when dictation is on OpenRouter
-    /// with a key and no LLM key resolves yet (`[llm] api_key`, or one in
-    /// `WHISRS_OPENAI_API_KEY` or `WHISRS_GROQ_API_KEY`, which would go to
-    /// OpenAI's or Groq's URL as it is): that key, so it is typed once. A
-    /// URL or model the answers have stays, and the key goes only to
-    /// OpenRouter.
+    /// Offer OpenRouter's chat with dictation's OpenRouter key when the
+    /// current chat endpoint needs a key. Keep a chosen URL or model and
+    /// copy the key only to OpenRouter.
     fn start_command(&mut self) {
         let Some(key) = self.openrouter_key() else {
             return;
@@ -1645,20 +1640,10 @@ impl Setup {
             != KeySummary::NotSet
     }
 
-    /// Whether the LLM key resolves as `llm::resolve_api_key` does: `[llm]
-    /// api_key`, else `WHISRS_OPENAI_API_KEY` when set (even empty), else
-    /// `WHISRS_GROQ_API_KEY`. A server on this machine needs none.
+    /// Whether the current chat endpoint has a key or needs none.
     fn llm_key_resolves(&self) -> bool {
         let llm = self.editor.form.config().llm.clone().unwrap_or_default();
-        if whisrs::llm::is_local_url(&llm.api_url) || !llm.api_key.is_empty() {
-            return true;
-        }
-        let key = self
-            .env
-            .get("WHISRS_OPENAI_API_KEY")
-            .or_else(|| self.env.get("WHISRS_GROQ_API_KEY"))
-            .unwrap_or_default();
-        !key.is_empty()
+        whisrs::llm::resolve_api_key(&llm, |var| self.env.get(var).map(str::to_string)).is_ok()
     }
 
     /// What Jarvis's entry still needs: a valid name no other agent has,
@@ -1759,12 +1744,10 @@ impl Setup {
                  aloud",
             );
         };
-        self.test = Some(Test::Running);
-        Reply::effect(Effect::TestKey {
-            origin: crate::tui::app::Origin::Setup,
-            path: String::new(),
-            target,
-        })
+        Reply {
+            test: Some(target),
+            ..Reply::default()
+        }
     }
 
     /// `t` on read aloud: say [`SAMPLE`] with the voice picked.
@@ -1815,15 +1798,12 @@ impl Setup {
         }
     }
 
-    /// A key test of the step came back.
-    pub fn tested(&mut self, tested: Tested) -> Notice {
-        let label = match self.step {
+    /// What this step's key test checks.
+    pub fn test_label(&self) -> String {
+        match self.step {
             Step::Command => "LLM key".to_string(),
             _ => format!("{} test", self.backend()),
-        };
-        let notice = config::test_notice(&label, &tested);
-        self.test = Some(Test::Done(tested));
-        notice
+        }
     }
 
     /// The first step's choice, or an optional step's question: the first
@@ -1885,7 +1865,7 @@ impl Setup {
             _ => return Reply::default(),
         }
         self.set_model();
-        self.test = None;
+        self.editor.tests.remove(STEP_TEST);
         Reply {
             flash: Some("model".to_string()),
             ..Reply::default()
@@ -1941,7 +1921,7 @@ impl Setup {
                 self.model = at;
             }
             self.set_model();
-            self.test = None;
+            self.editor.tests.remove(STEP_TEST);
             return Reply::say(Tone::Ok, format!("using {}", model::file_name(name)));
         }
         self.download_model(name, false)
@@ -1972,7 +1952,7 @@ impl Setup {
         before: Option<(Option<Value>, usize)>,
         go_on: bool,
     ) -> Reply {
-        self.test = None;
+        self.editor.tests.remove(STEP_TEST);
         let id = model::next_id();
         let file = source.file();
         self.download = Some(Downloading {
@@ -3412,9 +3392,9 @@ impl Setup {
 
     /// The test line of the key and LLM steps.
     fn test_line(&self, width: usize, ui: &Ui) -> Line<'static> {
-        let (text, tone) = match &self.test {
+        let (text, tone) = match self.editor.tests.get(STEP_TEST) {
             None => (self.test_hint().to_string(), Tone::Muted),
-            Some(Test::Running) => (
+            Some(Test::Running(_)) => (
                 format!(
                     "{} testing...",
                     ui.glyphs.spinner[self.spin % ui.glyphs.spinner.len()]

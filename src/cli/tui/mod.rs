@@ -51,7 +51,7 @@ use ratatui::crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
 use taria_ratatui::{InputStatus, LayerStats, TariaLayer};
 use whisrs::service::ServiceManager;
 
-use app::{App, Effect, Msg, Origin};
+use app::{App, Effect, Msg};
 use glyphs::Glyphs;
 #[cfg(feature = "recording")]
 pub use screens::recordings::{delete_question, duration_label, Holds};
@@ -540,16 +540,17 @@ fn perform(
                 None
             }
             Effect::TestKey {
+                id,
                 origin,
                 path,
                 target,
             } => {
-                let config = match (origin, &app.setup, &app.profile_config) {
-                    (Origin::Setup, Some(setup), _) => setup.editor.form.config().clone(),
-                    (Origin::Profile, _, Some(screen)) => screen.form.config().clone(),
-                    _ => app.config.form.config().clone(),
+                let Some(screen) = app.test_screen(origin) else {
+                    continue;
                 };
-                workers.test_key(origin, path, config, target);
+                if screen.tests.get(&path) == Some(&screens::config::Test::Running(id)) {
+                    workers.test_key(id, origin, path, screen.form.config().clone(), target);
+                }
                 None
             }
             Effect::Download { source, id } => {

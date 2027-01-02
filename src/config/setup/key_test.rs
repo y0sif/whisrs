@@ -13,9 +13,9 @@
 //! `[tts] url`, is asked about the key itself (`GET /api/v1/key`, Bearer),
 //! since a transcription there is billed.
 //!
-//! The key tested is the one the daemon would use: a non-empty
-//! `WHISRS_*_API_KEY` wins over config.toml. It goes into the request header
-//! and nowhere else: never into a message, a log line or an error.
+//! Test the key the daemon would use. For chat, [`crate::llm::resolve_api_key`]
+//! checks the provider before falling back to the environment. The key goes
+//! only into the request header, never into a message, log line or error.
 
 use std::fmt;
 use std::io::Read;
@@ -26,6 +26,7 @@ use reqwest::header::{HeaderValue, AUTHORIZATION};
 
 use crate::config::catalog::is_openrouter;
 use crate::config::types::{AsrSidecarConfig, TranscribeDevice};
+use crate::llm::{resolve_api_key, ApiKey};
 use crate::transcription::local_transcribe::{engine_not_found, locate_engine, probe_engine};
 use crate::Config;
 
@@ -123,7 +124,7 @@ pub enum Target {
     Backend(String),
     /// The key `[tts]` reads aloud with.
     Tts,
-    /// `[llm] api_key`, for an OpenAI or Groq `api_url`.
+    /// The chat key for OpenAI, Groq or OpenRouter.
     Llm,
 }
 
@@ -210,7 +211,7 @@ impl fmt::Display for Outcome {
 /// Which key was tested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    /// The env var, which wins as it does in the daemon.
+    /// The environment variable that supplied the key.
     Env(&'static str),
     /// config.toml (as edited).
     Config,
@@ -305,37 +306,24 @@ pub fn check(
                 Some("openrouter.ai") => None,
                 _ => return untested("only OpenAI, Groq and OpenRouter LLM keys are tested"),
             };
-            let (key, source) = llm_key(&llm, &env);
-            if key.is_empty() {
-                return Tested {
-                    outcome: Outcome::NoKey,
-                    source: Source::None,
-                };
-            }
-            let outcome = match provider {
-                Some(provider) => {
-                    request(endpoints.of(provider), provider, &key, endpoints.timeout)
+            let resolved = resolve_api_key(&llm, env);
+            let (key, source) = match &resolved {
+                Ok(ApiKey::Config(key)) => (*key, Source::Config),
+                Ok(ApiKey::Env(var, key)) => (key.as_str(), Source::Env(var)),
+                Ok(ApiKey::Local) | Err(_) => {
+                    return Tested {
+                        outcome: Outcome::NoKey,
+                        source: Source::None,
+                    }
                 }
-                None => openrouter(&endpoints.openrouter, Some(&key), endpoints.timeout),
+            };
+            let outcome = match provider {
+                Some(provider) => request(endpoints.of(provider), provider, key, endpoints.timeout),
+                None => openrouter(&endpoints.openrouter, Some(key), endpoints.timeout),
             };
             Tested { outcome, source }
         }
     }
-}
-
-/// The LLM key the daemon uses (`llm::resolve_api_key`): `[llm] api_key`
-/// when it is not empty, else `WHISRS_OPENAI_API_KEY` when it is set (even
-/// empty), else `WHISRS_GROQ_API_KEY`; and where it came from.
-fn llm_key(llm: &crate::llm::LlmConfig, env: &impl Fn(&str) -> Option<String>) -> (String, Source) {
-    if !llm.api_key.is_empty() {
-        return (llm.api_key.clone(), Source::Config);
-    }
-    for var in ["WHISRS_OPENAI_API_KEY", "WHISRS_GROQ_API_KEY"] {
-        if let Some(key) = env(var) {
-            return (key, Source::Env(var));
-        }
-    }
-    (String::new(), Source::None)
 }
 
 /// Test `provider`'s key: the env var when set, else config.toml's.
@@ -861,8 +849,7 @@ mod tests {
         assert_eq!(pasted.outcome, Outcome::Malformed);
     }
 
-    /// The TTS key is `[tts] api_key`, else its backend's own; the LLM key
-    /// is tested on OpenAI and Groq only.
+    /// A key in `[tts]` or `[llm]` wins. Each fallback belongs to its provider.
     #[test]
     fn tts_and_llm_keys() {
         let (base, asked) = serve(Meet::Status(200));
@@ -882,11 +869,11 @@ mod tests {
         }
 
         let (base, asked) = serve(Meet::Status(401));
-        let groq = config(
+        let filed = config(
             "[llm]\napi_key = \"gsk_llm\"\napi_url = \"https://api.groq.com/openai/v1/chat/completions\"\n",
         );
         assert_eq!(
-            check(&groq, &Target::Llm, no_env, &endpoints(&base)).outcome,
+            check(&filed, &Target::Llm, no_env, &endpoints(&base)).outcome,
             Outcome::Rejected
         );
         assert!(asked
@@ -894,44 +881,44 @@ mod tests {
             .unwrap()
             .line
             .starts_with("GET /openai/v1/models "));
-        // No [llm] api_key: the daemon's env fallback, OpenAI's var first,
-        // and set but empty it stops there, as in the daemon.
-        let groq_url =
-            config("[llm]\napi_url = \"https://api.groq.com/openai/v1/chat/completions\"\n");
-        let (base, asked) = serve(Meet::Status(200));
-        let both = |var: &str| match var {
-            "WHISRS_OPENAI_API_KEY" => Some("sk_env".to_string()),
-            "WHISRS_GROQ_API_KEY" => Some("gsk_env".to_string()),
-            _ => None,
-        };
-        let tested = check(&groq_url, &Target::Llm, both, &endpoints(&base));
-        assert_eq!(tested.source, Source::Env("WHISRS_OPENAI_API_KEY"));
-        assert!(
-            asked.recv().unwrap().auth.as_deref() == Some("Bearer sk_env"),
-            "the OpenAI var is sent first"
-        );
-        let (base, asked) = serve(Meet::Status(200));
-        let groq_only = |var: &str| (var == "WHISRS_GROQ_API_KEY").then(|| "gsk_env".to_string());
-        let tested = check(&groq_url, &Target::Llm, groq_only, &endpoints(&base));
-        assert_eq!(tested.source, Source::Env("WHISRS_GROQ_API_KEY"));
-        assert!(asked.recv().unwrap().auth.is_some(), "the Groq var is sent");
-        let empty_openai = |var: &str| match var {
-            "WHISRS_OPENAI_API_KEY" => Some(String::new()),
-            _ => Some("gsk_env".to_string()),
-        };
-        let tested = check(&groq_url, &Target::Llm, empty_openai, &endpoints(&base));
-        assert_eq!(tested.outcome, Outcome::NoKey);
-        // A key in the file wins over both.
-        let (base, asked) = serve(Meet::Status(200));
-        let filed = config(
-            "[llm]\napi_key = \"gsk_file\"\napi_url = \"https://api.groq.com/openai/v1/chat/completions\"\n",
-        );
-        let tested = check(&filed, &Target::Llm, both, &endpoints(&base));
-        assert_eq!(tested.source, Source::Config);
-        assert!(
-            asked.recv().unwrap().auth.as_deref() == Some("Bearer gsk_file"),
-            "the file key is sent"
-        );
+
+        let openai = config("");
+        let groq = config("[llm]\napi_url = \"https://api.groq.com/openai/v1/chat/completions\"\n");
+        const OPENAI: &str = "WHISRS_OPENAI_API_KEY";
+        const GROQ: &str = "WHISRS_GROQ_API_KEY";
+        let sk = Some("sk_env");
+        let gsk = Some("gsk_env");
+        let from_openai = Some((Source::Env(OPENAI), "Bearer sk_env"));
+        let from_groq = Some((Source::Env(GROQ), "Bearer gsk_env"));
+        let from_file = Some((Source::Config, "Bearer gsk_llm"));
+        for (name, c, openai_key, groq_key, expected) in [
+            ("default OpenAI", &openai, sk, gsk, from_openai),
+            ("Groq with both keys", &groq, sk, gsk, from_groq),
+            ("Groq alone", &groq, None, gsk, from_groq),
+            ("empty OpenAI key", &groq, Some(""), gsk, from_groq),
+            ("explicit key wins", &filed, sk, gsk, from_file),
+            ("Groq without its key", &groq, sk, None, None),
+            ("OpenAI without its key", &openai, None, gsk, None),
+            ("empty matching key", &openai, Some(""), gsk, None),
+        ] {
+            let env = |var: &str| match var {
+                OPENAI => openai_key.map(str::to_owned),
+                GROQ => groq_key.map(str::to_owned),
+                _ => None,
+            };
+            if let Some((source, auth)) = expected {
+                let (base, asked) = serve(Meet::Status(200));
+                let tested = check(c, &Target::Llm, env, &endpoints(&base));
+                assert!(tested.outcome.passed(), "{name}: {tested:?}");
+                assert_eq!(tested.source, source, "{name}");
+                let request = asked.recv().unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(request.auth.as_deref(), Some(auth), "{name}");
+            } else {
+                let tested = check(c, &Target::Llm, env, &endpoints("http://127.0.0.1:9"));
+                assert_eq!(tested.outcome, Outcome::NoKey, "{name}");
+                assert_eq!(tested.source, Source::None, "{name}");
+            }
+        }
 
         let other = config(
             "[llm]\napi_key = \"k\"\napi_url = \"https://generativelanguage.googleapis.com/v1beta/openai/chat/completions\"\n",
@@ -1050,7 +1037,7 @@ mod tests {
             assert_eq!(tested.outcome, Outcome::Rejected, "{target:?}");
         }
 
-        // No key: nothing to ask about, and no request.
+        // Neither OpenAI nor Groq can supply an OpenRouter key.
         let keyless = [
             (
                 config("[asr-sidecar]\nurl = \"https://openrouter.ai/api/v1/audio/transcriptions\"\n"),
@@ -1060,9 +1047,17 @@ mod tests {
                 config("[tts]\nbackend = \"openai-compat\"\nurl = \"https://openrouter.ai/api/v1/audio/speech\"\n"),
                 Target::Tts,
             ),
+            (
+                config("[llm]\napi_url = \"https://openrouter.ai/api/v1/chat/completions\"\n"),
+                Target::Llm,
+            ),
         ];
         for (c, target) in &keyless {
-            let tested = check(c, target, no_env, &endpoints("http://127.0.0.1:9"));
+            let env = |var: &str| {
+                matches!(var, "WHISRS_OPENAI_API_KEY" | "WHISRS_GROQ_API_KEY")
+                    .then(|| "other-provider".to_string())
+            };
+            let tested = check(c, target, env, &endpoints("http://127.0.0.1:9"));
             assert_eq!(tested.outcome, Outcome::NoKey, "{target:?}");
             assert_eq!(tested.source, Source::None, "{target:?}");
         }

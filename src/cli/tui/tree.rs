@@ -737,7 +737,7 @@ fn row(
                 }
                 _ => {}
             }
-            if let Some(Test::Running) = screen.tests.get(path.as_str()) {
+            if let Some(Test::Running(_)) = screen.tests.get(path.as_str()) {
                 node = node.child(Node::new(TESTING.id(path), Role::Status).value("testing"));
             }
             place.put(node)
@@ -1181,9 +1181,9 @@ fn test_button(setup: &setup::Setup, live: bool) -> Node {
             Some(setup::Sample::Failed(why)) => (Some(why.clone()), true),
         }
     } else {
-        match &setup.test {
+        match setup.editor.tests.get(setup::STEP_TEST) {
             None => (None, false),
-            Some(Test::Running) => (Some("testing...".to_string()), false),
+            Some(Test::Running(_)) => (Some("testing...".to_string()), false),
             // An unreachable or unexpected answer quotes the provider.
             Some(Test::Done(tested)) => (Some(tested.outcome.to_string()), true),
         }
@@ -2580,7 +2580,9 @@ mod tests {
         clean(&fixture, "a key typed");
         press(&mut fixture.app, "\x1b");
         // A key test's answer on the row.
+        let id = testing::test_key(&mut fixture.app);
         fixture.app.update(Msg::KeyTested {
+            id,
             origin: Origin::Config,
             path: "deepgram.api_key".into(),
             tested: Tested {

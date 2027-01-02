@@ -254,6 +254,14 @@ pub fn press(app: &mut App, keys: &str) -> Vec<Effect> {
         .collect()
 }
 
+/// Run `t` and keep the request ID for its simulated worker reply.
+pub fn test_key(app: &mut App) -> u64 {
+    match press(app, "t").as_slice() {
+        [Effect::TestKey { id, .. }] => *id,
+        _ => panic!("expected a key test"),
+    }
+}
+
 /// Press one key with `modifiers`.
 pub fn chord(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Option<Effect> {
     app.update(Msg::Key(KeyEvent::new(code, modifiers)))

@@ -186,10 +186,10 @@ Default is
 .BR info .
 .TP
 .B WHISRS_GROQ_API_KEY
-Groq API key. Overrides the config file value.
+Overrides [groq] api_key. When [llm] api_key is empty, chat uses it only for \%https://api.groq.com.
 .TP
 .B WHISRS_OPENAI_API_KEY
-OpenAI API key. Overrides the config file value.
+Overrides [openai] api_key. When [llm] api_key is empty, chat uses it only for \%https://api.openai.com.
 .TP
 .B WHISRS_DEEPGRAM_API_KEY
 Deepgram API key. Overrides the config file value.
