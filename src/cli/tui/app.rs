@@ -108,6 +108,7 @@ pub enum Msg {
     Reclaim,
     /// A key test came back.
     KeyTested {
+        id: u64,
         origin: Origin,
         path: String,
         tested: Tested,
@@ -202,6 +203,7 @@ pub enum Effect {
     /// Test a key on a worker, in the config of `origin`; answered with
     /// [`Msg::KeyTested`].
     TestKey {
+        id: u64,
         origin: Origin,
         path: String,
         target: Target,
@@ -389,6 +391,8 @@ pub struct App {
     mic_session: u64,
     /// Shared across screens so late answers cannot finish a newer sample.
     sample_id: u64,
+    /// Unique across screens, including a profile closed and opened again.
+    key_test_id: u64,
     /// A sample in Config or a profile. Setup tracks its own sample line.
     pub previewing: bool,
     /// Spinner frames so far.
@@ -471,6 +475,7 @@ impl App {
             setup_overridden: None,
             mic_session: 0,
             sample_id: 0,
+            key_test_id: 0,
             previewing: false,
             ticks: 0,
             orphans: Vec::new(),
@@ -585,11 +590,11 @@ impl App {
 
     /// Whether a spinner turns: a key test or a look at the machine runs.
     pub fn spinning(&self) -> bool {
-        self.config.tests.values().any(|t| *t == Test::Running)
+        self.config.tests.values().any(Test::running)
             || self
                 .profile_config
                 .as_ref()
-                .is_some_and(|screen| screen.tests.values().any(|t| *t == Test::Running))
+                .is_some_and(|screen| screen.tests.values().any(Test::running))
             || self.setup.as_ref().is_some_and(Setup::spinning)
             // Ticks for a switch, which gives up when nothing came.
             || self.profiles.switching.is_some()
@@ -680,25 +685,16 @@ impl App {
             }
             Msg::Reclaim => Some(Effect::Reclaim),
             Msg::KeyTested {
+                id,
                 origin,
                 path,
                 tested,
             } => {
-                match (origin, &mut self.setup) {
-                    (Origin::Setup, Some(setup)) => self.status = Some(setup.tested(tested)),
-                    (Origin::Setup, None) => {}
-                    (Origin::Profile, _) => {
-                        let label = schema::find(&path).map_or("key", |field| field.label);
-                        self.status = Some(config::test_notice(label, &tested));
-                        if let Some(screen) = &mut self.profile_config {
-                            screen.tests.insert(path, Test::Done(tested));
-                        }
-                    }
-                    (Origin::Config, _) => {
-                        let label = schema::find(&path).map_or("key", |field| field.label);
-                        self.status = Some(config::test_notice(label, &tested));
-                        self.config.tests.insert(path, Test::Done(tested));
-                    }
+                let notice = self.test_notice(origin, &path, &tested);
+                let current = self.test_screen(origin)?.tests.get_mut(&path)?;
+                if *current == Test::Running(id) {
+                    *current = Test::Done(tested);
+                    self.status = notice;
                 }
                 None
             }
@@ -1343,6 +1339,9 @@ impl App {
     /// Do what setup's reply asks. A step change clears what the step
     /// before said, unless it says something itself.
     fn reply(&mut self, reply: Reply) -> Option<Effect> {
+        if reply.flash.is_some() {
+            self.clear_test(Origin::Setup, setup::STEP_TEST);
+        }
         if let Some(status) = reply.status {
             self.status = Some(status);
         } else if reply.moved {
@@ -1358,6 +1357,9 @@ impl App {
             self.orphans.push(orphan);
         }
         let mut effects = reply.effects;
+        if let Some(target) = reply.test {
+            effects.extend(self.test_key(Origin::Setup, setup::STEP_TEST.into(), target));
+        }
         if reply.preview {
             effects.push(self.preview());
         }
@@ -1822,6 +1824,9 @@ impl App {
 
     /// Take what a key on Config's rows asked for.
     fn outcome(&mut self, outcome: config::Outcome, origin: Origin) -> Option<Effect> {
+        if let Some(path) = &outcome.flash {
+            self.clear_test(origin, path);
+        }
         if let Some(status) = outcome.status {
             self.status = Some(status);
         }
@@ -1831,18 +1836,59 @@ impl App {
             return Some(self.preview());
         }
         if let Some((path, target)) = outcome.test {
-            let tests = match (origin, &mut self.profile_config) {
-                (Origin::Profile, Some(screen)) => &mut screen.tests,
-                _ => &mut self.config.tests,
-            };
-            tests.insert(path.clone(), Test::Running);
-            return Some(Effect::TestKey {
-                origin,
-                path,
-                target,
-            });
+            return self.test_key(origin, path, target);
         }
         outcome.load.map(Effect::List)
+    }
+
+    /// A key test always belongs to the editor that requested it.
+    pub fn test_screen(&mut self, origin: Origin) -> Option<&mut ConfigScreen> {
+        match origin {
+            Origin::Setup => Some(&mut self.setup.as_mut()?.editor),
+            Origin::Profile => self.profile_config.as_mut(),
+            Origin::Config => Some(&mut self.config),
+        }
+    }
+
+    fn test_notice(&self, origin: Origin, path: &str, tested: &Tested) -> Option<Notice> {
+        let label = match origin {
+            Origin::Setup => self.setup.as_ref()?.test_label(),
+            _ => schema::row(path).label.to_owned(),
+        };
+        Some(config::test_notice(&label, tested))
+    }
+
+    /// A different chat URL can select a different key. Drop its test and
+    /// clear the footer only if it still shows that test's answer.
+    fn clear_test(&mut self, origin: Origin, path: &str) {
+        let path = if path == "llm.api_url" {
+            "llm.api_key"
+        } else {
+            path
+        };
+        let previous = self
+            .test_screen(origin)
+            .and_then(|screen| screen.tests.remove(path));
+        if let Some(Test::Done(tested)) = previous {
+            if self.test_notice(origin, path, &tested) == self.status {
+                self.status = None;
+            }
+        }
+    }
+
+    fn test_key(&mut self, origin: Origin, path: String, target: Target) -> Option<Effect> {
+        self.clear_test(origin, &path);
+        self.key_test_id += 1;
+        let id = self.key_test_id;
+        self.test_screen(origin)?
+            .tests
+            .insert(path.clone(), Test::Running(id));
+        Some(Effect::TestKey {
+            id,
+            origin,
+            path,
+            target,
+        })
     }
 
     fn preview(&mut self) -> Effect {
@@ -1906,6 +1952,7 @@ impl App {
                 self.save()
             }
             (Dialog::Unsaved(after), Action::Type('d')) => {
+                self.clear_test(Origin::Config, "llm.api_key");
                 self.config.discard();
                 match after {
                     After::Quit => Some(Effect::Quit),
@@ -1920,6 +1967,7 @@ impl App {
                 self.save_profile()
             }
             (Dialog::UnsavedProfile(after, _), Action::Type('d')) => {
+                self.clear_test(Origin::Profile, "llm.api_key");
                 if let Some(screen) = &mut self.profile_config {
                     screen.discard();
                 }
@@ -2919,17 +2967,22 @@ mod tests {
     /// what came back, and a new key drops the old result.
     #[test]
     fn t_tests_a_key_row() {
+        use crate::tui::testing::{open_section, test_key, to_row};
         use whisrs::config::setup::key_test::{Outcome, Source, Target, Tested};
         let mut fixture = crate::tui::testing::mockup();
         press(&mut fixture.app, "j\nj");
-        assert_eq!(
-            press(&mut fixture.app, "t"),
-            [Effect::TestKey {
-                origin: Origin::Config,
-                path: "deepgram.api_key".into(),
-                target: Target::Backend("deepgram".into()),
-            }]
-        );
+        let effects = press(&mut fixture.app, "t");
+        let [Effect::TestKey {
+            id,
+            origin: Origin::Config,
+            path,
+            target,
+        }] = effects.as_slice()
+        else {
+            panic!("expected a config key test");
+        };
+        assert_eq!(path, "deepgram.api_key");
+        assert_eq!(target, &Target::Backend("deepgram".into()));
         assert!(fixture.app.spinning());
         let drawn = crate::tui::testing::rows(&crate::tui::testing::draw(&fixture.app, 90, 30));
         assert!(
@@ -2939,6 +2992,7 @@ mod tests {
             "the rendered screen differs"
         );
         fixture.app.update(Msg::KeyTested {
+            id: *id,
             origin: Origin::Config,
             path: "deepgram.api_key".into(),
             tested: Tested {
@@ -2957,7 +3011,10 @@ mod tests {
             .any(|r| r.contains("set ****9f2c \u{00B7} valid")));
 
         // The env key wins, and the result says it was that one.
+        to_row(&mut fixture.app, "groq api_key");
+        let id = test_key(&mut fixture.app);
         fixture.app.update(Msg::KeyTested {
+            id,
             origin: Origin::Config,
             path: "groq.api_key".into(),
             tested: Tested {
@@ -2974,10 +3031,12 @@ mod tests {
         );
 
         // A new key is untested.
+        to_row(&mut fixture.app, "deepgram api_key");
         press(&mut fixture.app, "\n");
         crate::tui::testing::type_text(&mut fixture.app, "dg_new_key_1");
         press(&mut fixture.app, "\n");
         assert!(!fixture.app.config.tests.contains_key("deepgram.api_key"));
+        assert_eq!(fixture.app.status.as_ref(), Some(&status));
 
         // Not a key row: it says where t works.
         press(&mut fixture.app, "k");
@@ -2989,6 +3048,38 @@ mod tests {
             .unwrap()
             .text
             .starts_with("t tests a key"));
+
+        // Only the latest answer can update the row and footer. Editing or
+        // resetting the URL invalidates even an unfinished key test.
+        let app = &mut fixture.app;
+        open_section(app, "LLM");
+        to_row(app, "api_key");
+        let reply = |id, outcome| Msg::KeyTested {
+            id,
+            origin: Origin::Config,
+            path: "llm.api_key".into(),
+            tested: Tested {
+                outcome,
+                source: Source::None,
+            },
+        };
+        let first = test_key(app);
+        let second = test_key(app);
+        app.update(reply(first, Outcome::Rejected));
+        assert!(app.spinning());
+        app.update(reply(second, Outcome::Valid { ms: 7 }));
+        assert_eq!(app.status.as_ref().unwrap().text, "api_key: valid, 7 ms");
+        to_row(app, "api_url");
+        press(app, "l");
+        assert!(!app.config.tests.contains_key("llm.api_key"));
+        assert!(app.status.is_none());
+        to_row(app, "api_key");
+        let pending = test_key(app);
+        to_row(app, "api_url");
+        press(app, "x");
+        app.update(reply(pending, Outcome::Rejected));
+        assert!(!app.config.tests.contains_key("llm.api_key"));
+        assert!(app.status.is_none());
     }
 
     /// Mic opens from Home with its device row and a capture; a new device

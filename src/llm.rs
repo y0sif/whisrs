@@ -545,38 +545,72 @@ pub async fn chat_reply(
 ) -> anyhow::Result<ChatReply> {
     let api_key = resolve_api_key(config, |var| std::env::var(var).ok())?;
     info!("llm: sending a chat request (model={})", config.model);
-    let request = chat_with_key(config, api_key.as_deref(), messages);
+    let request = chat_with_key(config, api_key.bearer(), messages);
     match tokio::time::timeout(timeout, request).await {
         Ok(reply) => reply,
         Err(_) => anyhow::bail!("the LLM did not answer within {timeout:?}"),
     }
 }
 
-/// The key to send: `[llm] api_key`, else `WHISRS_OPENAI_API_KEY` when it is
-/// set (even empty), else `WHISRS_GROQ_API_KEY`, read through `env`. `None`
-/// for a server on this machine ([`is_local_url`]) with no key anywhere: it
-/// is sent no Authorization header.
-fn resolve_api_key(
+/// The credential for an LLM request and where it came from.
+pub enum ApiKey<'a> {
+    Config(&'a str),
+    /// The provider's variable name and its value.
+    Env(&'static str, String),
+    /// A local server with no configured key gets no Authorization header.
+    Local,
+}
+
+impl ApiKey<'_> {
+    fn bearer(&self) -> Option<&str> {
+        match self {
+            Self::Config(key) => Some(key),
+            Self::Env(_, key) => Some(key),
+            Self::Local => None,
+        }
+    }
+}
+
+fn provider_key_var(api_url: &str) -> Option<&'static str> {
+    let url = reqwest::Url::parse(api_url).ok()?;
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    match url.host_str()? {
+        "api.openai.com" => Some("WHISRS_OPENAI_API_KEY"),
+        "api.groq.com" => Some("WHISRS_GROQ_API_KEY"),
+        _ => None,
+    }
+}
+
+/// Prefer `[llm] api_key`. Only the provider's own HTTPS origin can use its
+/// environment key. Setup and the key test follow the same rule as chat.
+pub fn resolve_api_key(
     config: &LlmConfig,
     env: impl Fn(&str) -> Option<String>,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<ApiKey<'_>> {
     if !config.api_key.is_empty() {
-        return Ok(Some(config.api_key.clone()));
+        return Ok(ApiKey::Config(&config.api_key));
     }
-    let key = env("WHISRS_OPENAI_API_KEY")
-        .or_else(|| env("WHISRS_GROQ_API_KEY"))
-        .unwrap_or_default();
-    if !key.is_empty() {
-        return Ok(Some(key));
-    }
-    if is_local_url(&config.api_url) {
-        return Ok(None);
-    }
-    Err(anyhow::anyhow!(
+    let hint = if let Some(var) = provider_key_var(&config.api_url) {
+        if let Some(key) = env(var).filter(|key| !key.is_empty()) {
+            return Ok(ApiKey::Env(var, key));
+        }
+        format!(" or set {var}")
+    } else if is_local_url(&config.api_url) {
+        return Ok(ApiKey::Local);
+    } else {
+        String::new()
+    };
+    anyhow::bail!(
         "No LLM API key configured.\n\
-         Add [llm] api_key to config.toml, or set WHISRS_OPENAI_API_KEY.\n\
+         Add [llm] api_key to config.toml{hint}.\n\
          Run 'whisrs setup' to configure."
-    ))
+    )
 }
 
 /// Whether `url` is a server on this machine (localhost, 127.0.0.1 or ::1),
@@ -780,11 +814,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_provider_origins_can_use_environment_keys() {
+        const OPENAI: &str = "WHISRS_OPENAI_API_KEY";
+        const GROQ: &str = "WHISRS_GROQ_API_KEY";
+        for (url, expected) in [
+            ("https://API.OPENAI.COM:443/v1", Some(OPENAI)),
+            ("https://api.groq.com", Some(GROQ)),
+            ("http://api.openai.com", None),
+            ("https://api.groq.com:8443", None),
+            (concat!("https://user@", "api.openai.com"), None),
+            (concat!("https://:secret@", "api.groq.com"), None),
+            ("https://api.openai.com.example.org", None),
+            ("https://proxy.example.org/api.groq.com", None),
+            ("https://generativelanguage.googleapis.com", None),
+            ("invalid", None),
+        ] {
+            let config = LlmConfig {
+                api_url: url.into(),
+                ..LlmConfig::default()
+            };
+            let source = match resolve_api_key(&config, |_| Some("provider-key".into())) {
+                Ok(ApiKey::Env(var, _)) => Some(var),
+                Err(_) => None,
+                _ => panic!("{url} accepted without an environment key"),
+            };
+            assert_eq!(source, expected, "{url}");
+            let Err(error) = resolve_api_key(&config, |_| None) else {
+                panic!("{url} accepted a missing key");
+            };
+            let hint = error.to_string();
+            assert!(hint.contains("[llm] api_key"), "{url}: {hint}");
+            for var in [OPENAI, GROQ] {
+                assert_eq!(hint.contains(var), expected == Some(var), "{url}: {hint}");
+            }
+        }
+    }
+
     /// A chat request posts the messages as given and returns the reply
     /// untouched: a fenced answer keeps its fence for the caller to read. A set
-    /// `reasoning_effort` goes with them. A key goes out as a bearer token; a
-    /// server on this machine with no key anywhere is sent no Authorization
-    /// header.
+    /// `reasoning_effort` goes with them. A local server gets a bearer token
+    /// only when the user gives it a key in the config.
     #[tokio::test]
     async fn chat_returns_the_reply_as_it_arrived() {
         use crate::transcription::test_server::serve_responses;
@@ -808,13 +878,17 @@ mod tests {
             ("a local server with no key", keyless, None),
         ];
         for (name, config, _) in &rows {
-            // No env vars: a key in the shell running the tests stays out.
-            let key = resolve_api_key(config, |_| None).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            let key = resolve_api_key(config, |var| match var {
+                "WHISRS_OPENAI_API_KEY" => Some("openai-key".into()),
+                "WHISRS_GROQ_API_KEY" => Some("groq-key".into()),
+                _ => None,
+            })
+            .unwrap_or_else(|e| panic!("{name}: {e:#}"));
             let messages = vec![
                 ChatMessage::system("sys"),
                 ChatMessage::user("hello".into()),
             ];
-            let reply = chat_with_key(config, key.as_deref(), messages)
+            let reply = chat_with_key(config, key.bearer(), messages)
                 .await
                 .unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert_eq!(reply.content, "```json\n{\"S1\": null}\n```", "{name}");

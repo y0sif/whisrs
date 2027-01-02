@@ -301,7 +301,7 @@ impl Workers {
     /// Test the key (or model, or server) of `target` in `config`, the key
     /// resolved as the daemon would; the answer comes back as
     /// [`Msg::KeyTested`].
-    pub fn test_key(&self, origin: Origin, path: String, config: Config, target: Target) {
+    pub fn test_key(&self, id: u64, origin: Origin, path: String, config: Config, target: Target) {
         let (tx, env, endpoints) = (
             self.tx.clone(),
             self.env.clone(),
@@ -315,6 +315,7 @@ impl Workers {
                 &endpoints,
             );
             let _ = tx.send(Msg::KeyTested {
+                id,
                 origin,
                 path,
                 tested,

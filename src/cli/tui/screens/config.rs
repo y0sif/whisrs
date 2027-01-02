@@ -35,6 +35,7 @@ use whisrs::config::setup::key_test::{
 use whisrs::config::vocabulary::{self, VocabularyBaseline};
 use whisrs::config::write::{self, ExistingConfig};
 
+use whisrs::llm::{self, ApiKey};
 use whisrs::overlay::palette::Palette;
 use whisrs::service::ServiceManager;
 
@@ -848,8 +849,14 @@ pub struct Outcome {
 /// A row's key test: running, or what it found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Test {
-    Running,
+    Running(u64),
     Done(Tested),
+}
+
+impl Test {
+    pub fn running(&self) -> bool {
+        matches!(self, Self::Running(_))
+    }
 }
 
 impl Outcome {
@@ -1117,6 +1124,10 @@ impl ConfigScreen {
 
     /// Edit on from config.toml as read again.
     pub fn reloaded(&mut self, loaded: Loaded) {
+        let changed = |path: &str| self.form.effective(path) != loaded.form.effective(path);
+        if changed("llm.api_url") || changed("llm.api_key") {
+            self.tests.remove("llm.api_key");
+        }
         self.suggested_management = false;
         self.form = loaded.form;
         self.vocabulary = loaded.vocabulary;
@@ -2192,7 +2203,6 @@ impl ConfigScreen {
         // Only a change is an edit: a commit or a pick of the value there
         // already pins nothing into a profile.
         if result == Ok(true) {
-            self.tests.remove(path);
             self.mark(path);
         }
         match result {
@@ -2255,18 +2265,14 @@ impl ConfigScreen {
         } else {
             edit.base.value(path).cloned()
         };
-        let changed = match self.form.set(path, base) {
-            Ok(changed) => changed,
-            Err(why) => return Outcome::say(Tone::Error, format!("{}: {why}", field.label)),
-        };
+        if let Err(why) = self.form.set(path, base) {
+            return Outcome::say(Tone::Error, format!("{}: {why}", field.label));
+        }
         if let Some(edit) = self.profile.as_mut() {
             edit.added.remove(path);
             if edit.set.contains(path) {
                 edit.removed.insert(path.to_string());
             }
-        }
-        if changed {
-            self.tests.remove(path);
         }
         if path == "llm.api_url" {
             self.refresh_profile_model();
@@ -2664,7 +2670,7 @@ pub fn test_notice(label: &str, tested: &Tested) -> Notice {
         _ => Tone::Warn,
     };
     let whose = match tested.source {
-        KeySource::Env(var) => format!(" ({var} from this shell, which wins over config.toml)"),
+        KeySource::Env(var) => format!(" ({var} from this shell)"),
         KeySource::Config | KeySource::None => String::new(),
     };
     Notice::new(tone, format!("{label}: {}{whose}", tested.outcome))
@@ -3012,7 +3018,7 @@ fn color(screen: &ConfigScreen, path: &str, text: Option<&str>, ui: &Ui) -> Show
 enum KeyFrom {
     /// In the file, masked as the row shows it.
     File(String),
-    /// A `WHISRS_*_API_KEY` env var, which wins as in the daemon.
+    /// The `WHISRS_*_API_KEY` variable used for this endpoint.
     Env(&'static str),
     /// None of its own: read aloud uses this provider's key.
     Uses(String),
@@ -3030,6 +3036,15 @@ fn key_from(screen: &ConfigScreen, path: &str, env: &Env) -> KeyFrom {
     let section = path.split('.').next().unwrap_or_default();
     let backend = match section {
         "deepgram" | "groq" | "openai" | "asr-sidecar" | "openai-compatible-realtime" => section,
+        "llm" => {
+            let llm = config.llm.clone().unwrap_or_default();
+            return match llm::resolve_api_key(&llm, |var| env.get(var).map(str::to_string)) {
+                Ok(ApiKey::Config(key)) => KeyFrom::File(keys::mask_api_key(key)),
+                Ok(ApiKey::Env(var, _)) => KeyFrom::Env(var),
+                Ok(ApiKey::Local) => KeyFrom::NotNeeded,
+                Err(_) => KeyFrom::NotSet { warn: false },
+            };
+        }
         _ => {
             let key = screen
                 .form
@@ -3077,8 +3092,7 @@ fn key_from(screen: &ConfigScreen, path: &str, env: &Env) -> KeyFrom {
     }
 }
 
-/// Where a key comes from: the env var, which wins as in the daemon, the
-/// file (masked), or nowhere.
+/// Show the environment variable or a masked file key when one is in use.
 fn secret(screen: &ConfigScreen, path: &str, env: &Env) -> Shown {
     match key_from(screen, path, env) {
         KeyFrom::File(masked) => Shown::plain(format!("set {masked}")),
@@ -3606,7 +3620,7 @@ impl ConfigScreen {
         };
         if let Some(test) = self.tests.get(path) {
             let word = match test {
-                Test::Running => "testing".to_string(),
+                Test::Running(_) => "testing".to_string(),
                 done => test_word(done, 0, ui).0,
             };
             text.push_str(&format!(" {} {word}", ui.glyphs.separator));
@@ -4713,7 +4727,8 @@ mod tests {
             .collect()
     }
 
-    /// The env var wins, as in the daemon, and says "this shell".
+    /// A key from the environment says "this shell". The LLM row follows
+    /// the chat URL and gives an explicit key priority.
     #[test]
     fn a_key_from_the_environment_says_so() {
         let fixture = mockup();
@@ -4722,6 +4737,21 @@ mod tests {
         assert_eq!(text("deepgram.api_key"), "set ****9f2c");
         assert_eq!(text("openai.api_key"), "not set");
         assert_eq!(text("asr-sidecar.api_key"), "not set, optional");
+
+        let env = [("WHISRS_GROQ_API_KEY", "gsk_env")];
+        let groq = "api_url = 'https://api.groq.com/openai/v1/chat/completions'";
+        for (settings, expected) in [
+            ("", "not set"),
+            (groq, "WHISRS_GROQ_API_KEY (this shell)"),
+            ("api_url = 'http://localhost:8080'", "not needed"),
+            (
+                "api_url = 'https://api.groq.com'\napi_key = 'my-key'",
+                "set ****-key",
+            ),
+        ] {
+            let f = app_on(Some(&format!("[llm]\n{settings}")), &env);
+            assert_eq!(shown_text(&f, "llm.api_key"), expected, "{settings}");
+        }
     }
 
     /// On OpenRouter the sidecar's key and tts-sidecar's are needed, not
@@ -5206,21 +5236,42 @@ mod tests {
     /// one that no longer loads turns `w` off.
     #[test]
     fn a_reload_names_unknown_keys_and_a_broken_file_stops_saves() {
+        use crate::tui::{app::Msg, testing::test_key};
+
         let mut fixture = app("");
         let paths = paths(fixture.dir.path());
         std::fs::write(&paths.config, "[general]\nsilense_timeout_ms = 1\n").unwrap();
         let reread = reload(&paths);
-        fixture.app.update(crate::tui::app::Msg::Reloaded(reread));
+        fixture.app.update(Msg::Reloaded(reread));
         assert!(fixture
             .app
             .notices
             .iter()
             .any(|n| n.text == "unknown key [general] silense_timeout_ms is ignored"));
 
+        // Only a change of key or server invalidates the chat key test.
+        open(&mut fixture, "Backend & keys");
+        to_row(&mut fixture, "groq api_key");
+        test_key(&mut fixture.app);
+        open(&mut fixture, "LLM");
+        to_row(&mut fixture, "api_key");
+        for (setting, kept) in [
+            ("model = 'other'", true),
+            ("api_key = 'new'", false),
+            ("api_key = 'new'\napi_url = 'https://api.groq.com'", false),
+        ] {
+            test_key(&mut fixture.app);
+            std::fs::write(&paths.config, format!("[llm]\n{setting}\n")).unwrap();
+            fixture.app.update(Msg::Reloaded(reload(&paths)));
+            let tests = &fixture.app.config.tests;
+            assert_eq!(tests.contains_key("llm.api_key"), kept, "{setting}");
+            assert!(tests.contains_key("groq.api_key"), "{setting}");
+        }
+
         std::fs::write(&paths.config, "[general\n").unwrap();
         let reread = reload(&paths);
         assert!(reread.is_err());
-        fixture.app.update(crate::tui::app::Msg::Reloaded(reread));
+        fixture.app.update(Msg::Reloaded(reread));
         assert!(fixture.app.config.broken.is_some());
         open(&mut fixture, "General");
         to_row(&mut fixture, "history");
@@ -6487,8 +6538,11 @@ mod profile_tests {
             save(&mut f);
             assert!(!file(&f, "chat").contains("model"), "{model}");
             assert_eq!(shown(&f), Some(Value::from(local)), "{model}");
+            to(&mut f, "llm.api_key");
+            crate::tui::testing::test_key(&mut f.app);
             to(&mut f, "llm.api_url");
             press(&mut f.app, "x");
+            assert!(!on(&f).tests.contains_key("llm.api_key"), "{model}");
             assert_eq!(shown(&f), Some(Value::from(openai)), "{model}");
         }
     }

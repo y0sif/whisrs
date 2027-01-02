@@ -150,9 +150,8 @@ or `window_properties.class`), `umbriel focused-window` (`app_id`) or `xprop WM_
 
 ## LLM commands
 
-Three features send text to the `[llm]` chat endpoint, which can be any OpenAI-compatible
-`/chat/completions` URL. One at `localhost`, `127.0.0.1` or `[::1]` needs no key: a
-[llama.cpp](#a-local-model), Ollama or LM Studio server on your machine.
+Set `[llm] api_url` to an OpenAI-compatible `/chat/completions` URL. A [llama.cpp](#a-local-model),
+Ollama or LM Studio server at `localhost`, `127.0.0.1` or `[::1]` needs no key.
 
 - **Command mode** (`whisrs command`, `[hotkeys] command`) rewrites the selection:
   highlight some text, press the key and say what to do with it ("make this formal"). It
@@ -477,9 +476,10 @@ daemon's environment, and `journalctl --user -t whisrsd -f` shows its output.
 
 ## Environment variables
 
-`WHISRS_GROQ_API_KEY`, `WHISRS_DEEPGRAM_API_KEY`, `WHISRS_OPENAI_API_KEY` and
-`WHISRS_ASR_SIDECAR_API_KEY` override the matching `api_key` in `config.toml`. With one set,
-leave the `api_key` line out (keep the section if you set `model` there).
+For transcription, `WHISRS_GROQ_API_KEY`, `WHISRS_DEEPGRAM_API_KEY`, `WHISRS_OPENAI_API_KEY`
+and `WHISRS_ASR_SIDECAR_API_KEY` override the matching `api_key` in `config.toml`.
+For chat, a saved `[llm] api_key` follows `api_url` across [profiles](#profiles). If the key is
+empty, only `https://api.openai.com` and `https://api.groq.com` can use their own environment keys.
 
 `RUST_LOG` sets the daemon's log level (`RUST_LOG=debug whisrsd`).
 

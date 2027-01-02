@@ -2831,10 +2831,9 @@ impl Config {
         if self.general.llm_post_process {
             if self.llm.is_none() {
                 warnings.push(ConfigWarning {
-                    message: "[general] llm_post_process = true but no [llm] section — add \
-                              [llm] api_key (or set WHISRS_OPENAI_API_KEY / \
-                              WHISRS_GROQ_API_KEY) or every dictation will fall back to the \
-                              raw transcript"
+                    message: "[general] llm_post_process = true but no [llm] section. \
+                              Set WHISRS_OPENAI_API_KEY for the default OpenAI endpoint \
+                              or configure [llm] to avoid falling back to the raw transcript."
                         .to_string(),
                 });
             }
@@ -2865,9 +2864,9 @@ impl Config {
         if !self.llm_commands.is_empty() {
             if self.llm.is_none() {
                 warnings.push(ConfigWarning {
-                    message: "llm_commands configured but no [llm] section — add [llm] api_key \
-                              (or set WHISRS_OPENAI_API_KEY / WHISRS_GROQ_API_KEY) or these \
-                              hotkeys will fail at runtime"
+                    message: "llm_commands configured but no [llm] section. \
+                              These hotkeys need WHISRS_OPENAI_API_KEY for the default \
+                              OpenAI endpoint or a configured [llm] section."
                         .to_string(),
                 });
             }

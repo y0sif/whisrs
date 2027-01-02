@@ -217,7 +217,7 @@ Guide: [LLM commands](configuration.md#llm-commands).
 
 | Key | Type | Default | Values | Description |
 |---|---|---|---|---|
-| `api_key` | API key | unset | your key | API key for the LLM provider: command mode, LLM commands, post-processing, recording summaries and speaker names. Unset, WHISRS_OPENAI_API_KEY is used, else WHISRS_GROQ_API_KEY. A server on this machine (localhost) needs none. |
+| `api_key` | API key | unset | your key | Sent to the selected chat URL, including in profiles. If blank, https://api.openai.com uses WHISRS_OPENAI_API_KEY and https://api.groq.com uses WHISRS_GROQ_API_KEY. Local servers need no key. Set this key for other providers. |
 | `model` | string | `gpt-6-luna` | the provider's chat models | Pick a chat model or type its name. The default is gpt-6-luna on api.openai.com and gpt-4o-mini on other hosts. |
 | `api_url` | string | `https://api.openai.com/v1/chat/completions` | `https://api.openai.com/v1/chat/completions`, `https://api.groq.com/openai/v1/chat/completions`, `https://openrouter.ai/api/v1/chat/completions`, `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`, `http://localhost:11434/v1/chat/completions`, `http://127.0.0.1:8080/v1/chat/completions`, or another URL | The chat completions endpoint. |
 | `reasoning_effort` | string | unset (the model's default) | `none`, `minimal`, `low`, `medium`, `high`, or any other | How much a reasoning model thinks before it answers. Lower is faster. Sent as reasoning_effort; a model without the parameter refuses the request. |

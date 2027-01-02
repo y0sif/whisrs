@@ -83,7 +83,7 @@ The example's `"VAD Threshold (%)"` control (50) mutes what RNNoise does not tak
 
 ## API key errors (401 Unauthorized)
 
-Check that the key is valid and not expired. A key variable in the daemon's environment (`WHISRS_GROQ_API_KEY`, `WHISRS_DEEPGRAM_API_KEY`, `WHISRS_OPENAI_API_KEY` or `WHISRS_ASR_SIDECAR_API_KEY`) wins over the key in `~/.config/whisrs/config.toml`, so a stale one hides a correct file ([Environment variables](configuration.md#environment-variables)). In `whisrs config`, `t` on a key row tests the key with one request; `whisrs setup` sets it again.
+Check which key the daemon uses. A stale [environment variable](configuration.md#environment-variables) can override a transcription key. For chat, `[llm] api_key` takes priority. In `whisrs config`, press `t` on a key row to test it with the current shell's environment.
 
 ## Config file fails to load
 

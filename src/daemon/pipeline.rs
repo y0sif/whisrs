@@ -1551,9 +1551,7 @@ pub(crate) async fn apply_llm_post_process(
         "llm post-processing: sending {} chars to the LLM",
         text.len()
     );
-    // Same resolution as command mode: an absent [llm] section falls back to
-    // the defaults, where an empty api_key sends `rewrite_text` to the
-    // WHISRS_OPENAI_API_KEY / WHISRS_GROQ_API_KEY env vars.
+    // As in command mode, an absent [llm] section defaults to OpenAI.
     let llm_config = context.config.llm.clone().unwrap_or_default();
 
     let rewritten = match tokio::time::timeout(

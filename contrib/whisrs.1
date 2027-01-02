@@ -71,11 +71,8 @@ and
 change it in place,
 .B t
 tests the key with one request that sends no audio (valid, rejected,
-limited or unreachable, within 5 seconds), using the key the daemon would:
-a
-.B WHISRS_*_API_KEY
-variable wins over a backend's key in the file, and fills in for an empty
-.B [llm] api_key
+limited or unreachable, within 5 seconds), using the daemon's key rules
+with the current shell's environment
 (an ASR sidecar is sent half a second of silence; a whisper model file is
 checked to be one; a
 .B local\-transcribe
@@ -100,7 +97,7 @@ the keys setup asked about, leaving the rest of the file, comments
 included, as it is; the review lists
 each key that changes, a key masked, and the old file is first kept as
 .I config.toml.bak
-(0600). A missing API key is a warning, not a refusal: the daemon then needs
+(0600). A missing transcription key triggers a warning. The daemon then needs
 the
 .B WHISRS_*_API_KEY
 variable in its own environment. A config that cannot be read is refused
@@ -778,12 +775,12 @@ unavailable, as on GNOME Wayland, the multi\-line guard is off.
 .SH ENVIRONMENT
 .TP
 .B WHISRS_GROQ_API_KEY
-Groq API key. Overrides the value in
-.IR config.toml .
+Overrides [groq] api_key. When [llm] api_key is empty, chat uses it
+only for \%https://api.groq.com.
 .TP
 .B WHISRS_OPENAI_API_KEY
-OpenAI API key. Overrides the value in
-.IR config.toml .
+Overrides [openai] api_key. When [llm] api_key is empty, chat uses it
+only for \%https://api.openai.com.
 .TP
 .B WHISRS_DEEPGRAM_API_KEY
 Deepgram API key. Overrides the value in

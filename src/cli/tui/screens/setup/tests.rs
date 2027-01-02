@@ -18,7 +18,7 @@ use crate::tui::app::{Dialog, Effect, Msg, Origin, Screen};
 use crate::tui::options::{Listing, ModelFile};
 use crate::tui::screens::config::{reload, save_keys};
 use crate::tui::testing::{
-    assert_snapshot, draw, key, paths, press, rows, setup_on, type_text, Fixture,
+    assert_snapshot, draw, key, paths, press, rows, setup_on, test_key, type_text, Fixture,
 };
 use crate::tui::worker::Download;
 
@@ -65,7 +65,9 @@ fn on_the_key_step() -> Fixture {
     press(&mut fixture.app, "\n");
     type_text(&mut fixture.app, "gsk_test_0123456789");
     press(&mut fixture.app, "\n");
+    let id = test_key(&mut fixture.app);
     fixture.app.update(Msg::KeyTested {
+        id,
         origin: Origin::Setup,
         path: String::new(),
         tested: Tested {
@@ -139,15 +141,22 @@ fn a_fresh_setup_goes_step_by_step_and_writes_the_answers() {
     type_text(&mut fixture.app, "gsk_test_0123456789");
     press(&mut fixture.app, "\n");
     assert_eq!(setup(&fixture).mode(), Mode::Browse);
+    let effects = press(&mut fixture.app, "t");
+    let [Effect::TestKey {
+        id,
+        origin: Origin::Setup,
+        path,
+        target,
+    }] = effects.as_slice()
+    else {
+        panic!("expected a setup key test");
+    };
+    assert_eq!(path, STEP_TEST);
+    assert_eq!(target, &Target::Backend("groq".into()));
     assert_eq!(
-        press(&mut fixture.app, "t"),
-        [Effect::TestKey {
-            origin: Origin::Setup,
-            path: String::new(),
-            target: Target::Backend("groq".into()),
-        }]
+        setup(&fixture).editor.tests.get(STEP_TEST),
+        Some(&Test::Running(*id))
     );
-    assert_eq!(setup(&fixture).test, Some(Test::Running));
 
     // The language from its picker.
     press(&mut fixture.app, "\n ");
@@ -2311,10 +2320,22 @@ fn openrouter_dictation_lends_its_key_to_the_modes() {
     assert_eq!(text_at(&fixture, "llm.api_key").as_deref(), Some(OR_KEY));
     // The key follows the URL off OpenRouter, where it would be refused,
     // and back.
+    let id = test_key(&mut fixture.app);
     press(&mut fixture.app, " ");
     type_text(&mut fixture.app, "groq");
     press(&mut fixture.app, "\n");
     assert_eq!(text_at(&fixture, "llm.api_key").as_deref(), Some(""));
+    fixture.app.update(Msg::KeyTested {
+        id,
+        origin: Origin::Setup,
+        path: STEP_TEST.into(),
+        tested: Tested {
+            outcome: Checked::Valid { ms: 12 },
+            source: Source::Config,
+        },
+    });
+    assert!(!setup(&fixture).editor.tests.contains_key(STEP_TEST));
+    assert!(status(&fixture).is_empty());
     press(&mut fixture.app, " ");
     type_text(&mut fixture.app, "openrouter");
     press(&mut fixture.app, "\n");
@@ -2491,28 +2512,31 @@ fn read_aloud_on_openrouter_needs_its_key_not_a_voice() {
     );
 }
 
-/// An LLM key in the environment is command mode's already: set up, it
-/// stays on the URL and model that key is for, with no key copied over
-/// it (`WHISRS_OPENAI_API_KEY` would go to OpenRouter's URL otherwise).
+/// A matching environment key keeps command mode on its provider. An
+/// unrelated key neither blocks the OpenRouter preset nor unlocks a
+/// different provider picked by hand.
 #[test]
-fn an_llm_key_in_the_environment_keeps_command_mode_off_openrouter() {
-    for var in ["WHISRS_OPENAI_API_KEY", "WHISRS_GROQ_API_KEY"] {
+fn command_mode_uses_only_its_providers_environment_key() {
+    let openai = "WHISRS_OPENAI_API_KEY";
+    let groq = "WHISRS_GROQ_API_KEY";
+    let groq_url = Some("https://api.groq.com/openai/v1/chat/completions");
+    let router = Some("https://openrouter.ai/api/v1/chat/completions");
+    for (var, picked, url, key, next) in [
+        (openai, None, None, None, Step::ReadAloud),
+        (groq, None, router, Some(OR_KEY), Step::ReadAloud),
+        (groq, groq_url, groq_url, Some(""), Step::ReadAloud),
+        (openai, groq_url, groq_url, Some(""), Step::Command),
+    ] {
         let mut fixture = on_openrouter_modes_over(None, &[(var, "sk-env-5555")], Some(OR_KEY));
         skip_to(&mut fixture, Step::Command);
-        press(&mut fixture.app, "\n");
-        for path in ["llm.api_url", "llm.model", "llm.api_key"] {
-            assert_eq!(text_at(&fixture, path), None, "{var}: {path}");
+        if let Some(url) = picked {
+            answer(&mut fixture, "llm.api_url", url);
         }
-        let llm = setup(&fixture).editor.form.config().llm.clone();
-        let (llm, default) = (llm.unwrap_or_default(), whisrs::llm::LlmConfig::default());
-        assert_eq!(
-            (llm.api_url, llm.model, llm.api_key),
-            (default.api_url, default.model, default.api_key),
-            "{var}"
-        );
-        // Complete as it is: the key resolves.
-        press(&mut fixture.app, "\n");
-        assert_eq!(setup(&fixture).step, Step::ReadAloud, "{var}");
+        press(&mut fixture.app, "\n\n");
+        let case = format!("{var}, picked {picked:?}");
+        assert_eq!(text_at(&fixture, "llm.api_url").as_deref(), url, "{case}");
+        assert_eq!(text_at(&fixture, "llm.api_key").as_deref(), key, "{case}");
+        assert_eq!(setup(&fixture).step, next, "{case}");
     }
 }
 
