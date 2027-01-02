@@ -289,9 +289,19 @@ const COMPOSITOR_ENV_VARS: &[&str] = &[
 /// script recovers the session environment before exec instead — see
 /// `contrib/openrc/whisrs.initd`.
 pub(crate) async fn import_compositor_env() {
-    // Already have a display server — nothing to do.
-    if std::env::var("WAYLAND_DISPLAY").is_ok() || std::env::var("DISPLAY").is_ok() {
-        debug!("compositor environment already available");
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return;
+    }
+    if let Ok(display) = std::env::var("DISPLAY") {
+        // DISPLAY alone can also mean Xwayland. Check once, without polling
+        // or importing another session's sockets into a running desktop.
+        if std::env::var_os("XDG_SESSION_TYPE").is_none()
+            && ServiceManager::detect() == ServiceManager::Systemd
+            && systemd_environment().is_some_and(|env| matches_x11_session(&display, &env))
+        {
+            std::env::set_var("XDG_SESSION_TYPE", "x11");
+            debug!("recovered X11 session type from systemd");
+        }
         return;
     }
 
@@ -340,11 +350,13 @@ fn compositor_env_vars(stdout: &str) -> impl Iterator<Item = (&str, &str)> {
         .filter(|(key, _)| COMPOSITOR_ENV_VARS.contains(key))
 }
 
-/// Try to read compositor env vars from systemd's user environment.
-///
-/// Returns a summary string of imported vars on success, or None if no
-/// display server variable was found.
-fn try_import_from_systemd() -> Option<String> {
+fn matches_x11_session(display: &str, env: &str) -> bool {
+    !display.is_empty()
+        && compositor_env_vars(env).any(|pair| pair == ("DISPLAY", display))
+        && compositor_env_vars(env).any(|pair| pair == ("XDG_SESSION_TYPE", "x11"))
+}
+
+fn systemd_environment() -> Option<String> {
     let output = std::process::Command::new("systemctl")
         .args(["--user", "show-environment"])
         .output()
@@ -354,7 +366,15 @@ fn try_import_from_systemd() -> Option<String> {
         return None;
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Try to read compositor env vars from systemd's user environment.
+///
+/// Returns a summary string of imported vars on success, or None if no
+/// display server variable was found.
+fn try_import_from_systemd() -> Option<String> {
+    let stdout = systemd_environment()?;
     let mut imported = Vec::new();
 
     for (key, value) in compositor_env_vars(&stdout) {
@@ -483,6 +503,19 @@ mod tests {
             ),
         ] {
             assert_eq!(compositor_env_vars(env).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn recover_x11_only_for_the_same_display() {
+        for (env, expected) in [
+            ("DISPLAY=:1\nXDG_SESSION_TYPE=x11", true),
+            ("DISPLAY=:0\nXDG_SESSION_TYPE=x11", false),
+            ("DISPLAY=:1\nXDG_SESSION_TYPE=wayland", false),
+            ("DISPLAY=:1", false),
+            ("XDG_SESSION_TYPE=x11", false),
+        ] {
+            assert_eq!(matches_x11_session(":1", env), expected, "{env}");
         }
     }
 
